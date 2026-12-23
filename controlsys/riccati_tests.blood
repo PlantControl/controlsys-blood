@@ -89,3 +89,16 @@ test "wide products keep what ordinary ones lose" {
     let row = wide_mul(wide(matrix(1, 3, [1e16, 1.0, -1e16])), wide(matrix(3, 1, [1.0, 1.0, 1.0])))
     assert row.hi.at(0, 0) == 1.0
 }
+
+test "a cross weight that pays for the states leaves nothing to solve" {
+    // With q = s r^-1 s^T and a stable a - b r^-1 s^T, x is 0 and the gain r^-1 s^T.
+    let (a, b, s) = (matrix(2, 2, [0.3, 1.0, -0.7, -2.0]), matrix(2, 1, [0.1, 0.9]), matrix(2, 1, [0.6, 0.35]))
+    let r = matrix_of(0.7)
+    let q = s.mul(s.transpose()).scale(1.0 / 0.7)
+    let found = care(a, b, q, r, .Some(s.clone()))?
+    assert norm1(found.x) <= 1e-15 && off(found.gain, [0.6 / 0.7, 0.5]) <= 1e-14 && found.poles[0].re < 0.0
+    let sampled_one = dare(a.scale(0.3), b, q, r, .Some(s.clone()))?
+    assert norm1(sampled_one.x) <= 1e-15 && off(sampled_one.gain, [0.6 / 0.7, 0.5]) <= 1e-14
+    // Where that would leave the loop unstable, x is not 0.
+    assert norm1(care(a.add(2.0, Matrix.identity(2)), b, q, r, .Some(s.clone()))?.x) > 1.0
+}

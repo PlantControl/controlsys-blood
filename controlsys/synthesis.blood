@@ -1,0 +1,275 @@
+/// Controllers with the least H2 or H-infinity norm.
+namespace controlsys
+
+/// How near to the least norm an H-infinity design comes.
+priv const GAMMA_TOLERANCE: f64 = 1e-6
+
+/// A plant with inputs `[w; u]` and outputs `[z; y]`, in states of like size.
+priv struct Generalized { p: System, m1: u64, m2: u64, p1: u64, p2: u64 }
+
+priv fn Generalized.of(p: System, measured: u64, controls: u64) -> Generalized fails { Error } {
+    if p.has_delay() { fail .DelayUnsupported }
+    if p.states() == 0 { fail .NoStates }
+    if measured == 0 || controls == 0 || measured >= p.outputs() || controls >= p.inputs() { fail .DimensionMismatch }
+    Generalized { p: p.scale_states(.Signals { spread: std.f64.INFINITY })?.system, m1: p.inputs() - controls, m2: controls, p1: p.outputs() - measured, p2: measured }
+}
+
+priv fn Generalized.b1(g: Generalized) -> Matrix { part(g.p.b, 0, 0, g.p.b.rows, g.m1) }
+priv fn Generalized.b2(g: Generalized) -> Matrix { part(g.p.b, 0, g.m1, g.p.b.rows, g.m2) }
+priv fn Generalized.c1(g: Generalized) -> Matrix { part(g.p.c, 0, 0, g.p1, g.p.c.cols) }
+priv fn Generalized.c2(g: Generalized) -> Matrix { part(g.p.c, g.p1, 0, g.p2, g.p.c.cols) }
+priv fn Generalized.d11(g: Generalized) -> Matrix { part(g.p.d, 0, 0, g.p1, g.m1) }
+priv fn Generalized.d12(g: Generalized) -> Matrix { part(g.p.d, 0, g.m1, g.p1, g.m2) }
+priv fn Generalized.d21(g: Generalized) -> Matrix { part(g.p.d, g.p1, 0, g.p2, g.m1) }
+priv fn Generalized.d22(g: Generalized) -> Matrix { part(g.p.d, g.p1, g.m1, g.p2, g.m2) }
+
+/// The controller for the plant itself from one made as though `u` did not reach `y` directly.
+priv fn Generalized.shifted(g: Generalized, k: System) -> System fails { Error } {
+    let out = feedback(k, System.gain(g.d22(), k.dt)?, .Negative)?
+    out.names = Names { input: [g.p.names.output[g.p1 + i].clone() for i in 0..g.p2], output: [g.p.names.input[g.m1 + j].clone() for j in 0..g.m2], state: unnamed(out.states()) }
+    out
+}
+
+/// An orthogonal `q` and an `s` with `q^T m s = [0; I]`, or `Unweighted` if `m` has not full column rank.
+priv fn aligned(m: Matrix) -> (Matrix, Matrix) fails { Error } {
+    let (rows, cols) = (m.rows, m.cols)
+    if rows < cols { fail .Unweighted }
+    let (_, values) = left_vectors(m)?
+    if !(values[cols - 1] > rows.to_f64() * EPS * values[0]) { fail .Unweighted }
+    let (w, tau) = (Matrix.zeros(rows, rows), Vec.filled(cols, 0.0f64))
+    put(mut w, 0, 0, m)
+    dlapack.dgeqrf(rows, cols, mut w.data, rows, mut tau)
+    let r = Matrix.zeros(cols, cols)
+    for i in 0..cols { for j in i..cols { r.data[i * cols + j] = w.at(i, j) } }
+    dlapack.dorgqr(rows, rows, cols, mut w.data, rows, tau)
+    let .Some(s) = solve(r, Matrix.identity(cols)) else { fail .Unweighted }
+    (beside(part(w, 0, cols, rows, rows - cols), part(w, 0, 0, rows, cols)), s)
+}
+
+/// A controller with the least H2 norm of the loop from `w` to `z`, that loop, and its norm.
+pub struct H2Design { pub controller: System, pub closed_loop: System, pub norm: f64 }
+
+/// Designs the controller from the last `measured` outputs to the last `controls` inputs of `p` that makes the H2 norm from
+/// its other inputs to its other outputs least. `Unweighted` if some control does not show in those outputs directly, or
+/// some measurement is not reached by those inputs directly. Those inputs must not reach those outputs directly in a
+/// continuous model, whose norm would be infinite: that fails with `Improper`. Go controlsys `H2Syn`.
+pub fn h2_synthesis(p: System, measured: u64, controls: u64) -> H2Design fails { Error } {
+    let g = Generalized.of(p, measured, controls)?
+    if p.is_continuous() && norm1(g.d11()) != 0.0 { fail .Improper }
+    let _ = aligned(g.d12())?
+    let _ = aligned(g.d21().transpose())?
+    let k = g.shifted(g.least_h2()?)?
+    let closed_loop = lft(p, k, controls, measured)?
+    let norm = closed_loop.h2_norm()?
+    if !norm.is_finite() { fail .NotConverged }
+    H2Design { controller: k, closed_loop, norm }
+}
+
+/// The best controller were `d22` zero, and `d11` too for a continuous plant.
+priv fn Generalized.least_h2(g: Generalized) -> System fails { Error } {
+    let (a, b1, b2, c1, c2, d12, d21) = (g.p.a.clone(), g.b1(), g.b2(), g.c1(), g.c2(), g.d12(), g.d21())
+    let time: Time = if g.p.is_continuous() { .Continuous } else { .Discrete }
+    let r = gram(d12)
+    let regulator = riccati(a, b2, gram(c1), r, .Some(c1.transpose().mul(d12)), time)?
+    let filter = kalman_gain(a, b1, c2, d21, Matrix.identity(g.m1), Matrix.zeros(g.p2, g.p2), .None, time)?
+    let (f, l, now) = (regulator.gain.scale(-1.0), filter.gain.clone(), Matrix.zeros(g.m2, g.p2))
+    if !g.p.is_continuous() {
+        // The present measurement tells about the present state and `w`.
+        let bx = b2.transpose().mul(regulator.x)
+        let .Some(f0) = solve(symmetric_part(r.add(1.0, bx.mul(b2))), bx.mul(b1).add(1.0, d12.transpose().mul(g.d11()))) else { fail .Singular }
+        let seen = f.mul(filter.x).mul(c2.transpose()).add(-1.0, f0.mul(d21.transpose()))
+        let .Some(turned) = solve(symmetric_part(c2.mul(filter.x).mul(c2.transpose()).add(1.0, gram(d21.transpose()))), seen.transpose()) else { fail .Singular }
+        now = turned.transpose()
+    }
+    let enter = l.add(1.0, b2.mul(now))
+    computed(a.add(1.0, b2.mul(f)).add(-1.0, enter.mul(c2)), enter, f.add(-1.0, now.mul(c2)), now, g.p.dt)?
+}
+
+/// `m^T m`.
+priv fn gram(m: Matrix) -> Matrix { symmetric_part(m.transpose().mul(m)) }
+
+/// A controller that keeps the H-infinity norm of the loop from `w` to `z` within `bound`, that loop, and the peak of its
+/// gain, which is its norm. No controller has a norm less than `bound` by more than about a millionth of it, unless
+/// `bound` is that much above where rounding leaves no better controller.
+pub struct HinfDesign { pub controller: System, pub closed_loop: System, pub peak: Peak, pub bound: f64 }
+
+/// Designs the controller from the last `measured` outputs to the last `controls` inputs of `p` that makes the H-infinity
+/// norm from its other inputs to its other outputs nearly least. It must fulfil what `h2_synthesis` asks, but that `w` may
+/// reach `z` directly. A discrete model is designed for through the bilinear map, which keeps the norm; it fails with
+/// `Singular` if it has poles near both 1 and -1. Go controlsys `HinfSyn`.
+pub fn hinf_synthesis(p: System, measured: u64, controls: u64) -> HinfDesign fails { Error } {
+    let _ = Generalized.of(p, measured, controls)?
+    if p.is_continuous() { return designed(p, p, .Kept, measured, controls)? }
+    // The map needs no pole at -1. Turning the plane about, `z -> -z`, brings those at 1 there instead.
+    let plain: Option<System> = far_from(p, -1.0)?
+    if plain is .Some(c) { return designed(p, c, .Mapped, measured, controls)? }
+    let turned: Option<System> = far_from(mirrored(p)?, -1.0)?
+    let .Some(c) = turned else { fail .Singular }
+    designed(p, c, .Mirrored, measured, controls)?
+}
+
+/// How the plant that a design is made for came from the one it is meant for.
+@derive(Copy)
+priv enum Origin { Kept, Mapped, Mirrored }
+
+/// The model of `z -> -z`.
+priv fn mirrored(s: System) -> System fails { Error } { computed(s.a.scale(-1.0), s.b.scale(-1.0), s.c.clone(), s.d.clone(), s.dt)? }
+
+/// The continuous model that a bilinear map makes of `s`, unless it has a pole near `z`.
+priv fn far_from(s: System, z: f64) -> Option<System> fails { Error } {
+    for p in s.poles()? { if std.f64.hypot(p.re - z, p.im) < 1e-6 { return .None } }
+    .Some(untustin(s, 2.0 / s.dt)?)
+}
+
+/// A solution of the game that `u` plays against `w` at one bound: Riccati solutions and gains.
+priv struct Game { gamma: f64, x: Matrix, f: Matrix, y: Matrix, l: Matrix }
+
+/// A plant scaled so that `d12 = [0; I]` and `d21 = [0 I]`, and what turns a controller for it into one for the plant.
+priv struct Aligned { g: Generalized, a: Matrix, b1: Matrix, b2: Matrix, c1: Matrix, c2: Matrix, d11: Matrix, su: Matrix, sy: Matrix }
+
+priv fn Generalized.aligned_plant(g: Generalized) -> Aligned fails { Error } {
+    let (qz, su) = aligned(g.d12())?
+    let (qw, sy) = aligned(g.d21().transpose())?
+    Aligned {
+        a: g.p.a.clone(), b1: g.b1().mul(qw), b2: g.b2().mul(su), c1: qz.transpose().mul(g.c1()), c2: sy.transpose().mul(g.c2()),
+        d11: qz.transpose().mul(g.d11()).mul(qw), su, sy: sy.transpose(),
+        g: Generalized { p: g.p.clone(), m1: g.m1, m2: g.m2, p1: g.p1, p2: g.p2 },
+    }
+}
+
+/// Designs for the continuous plant `c`, and checks what comes of it on `p`.
+priv fn designed(p: System, c: System, origin: Origin, measured: u64, controls: u64) -> HinfDesign fails { Error } {
+    let g = Generalized.of(c, measured, controls)?
+    let t = g.aligned_plant()?
+    // Any controller that stabilizes the plant shows a norm that can be had.
+    let start = g.checked(p, g.least_h2()?, origin, std.f64.INFINITY)?
+    let (high, low) = (start.peak.gain, t.least_bound()?)
+    let least = 1e-9 * high
+    while high - low > 0.1 * GAMMA_TOLERANCE * high && high > least {
+        let middle = if low > 0.0 { std.f64.sqrt(low) * std.f64.sqrt(high) } else { 0.1 * high }
+        if t.game(middle)? is .Some(_) { high = middle } else { low = middle }
+        if low == 0.0 && high <= least { break }
+    }
+    let off = GAMMA_TOLERANCE * 0.5
+    let best: Option<HinfDesign> = .None
+    let least_seen = start.peak.gain
+    while high * (1.0 + off) < start.peak.gain {
+        let gamma = high * (1.0 + off)
+        if t.game(gamma)? is .Some(played) {
+            // The controller without direct gain helps where the usual one does not close the loop.
+            for direct in [true, false] {
+                let tried: Option<HinfDesign> = try { .Some(g.checked(p, t.controller(played, direct)?, origin, gamma)?) } catch {
+                    Error.Inaccurate { .. } => .None, Error.Singular => .None, Error.Overflow => .None, Error.NotConverged => .None,
+                    Error.AlgebraicLoop => .None, Error.Unstable => .None, Error.AtPole => .None, Error.NotPositiveDefinite => .None,
+                    e => fail e,
+                }
+                let .Some(d) = tried else { continue }
+                if d.peak.gain <= gamma { return d }
+                if d.peak.gain < least_seen {
+                    least_seen = d.peak.gain
+                    best = .Some(HinfDesign { controller: d.controller.clone(), closed_loop: d.closed_loop.clone(), peak: d.peak, bound: d.peak.gain })
+                }
+            }
+        }
+        off *= 4.0
+    }
+    best ?? start
+}
+
+/// Closes the loop of `p` with a controller for `d22 = 0`, or fails if it is not stable.
+priv fn Generalized.checked(g: Generalized, p: System, k: System, origin: Origin, bound: f64) -> HinfDesign fails { Error } {
+    let own = g.shifted(k)?
+    let names = own.names.clone()
+    if !(origin is .Kept) { own = tustin(own, p.dt, 2.0 / p.dt)? }
+    if origin is .Mirrored { own = mirrored(own)? }
+    own.names = names
+    let closed_loop = lft(p, own, g.m2, g.p2)?
+    if !closed_loop.is_stable()? { fail .Unstable }
+    let peak = closed_loop.hinf_norm()?
+    HinfDesign { controller: own, closed_loop, peak, bound: if bound.is_finite() { bound } else { peak.gain } }
+}
+
+/// No controller does better than this at infinite frequency.
+priv fn Aligned.least_bound(t: Aligned) -> f64 fails { Error } {
+    let out: f64 = 0.0
+    let (free_z, free_w) = (t.g.p1 - t.g.m2, t.g.m1 - t.g.p2)
+    for m in [part(t.d11, 0, 0, free_z, t.g.m1), part(t.d11, 0, 0, t.g.p1, free_w)] {
+        let (_, values) = left_vectors(m)?
+        if !values.is_empty() { out = std.num.max(out, values[0]) }
+    }
+    out
+}
+
+/// The solution of the game at `gamma`, if `u` can win it.
+priv fn Aligned.game(t: Aligned, gamma: f64) -> Option<Game> fails { Error } {
+    if !(gamma > t.least_bound()?) { return .None }
+    let by = 1.0 / gamma
+    let (d12, d21) = (stacked(Matrix.zeros(t.g.p1 - t.g.m2, t.g.m2), Matrix.identity(t.g.m2)), beside(Matrix.zeros(t.g.p2, t.g.m1 - t.g.p2), Matrix.identity(t.g.p2)))
+    let .Some((x, kx)) = saddle(t.a, beside(t.b1.scale(by), t.b2), t.c1, beside(t.d11.scale(by), d12), t.g.m1)? else { return .None }
+    let .Some((y, ky)) = saddle(t.a.transpose(), stacked(t.c1.scale(by), t.c2).transpose(), t.b1.transpose(), stacked(t.d11.scale(by), d21).transpose(), t.g.p1)? else { return .None }
+    let coupled: f64 = 0.0
+    for v in eigenvalues(x.mul(y))? { coupled = std.num.max(coupled, v.abs()) }
+    if !(coupled < gamma * gamma) { return .None }
+    // Undo the scaling of `w` and `z`.
+    for i in 0..t.g.m1 { for j in 0..kx.cols { kx.data[i * kx.cols + j] *= by } }
+    for i in 0..t.g.p1 { for j in 0..ky.cols { ky.data[i * ky.cols + j] *= by } }
+    .Some(Game { gamma, x, f: kx.scale(-1.0), y, l: ky.transpose().scale(-1.0) })
+}
+
+/// The stabilizing `x >= 0` of the Riccati equation whose cost is `|c x + d v|^2` less the square of the first `against` of the
+/// inputs `v`, and its gain, if there is one.
+priv fn saddle(a: Matrix, b: Matrix, c: Matrix, d: Matrix, against: u64) -> Option<(Matrix, Matrix)> fails { Error } {
+    let (n, r, s) = (a.rows, gram(d), c.transpose().mul(d))
+    for i in 0..against { r.data[i * r.cols + i] -= 1.0 }
+    let p = Regulator { time: .Continuous, a: a.clone(), b: b.clone(), q: gram(c), r: r.clone(), s: s.clone() }
+    let x = try { stable_subspace(p)? } catch {
+        Error.NoStabilizingSolution => return .None,
+        Error.NotConverged => return .None,
+        Error.Overflow => return .None,
+        e => fail e,
+    }
+    let gain = Matrix.zeros(r.rows, n)
+    for step_number in 0u64..3 {
+        let .Some(k) = solve(r, b.transpose().mul(x).add(1.0, s.transpose())) else { return .None }
+        gain = move k
+        let loop_a = a.add(-1.0, b.mul(gain))
+        if !loop_a.is_finite() || !(rightmost(eigenvalues(loop_a)?) < 0.0) { return .None }
+        if step_number == 2 { break }
+        let half = loop_a.transpose().mul(x)
+        let residual = half.add(1.0, half.transpose()).add(1.0, gram(c.add(-1.0, d.mul(gain)))).add(-1.0, gram(part(gain, 0, 0, against, n)))
+        let .Some(step) = unapply(factor(loop_a.transpose(), .Continuous)?, residual, .NoTrans) else { return .None }
+        if norm1(step) > 0.1 * norm1(x) { break }
+        x = symmetric_part(x.add(-1.0, step))
+    }
+    let (q, values) = (x.clone(), Vec.filled(n, 0.0f64))
+    if !x.is_finite() || !dlapack.dsyev(.Omit, .Upper, n, mut q.data, n, mut values) { return .None }
+    // Where `x` is 0, rounding shows against what the cost alone would give.
+    if values[0] < -1e-9 * (std.num.max(values[n - 1], 0.0) + relative(norm1(p.q), norm1(a))) { return .None }
+    .Some((x, gain))
+}
+
+/// The controller in the middle of all those within the bound, or if not `direct`, one of them without direct gain,
+/// or with as little as the bound allows.
+priv fn Aligned.controller(t: Aligned, g: Game, direct: bool) -> System fails { Error } {
+    let (n, m1, m2, p1, p2) = (t.a.rows, t.g.m1, t.g.m2, t.g.p1, t.g.p2)
+    let (zf, wf, square) = (p1 - m2, m1 - p2, g.gamma * g.gamma)
+    let (d1111, d1112, d1121, d1122) = (part(t.d11, 0, 0, zf, wf), part(t.d11, 0, wf, zf, p2), part(t.d11, zf, 0, m2, wf), part(t.d11, zf, wf, m2, p2))
+    let .Some(over_z) = solve(Matrix.identity(zf).scale(square).add(-1.0, gram(d1111.transpose())), d1112) else { fail .Singular }
+    let .Some(over_w) = solve(Matrix.identity(wf).scale(square).add(-1.0, gram(d1111)), d1121.transpose()) else { fail .Singular }
+    let d = d1121.mul(d1111.transpose()).mul(over_z).add(1.0, d1122).scale(-1.0)
+    let (f2, l2) = (part(g.f, m1, 0, m2, n), part(g.l, 0, p1, n, p2))
+    let seen = t.c2.add(1.0, part(g.f, wf, 0, p2, n))
+    let moved = t.b2.add(1.0, part(g.l, 0, zf, n, m2))
+    if !direct {
+        let (left, right) = (symmetric_root(symmetric_part(Matrix.identity(m2).add(-1.0, d1121.mul(over_w))))?, symmetric_root(symmetric_part(Matrix.identity(p2).add(-1.0, d1112.transpose().mul(over_z))))?)
+        let .Some(half) = solve(left, d) else { fail .Singular }
+        let .Some(turned) = solve(right, half.transpose()) else { fail .Singular }
+        let (_, sizes) = left_vectors(turned)?
+        // What is taken away must stay within the bound.
+        d = d.scale(1.0 - std.num.min(1.0, 0.9 * g.gamma / std.num.max(sizes[0], 1e-300)))
+    }
+    let enter = moved.mul(d).add(-1.0, l2)
+    let .Some(b) = solve(Matrix.identity(n).add(-1.0 / square, g.y.mul(g.x)), enter) else { fail .Singular }
+    let a = t.a.add(1.0, beside(t.b1, t.b2).mul(g.f)).add(-1.0, b.mul(seen))
+    computed(a, b.mul(t.sy), t.su.mul(f2.add(-1.0, d.mul(seen))), t.su.mul(d).mul(t.sy), 0.0)?
+}

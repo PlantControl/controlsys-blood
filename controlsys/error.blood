@@ -85,6 +85,10 @@ pub enum Error {
     NotMinimal,
     NotSymmetric,
     NotPositiveDefinite,
+    /// A synthesis problem where some control signal costs nothing, or some measurement has no noise, however fast it is.
+    Unweighted,
+    /// A weight whose gain in between is not between the gains at its ends.
+    InvalidWeight,
     /// A result beyond the range of `f64`.
     Overflow,
     /// The eigenvalue iteration did not converge.

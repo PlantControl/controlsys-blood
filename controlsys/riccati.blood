@@ -189,10 +189,25 @@ priv fn Regulator.judge(p: Regulator, x: Matrix) -> Judged fails { Error } {
 
 priv const NEWTON_STEPS: u64 = 6
 
+/// The solution 0, if it is one: the cross weight then pays for all that the states cost. A relative error says nothing
+/// about it, so the error is that of the gain, for a solution as far from 0 as rounding of the weights could move it.
+priv fn Regulator.free(p: Regulator) -> Option<Riccati> fails { Error } {
+    if total(p.s) == 0.0 { return .None }
+    let none = Matrix.zeros(p.a.rows, p.a.rows)
+    let now = p.judge(none)?
+    let left = 8.0 * p.a.rows.to_f64() * EPS * (total(p.q) + total(abs(p.s).mul(abs(now.gain))))
+    let poles = eigenvalues(now.closed)?
+    if total(now.residual) > left || !(p.edge(poles) < -STABILITY_MARGIN * std.num.max(1.0, norm1(now.closed))) { return .None }
+    let .Some(growth) = magnification(factor(now.closed.transpose(), p.time)?) else { return .None }
+    let error = relative(now.to_gain * growth * left + now.gain_rounding, total(now.gain))
+    if error <= ACCURACY { .Some(Riccati { x: none, gain: now.gain.clone(), poles, error }) } else { .None }
+}
+
 priv fn Regulator.answer(p: Regulator) -> Riccati fails { Error } {
     let n = p.a.rows
+    if p.free()? is .Some(f) { return Riccati { x: f.x.clone(), gain: f.gain.clone(), poles: f.poles.clone(), error: f.error } }
     let idle = total(p.q) == 0.0 && total(p.s) == 0.0 && p.edge(eigenvalues(p.a)?) < 0.0
-    let x = if idle { Matrix.zeros(n, n) } else { p.stable_subspace()? }
+    let x = if idle { Matrix.zeros(n, n) } else { stable_subspace(p)? }
     let (now, best, estimate) = (p.judge(x)?, x.clone(), std.f64.INFINITY)
     let next = x.clone()
     for step_number in 0..NEWTON_STEPS {
@@ -237,7 +252,7 @@ priv fn rightmost(poles: [dblas.Complex]) -> f64 {
 
 /// Reads `X = U2 * U1^-1` from a basis `[U1; U2]` of the states and costates that die out. They obey a pencil
 /// with a row for the inputs, which an orthogonal matrix takes away without inverting `R`.
-priv fn Regulator.stable_subspace(p: Regulator) -> Matrix fails { Error } {
+priv fn stable_subspace(p: Regulator) -> Matrix fails { Error } {
     let (n, m) = (p.a.rows, p.b.cols)
     let (one, none) = (Matrix.identity(n), Matrix.zeros(n, n))
     let (at, st, bt) = (p.a.transpose(), p.s.transpose(), p.b.transpose())

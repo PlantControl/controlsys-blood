@@ -252,3 +252,5 @@
 {"version":1,"task_id":"VVY7KC","kind":"claim","at":"2026-12-23T10:38:38.018451Z","agent":"claude-opus-5-6@macbook"}
 {"version":1,"task_id":"VVY7KC","kind":"done","at":"2026-12-23T10:41:31.833293Z","agent":"claude-opus-5-6@macbook","text":"lqe, kalman, kalman_sampled, estimator, regulator, lqg with tracking and current estimates; all match Go."}
 {"version":1,"task_id":"4YIJVJ","kind":"claim","at":"2026-12-23T10:41:31.854096Z","agent":"claude-opus-5-6@macbook"}
+{"version":1,"task_id":"4YIJVJ","kind":"done","at":"2026-12-23T10:48:29.72108Z","agent":"claude-opus-5-6@macbook","text":"h2_synthesis, hinf_synthesis, mixed_synthesis, weighted_plant, weighting; bounds within 1e-4 of Go's. Discrete plants with poles near both 1 and -1 fail with Singular."}
+{"version":1,"task_id":"IHNIFF","kind":"claim","at":"2026-12-23T10:48:29.741583Z","agent":"claude-opus-5-6@macbook"}

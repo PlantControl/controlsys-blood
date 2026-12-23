@@ -1,0 +1,103 @@
+/// Weights, and the mixed-sensitivity plant they make.
+namespace controlsys
+
+/// A single loop whose gain goes from `low` at DC to `high` at the highest frequency, and is `gain` at `frequency`. Its poles
+/// and zeros lie as those of a Butterworth filter of the given order. `gain` must be between the sizes of `low` and `high`,
+/// or it fails with `InvalidWeight`; so do ends of opposite sign with an order above 1. A discrete one, for `dt` above 0, comes
+/// from a bilinear map that keeps the gain at `frequency`. Go controlsys `Makeweight`.
+pub fn weighting(low: f64, frequency: f64, gain: f64, high: f64, dt: f64 = 0.0, order: u64 = 1) -> System fails { Error } {
+    if !(low.is_finite() && high.is_finite() && gain.is_finite()) { fail .NotFinite }
+    if !(dt >= 0.0) || !dt.is_finite() { fail .InvalidSampleTime }
+    if !(frequency > 0.0) || !frequency.is_finite() || frequency * dt >= std.f64.PI { fail .InvalidFrequency }
+    if order == 0 { fail .InvalidOrder }
+    let (dc, hf) = (low.abs(), high.abs())
+    if !(dc < gain && gain < hf) && !(dc > gain && gain > hf) || order > 1 && low * high < 0.0 { fail .InvalidWeight }
+    let n = order.to_f64()
+    let radius = frequency * std.f64.pow((gain - hf) / (dc - gain) * ((gain + hf) / (dc + gain)), 0.5 / n)
+    let sign = if low < 0.0 || high < 0.0 { -1.0 } else { 1.0 }
+    let out = Roots { zeros: [], poles: around(radius, order), gain: sign * hf }
+    if order == 1 && low * high < 0.0 {
+        out.zeros = [real(radius * dc / hf)]
+        out.gain = high
+    } else if hf > 0.0 { out.zeros = around(radius * std.f64.pow(dc / hf, 1.0 / n), order) } else {
+        out.gain = sign * dc
+        for _ in 0..order { out.gain *= radius }
+    }
+    let w = Zpk.of(1, 1, [out], 0.0)?.system()?
+    if dt == 0.0 { w } else { w.c2d(dt, .TustinAt { frequency })? }
+}
+
+/// The poles of a Butterworth filter, on a circle of the given radius.
+priv fn around(radius: f64, order: u64) -> Vec<dblas.Complex> {
+    let out: Vec<dblas.Complex> = []
+    for k in 0..order / 2 {
+        let angle = 0.5 * std.f64.PI * (2 * k + 1).to_f64() / order.to_f64()
+        let p = dblas.Complex { re: -radius * std.f64.sin(angle), im: radius * std.f64.cos(angle) }
+        out.push(p)
+        out.push(p.conj())
+    }
+    if order % 2 == 1 { out.push(real(-radius)) }
+    out
+}
+
+/// What a mixed-sensitivity design weighs. Each weight is a single loop for all signals alike, or has as many inputs and
+/// outputs as there are signals. One left out costs nothing.
+pub struct Weights { pub error: Option<System>, pub control: Option<System>, pub output: Option<System> }
+
+/// The plant with inputs `[w; u]` and outputs `[error * e; control * u; output * y; e]`, where `y = g u` and `e = w - y`. With
+/// `u = k e` it is `[error * S; control * k S; output * T]`. Its signals are named w, u, z1, z2, z3 and e. Go controlsys
+/// `Augw`.
+pub fn weighted_plant(g: System, weights: Weights) -> System fails { Error } {
+    let (nu, ny) = (g.inputs(), g.outputs())
+    let pass = ny + nu
+    let split = Matrix.zeros(pass + nu, pass)
+    for i in 0..pass { split.data[i * pass + i] = 1.0 }
+    for i in 0..nu { split.data[(pass + i) * pass + ny + i] = 1.0 }
+    let inner = g.clone()
+    inner.names = signal_names(g)
+    let inside = series(System.gain(split, g.dt)?, append([System.gain(Matrix.identity(pass), g.dt)?, inner])?)?
+
+    let (e, u, y) = (beside(beside(Matrix.identity(ny), Matrix.zeros(ny, nu)), Matrix.identity(ny).scale(-1.0)), beside(beside(Matrix.zeros(nu, ny), Matrix.identity(nu)), Matrix.zeros(nu, ny)), beside(Matrix.zeros(ny, pass), Matrix.identity(ny)))
+    let (rows, models): (Matrix, Vec<System>) = (Matrix.zeros(0, pass + ny), [])
+    let output: Vec<str> = []
+    if spread_weight(weights.error, ny, g.dt)? is .Some(w) {
+        rows = stacked(rows, e)
+        models.push(w.clone())
+        for v in many("z1", ny) { output.push(v.clone()) }
+    }
+    if spread_weight(weights.control, nu, g.dt)? is .Some(w) {
+        rows = stacked(rows, u)
+        models.push(w.clone())
+        for v in many("z2", nu) { output.push(v.clone()) }
+    }
+    if spread_weight(weights.output, ny, g.dt)? is .Some(w) {
+        rows = stacked(rows, y)
+        models.push(w.clone())
+        for v in many("z3", ny) { output.push(v.clone()) }
+    }
+    models.push(System.gain(Matrix.identity(ny), g.dt)?)
+    for v in many("e", ny) { output.push(v.clone()) }
+    let p = series(series(inside, System.gain(stacked(rows, e), g.dt)?)?, append(models)?)?
+    let input = many("w", ny)
+    for v in many("u", nu) { input.push(v.clone()) }
+    p.names = Names { input, output, state: p.state_names() }
+    p
+}
+
+priv fn many(name: str, count: u64) -> Vec<str> { if count == 1 { [name.clone()] } else { ["${name}(${i + 1})" for i in 0..count] } }
+
+priv fn spread_weight(w: Option<System>, size: u64, dt: f64) -> Option<System> fails { Error } {
+    let .Some(s) = w else { return .None }
+    if s.dt != dt { fail .DomainMismatch }
+    if s.inputs() == size && s.outputs() == size { return .Some(s.clone()) }
+    if s.inputs() != 1 || s.outputs() != 1 { fail .DimensionMismatch }
+    let copies = [s.clone() for _ in 0..size]
+    .Some(append(copies)?)
+}
+
+/// The controller `u = k e` that makes the largest gain of `[error * S; control * k S; output * T]` over all frequencies nearly
+/// least. For a continuous `g` without direct gain, `control` must have some, or it fails with `Unweighted`. Go controlsys
+/// `Mixsyn`.
+pub fn mixed_synthesis(g: System, weights: Weights) -> HinfDesign fails { Error } {
+    hinf_synthesis(weighted_plant(g, weights)?, g.outputs(), g.inputs())?
+}
