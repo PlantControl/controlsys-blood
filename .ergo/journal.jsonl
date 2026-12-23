@@ -267,3 +267,7 @@
 {"version":1,"task_id":"R6RRAE","kind":"created","at":"2026-12-23T14:43:39.622673Z"}
 {"version":1,"task_id":"TVX6YD","kind":"created","at":"2026-12-23T14:43:39.643796Z"}
 {"version":1,"task_id":"R6RRAE","kind":"claim","at":"2026-12-23T14:44:27.969005Z","agent":"coordinator@main"}
+{"version":1,"task_id":"UYTHJY","kind":"claim","at":"2026-12-23T14:46:06.889993Z","agent":"coordinator@main"}
+{"version":1,"task_id":"R6RRAE","kind":"done","at":"2026-12-23T14:47:12.012161Z","agent":"coordinator@main","text":"Descriptor wraps a System, so all four kinds of delay work; tests compare responses across conversions"}
+{"version":1,"task_id":"UYTHJY","kind":"done","at":"2026-12-23T14:51:00.096344Z","agent":"coordinator@main","text":"care/dare take e; Descriptor has lqr, lqi, kalman, lqg, estimator, regulator; matches Go fixtures"}
+{"version":1,"task_id":"TVX6YD","kind":"claim","at":"2026-12-23T14:51:00.128092Z","agent":"coordinator@main"}

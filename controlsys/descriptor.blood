@@ -266,7 +266,6 @@ pub fn System.inverse(s: System) -> Descriptor fails { Error } {
     if has_outer_delay(s) { fail .DelayUnsupported }
     let (n, m, v) = (s.states(), s.inputs(), s.internal.clone())
     if m != s.outputs() { fail .DimensionMismatch }
-    let q = v.tau.len()
     let (e, h) = if solve(s.d, Matrix.identity(m)) is .Some(back) {
         let (into, shown) = (s.b.mul(back), back.mul(s.c).scale(-1.0))
         let looped = v.left.mul(back)
@@ -285,6 +284,42 @@ pub fn System.inverse(s: System) -> Descriptor fails { Error } {
     model.names.input = s.output_names()
     model.names.output = s.input_names()
     Descriptor { e, model }
+}
+
+/// `System.estimator` for a model with an `E`, which the estimator then has too: `E z' = A z + B u + L (y - C z - D u)`.
+/// `l` is a gain such as `kalman` gives.
+pub fn Descriptor.estimator(g: Descriptor, l: Matrix, sensors: [u64], known: [u64]) -> Descriptor fails { Error } {
+    Descriptor { e: g.e.clone(), model: g.model.estimator(l, sensors, known)? }
+}
+
+/// `System.regulator` around `Descriptor.estimator`.
+pub fn Descriptor.regulator(g: Descriptor, k: Matrix, l: Matrix) -> Descriptor fails { Error } {
+    Descriptor { e: g.e.clone(), model: g.model.regulator(k, l)? }
+}
+
+/// `System.lqr` for a model whose `E` can be inverted, and `Singular` for others. The result is that for the explicit
+/// model, but `E` is not inverted in ordinary precision on the way.
+pub fn Descriptor.lqr(g: Descriptor, q: Matrix, r: Matrix, cross: Option<Matrix> = .None) -> Riccati fails { Error } {
+    lqr_with(g.model, .Some(g.e.clone()), q, r, cross)?
+}
+
+/// `System.lqi` for a model whose `E` can be inverted, as in `lqr`.
+pub fn Descriptor.lqi(g: Descriptor, q: Matrix, r: Matrix, cross: Option<Matrix> = .None) -> Riccati fails { Error } {
+    lqi_with(g.model, .Some(g.e.clone()), q, r, cross)?
+}
+
+/// `System.kalman` for `E x' = A x + B w`, where `E` can be inverted. The gain is that of `Descriptor.estimator`, which is
+/// `E` times the gain for the explicit model.
+pub fn Descriptor.kalman(g: Descriptor, qn: Matrix, rn: Matrix, cross: Option<Matrix> = .None) -> Riccati fails { Error } {
+    let s = g.model
+    if s.has_delay() { fail .DelayUnsupported }
+    kalman_gain(s.a, s.b, s.c, s.d, qn, rn, cross, domain(s), .Some(g.e.clone()))?
+}
+
+/// `System.lqg` for `E x' = A x + B u + w`, where `E` can be inverted. The regulator is as in `lqr` and the filter as in
+/// `kalman`; `current.process` and `current.noise` are for the `w` of this equation. The controller is an explicit model.
+pub fn Descriptor.lqg(g: Descriptor, cost: Matrix, noise: Matrix, task: Task = .Regulate, measured: Measured = .Before) -> Lqg fails { Error } {
+    lqg_with(g.model, .Some(g.e.clone()), cost, noise, task, measured)?
 }
 
 /// A model for a transfer function that may be improper.

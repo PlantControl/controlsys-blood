@@ -1,0 +1,144 @@
+namespace controlsys
+
+test "Riccati results with an E match Go controlsys in both time domains" {
+    for t in implicit_fixtures() {
+        let g = Descriptor.of(matrix(t.n, t.n, t.e), matrix(t.n, t.n, t.a), matrix(t.n, t.m, t.b), matrix(t.p, t.n, t.c), matrix(t.p, t.m, t.d), t.dt)?
+        let (size, small) = ([t.n, t.n + t.p, t.m][t.kind], [t.m, t.m, t.p][t.kind])
+        let (q, r, s) = (matrix(size, size, t.q), matrix(small, small, t.r), matrix(size, small, t.s))
+        let found = if t.kind == 1 { g.lqi(q, r, .Some(s))? } else if t.kind == 2 { g.kalman(q, r, .Some(s))? } else if t.dt == 0.0 {
+            care(g.model.a, g.model.b, q, r, .Some(s), .Some(g.e.clone()))?
+        } else { dare(g.model.a, g.model.b, q, r, .Some(s), .Some(g.e.clone()))? }
+        assert off(found.x, t.x) <= 1e-10
+        assert off(found.gain, t.gain) <= 1e-10
+        for p in found.poles { assert if t.dt > 0.0 { p.abs() < 1.0 } else { p.re < 0.0 } }
+    }
+}
+
+/// `E` with singular values from 1 down to `least`, turned at random.
+priv fn graded(n: u64, least: f64, seed: f64) -> Matrix fails { Error } {
+    let (u, _) = left_vectors(noise(n, n, seed))?
+    let (v, _) = left_vectors(noise(n, n, seed + 1.0))?
+    let sizes = Matrix.identity(n)
+    for i in 0..n { sizes.data[i * n + i] = std.f64.pow(least, i.to_f64() / (n - 1).to_f64()) }
+    u.mul(sizes).mul(v.transpose())
+}
+
+/// Entries of 24 bits, so that products of two are exact.
+priv fn short(m: Matrix) -> Matrix {
+    let out = m.clone()
+    for v in mut out.data {
+        let c = 536870913.0 * v
+        v = c - (c - v)
+    }
+    out
+}
+
+test "equations multiplied by E keep their solution however E is conditioned, or say that they do not" {
+    let answered: u64 = 0
+    for least in [1.0f64, 1e-3, 1e-6, 1e-9, 1e-12] {
+        for seed in [0.3f64, 1.1, 2.6] {
+            for dt in [0.0f64, 0.1] {
+                let n: u64 = 4
+                let (a, b, e) = (short(noise(n, n, seed)), short(noise(n, 2, seed + 0.5)), short(graded(n, least, seed))?)
+                let (q, r) = (Matrix.identity(n), Matrix.identity(2))
+                let plain = if dt == 0.0 { care(a, b, q, r)? } else { dare(a, b, q, r)? }
+                let (ea, eb) = (wide_mul(wide(e), wide(a)), wide_mul(wide(e), wide(b)))
+                let g = Descriptor.of(e.clone(), ea.hi.clone(), eb.hi.clone(), Matrix.zeros(1, n), Matrix.zeros(1, 2), dt)?
+                // Rounding of E A and E B moves the problem by as much as E^-1 lets it.
+                let slack = 1e3 * EPS / least + 1e-13
+                try {
+                    let found = g.lqr(q, r)?
+                    assert off(found.x, plain.x.data) <= slack
+                    assert off(found.gain, plain.gain.data) <= slack
+                    assert worst_match(found.poles, plain.poles, 1.0) <= 10.0 * slack
+                    let whole = if dt == 0.0 { care(ea.hi, eb.hi, q, r, .None, .Some(e.clone()))? } else { dare(ea.hi, eb.hi, q, r, .None, .Some(e.clone()))? }
+                    // Going back takes E twice, and each may cost as many digits.
+                    let back = wide_mul(wide_mul(wide(e.transpose()), wide(whole.x)), wide(e)).hi
+                    assert off(back, found.x.data) <= 1e3 * EPS / (least * least) + 1e-13
+                    answered += 1
+                } catch { e => { assert e is .Inaccurate { .. } } }
+            }
+        }
+    }
+    assert answered >= 24
+}
+
+test "a scalar with an E has the solution by hand, in any units" {
+    // 2 e a x - e^2 b^2 x^2 / r + q = 0 for e = 4, a = -1, b = 2, q = 3, r = 1: 64 x^2 + 8 x - 3 = 0.
+    let one = matrix_of(1.0)
+    let want = (-8.0 + (64.0f64 + 768.0).sqrt()) / 128.0
+    let found = care(matrix_of(-1.0), matrix_of(2.0), matrix_of(3.0), one, .None, .Some(matrix_of(4.0)))?
+    assert (found.x.at(0, 0) - want).abs() <= 1e-15
+    assert (found.gain.at(0, 0) - 8.0 * want).abs() <= 1e-15
+    let small = (-200.0f64).exp2()
+    let tiny = care(matrix_of(-small), matrix_of(2.0 * small), matrix_of(3.0), one, .None, .Some(matrix_of(4.0 * small)))?
+    assert (tiny.x.at(0, 0) * small * small / want - 1.0).abs() <= 1e-14
+}
+
+test "the filter and the controller of a model with an E are those of its explicit model" {
+    for dt in [0.0f64, 0.1] {
+        let n: u64 = 3
+        let e = noise(n, n, 0.9).add(2.5, Matrix.identity(n))
+        let s = System.of(noise(n, n, 0.2).scale(0.7), noise(n, 2, 1.0), noise(2, n, 2.0), noise(2, 2, 3.0).scale(0.2), dt)?
+        s.set_input_names(["u1", "u2"])?
+        s.set_output_names(["y1", "y2"])?
+        let g = Descriptor { e: e.clone(), model: s.clone() }
+        g.model.a = e.mul(s.a)
+        g.model.b = e.mul(s.b)
+        let (cost, noises) = (gram(noise(5, 5, 4.0)).add(1.0, Matrix.identity(5)), gram(noise(5, 5, 5.0)).add(1.0, Matrix.identity(5)))
+        let side = diagonal(e, Matrix.identity(2))
+        let moved = symmetric_part(side.mul(noises).mul(side.transpose()))
+        let weight = matrix(2, 2, [2.0, 0.3, 0.3, 1.0])
+        for task in [Task.Regulate, Task.Track { weight: weight.clone() }, Task.TrackError { weight: weight.clone() }] {
+            for measured in [Measured.Before, Measured.Now] {
+                if measured == .Now && dt == 0.0 { continue }
+                let (want, got) = (s.lqg(cost, noises, task, measured)?, g.lqg(cost, moved, task, measured)?)
+                assert differ(got.controller, want.controller, [0.1, 0.7, 3.0, 20.0])? <= 1e-11
+                assert got.controller.input_names() == want.controller.input_names() && got.controller.output_names() == ["u1", "u2"]
+                assert off(got.filter.x, want.filter.x.data) <= 1e-12
+                assert off(got.filter.gain, e.mul(want.filter.gain).data) <= 1e-12
+                if want.current is .Some(w) {
+                    let .Some(h) = got.current else { fail Error.Singular }
+                    assert off(h.state, w.state.data) <= 1e-12
+                    assert off(h.process, e.mul(w.process).data) <= 1e-12
+                    assert off(h.noise.mul(e), w.noise.data) <= 1e-12
+                }
+            }
+        }
+        let (k, l) = (g.lqr(Matrix.identity(n), Matrix.identity(2))?.gain, g.kalman(Matrix.identity(2), Matrix.identity(2))?.gain)
+        let (plain, plain_l) = (s.lqr(Matrix.identity(n), Matrix.identity(2))?.gain, s.kalman(Matrix.identity(2), Matrix.identity(2))?.gain)
+        assert differ(g.regulator(k, l)?.system()?, s.regulator(plain, plain_l)?, [0.0, 0.7, 3.0])? <= 1e-11
+        assert differ(g.estimator(l, [], [0, 1])?.system()?, s.estimator(plain_l, [], [0, 1])?, [0.0, 0.7, 3.0])? <= 1e-11
+    }
+}
+
+test "an E that cannot be inverted is refused" {
+    let g = Descriptor.of(matrix(2, 2, [1.0, 2.0, 2.0, 4.0]), noise(2, 2, 0.1), noise(2, 1, 0.2), noise(1, 2, 0.3), Matrix.zeros(1, 1), 0.0)?
+    let one = matrix_of(1.0)
+    assert (try { let _ = g.lqr(Matrix.identity(2), one)?; false } catch { e => e == Error.Singular })
+    assert (try { let _ = g.kalman(one, one)?; false } catch { e => e == Error.Singular })
+    assert (try { let _ = care(one, one, one, one, .None, .Some(Matrix.zeros(1, 1)))?; false } catch { e => e == Error.Singular })
+    assert (try { let _ = care(one, one, one, one, .None, .Some(Matrix.identity(2)))?; false } catch { e => e == Error.DimensionMismatch })
+    g.set_input_delay([1.0])?
+    assert (try { let _ = g.lqr(Matrix.identity(2), one)?; false } catch { e => e == Error.DelayUnsupported })
+}
+
+test "a pole that E brings near the boundary is not moved by rounding" {
+    // x = q + (a / e)^2 x, where a / e is within 1e-8 of 1 and has no exact value.
+    for e in [3.0f64, 7.0, 11.0] {
+        let a = e * (1.0 - 1e-8)
+        let found = dare(matrix_of(a), matrix_of(0.0), matrix_of(1.0), matrix_of(1.0), .None, .Some(matrix_of(e)))?
+        assert (found.x.at(0, 0) * (e - a) * (e + a) - 1.0).abs() <= 1e-14
+    }
+}
+
+test "a solution whose large part is rounding is refused, though the regulator is known" {
+    // The direction v costs nothing, and E all but removes it, so v^T X v is a rounding error over 1e-14.
+    let v = matrix(2, 1, [0.6, 0.8])
+    let along = v.mul(v.transpose())
+    let (e, q, one) = (Matrix.identity(2).add(1e-7 - 1.0, along), Matrix.identity(2).add(-1.0, along), matrix_of(1.0))
+    let g = Descriptor.of(e.clone(), e.scale(-1.0), e.mul(matrix(2, 1, [1.0, -0.5])), Matrix.zeros(1, 2), Matrix.zeros(1, 1), 0.0)?
+    let plain = care(Matrix.identity(2).scale(-1.0), matrix(2, 1, [1.0, -0.5]), q, one)?
+    assert off(g.lqr(q, one)?.x, plain.x.data) <= 1e-8
+    assert (try { let _ = care(g.model.a, g.model.b, q, one, .None, .Some(e))?; false } catch { e => e is .Inaccurate { .. } })
+}

@@ -7,7 +7,15 @@ namespace controlsys
 pub struct Riccati { pub x: Matrix, pub gain: Matrix, pub poles: Vec<dblas.Complex>, pub error: f64 }
 
 /// The equation to solve. The cost of a state and input is `x^T Q x + 2 x^T S u + u^T R u`.
-priv struct Regulator { time: Time, a: Matrix, b: Matrix, q: Matrix, r: Matrix, s: Matrix }
+priv struct Regulator {
+    time: Time, a: Matrix, b: Matrix, q: Matrix, r: Matrix, s: Matrix,
+    /// What `a` and `b` lack in ordinary precision, and how many times the rounding of `Wide` numbers they may still be off.
+    a_rest: Matrix, b_rest: Matrix, blur: f64,
+}
+
+priv fn posed(time: Time, a: Wide, b: Wide, blur: f64, q: Matrix, r: Matrix, s: Matrix) -> Regulator {
+    Regulator { time, a: a.hi.clone(), b: b.hi.clone(), q: q.clone(), r: r.clone(), s: s.clone(), a_rest: a.lo.clone(), b_rest: b.lo.clone(), blur }
+}
 
 /// A positive definite weight scaled to a unit diagonal, `R = D^-1 S D^-1`, with `S = U^T U`.
 priv struct Weight { d: Vec<f64>, u: Matrix, condition: f64 }
@@ -45,16 +53,77 @@ priv fn definite_solve(r: Matrix, m: Matrix) -> Matrix fails { Error } { Weight.
 ///
 /// Takes the stable subspace of a pencil that needs no inverse of `R`, corrects it by Newton steps, and
 /// estimates the error from the residual. Answers above `ACCURACY` are refused with `Inaccurate`.
-pub fn care(a: Matrix, b: Matrix, q: Matrix, r: Matrix, cross: Option<Matrix> = .None) -> Riccati fails { Error } {
-    riccati(a, b, q, r, cross, .Continuous)?
+///
+/// With `e`, a matrix `E` that can be inverted, the states obey `E x' = A x + B u`, and the equation is
+/// `A^T X E + E^T X A - (E^T X B + S) R^-1 (B^T X E + S^T) + Q = 0`. The gain and the poles are then those of the explicit
+/// model, whose own solution is `E^T X E`.
+pub fn care(a: Matrix, b: Matrix, q: Matrix, r: Matrix, cross: Option<Matrix> = .None, e: Option<Matrix> = .None) -> Riccati fails { Error } {
+    generalized(a, b, q, r, cross, .Continuous, e)?
 }
 
-/// The same for `A^T X A - X - (A^T X B + S) (R + B^T X B)^-1 (B^T X A + S^T) + Q = 0`. `A` may be singular.
-pub fn dare(a: Matrix, b: Matrix, q: Matrix, r: Matrix, cross: Option<Matrix> = .None) -> Riccati fails { Error } {
-    riccati(a, b, q, r, cross, .Discrete)?
+/// The same for `A^T X A - X - (A^T X B + S) (R + B^T X B)^-1 (B^T X A + S^T) + Q = 0`. `A` may be singular. With `e`, for
+/// `E x[k+1] = A x[k] + B u[k]`, the second term is `E^T X E`.
+pub fn dare(a: Matrix, b: Matrix, q: Matrix, r: Matrix, cross: Option<Matrix> = .None, e: Option<Matrix> = .None) -> Riccati fails { Error } {
+    generalized(a, b, q, r, cross, .Discrete, e)?
 }
 
-priv fn riccati(a: Matrix, b: Matrix, q: Matrix, r: Matrix, cross: Option<Matrix>, time: Time) -> Riccati fails { Error } {
+/// `riccati`, but with the solution of the equation that has `e` in it.
+priv fn generalized(a: Matrix, b: Matrix, q: Matrix, r: Matrix, cross: Option<Matrix>, time: Time, e: Option<Matrix>) -> Riccati fails { Error } {
+    let found = riccati(a, b, q, r, cross, time, e)?
+    let .Some(given) = e else { return found }
+    let (back, _) = inverted(given)?
+    let x = symmetric_part(wide_mul(wide_mul(wide_transpose(back), wide(found.x)), back).hi)
+    if !x.is_finite() { fail .Overflow }
+    // The errors of the explicit solution may be as large as its diagonal allows.
+    let n = given.rows
+    let reach = abs(found.x)
+    for i in 0..n { for j in 0..n { reach.data[i * n + j] = std.num.max(reach.at(i, j), (found.x.at(i, i).abs() * found.x.at(j, j).abs()).sqrt()) } }
+    let size = abs(back.hi)
+    let estimate = relative((found.error + 2.0 * EPS) * total(size.transpose().mul(reach).mul(size)), total(x))
+    if !(estimate <= ACCURACY) { fail .Inaccurate { estimate } }
+    Riccati { x, gain: found.gain.clone(), poles: found.poles.clone(), error: std.num.max(found.error, estimate) }
+}
+
+/// The inverse in twice the usual precision, and how many times the rounding of that it may be off.
+priv fn inverted(e: Matrix) -> (Wide, f64) fails { Error } {
+    let n = e.rows
+    if e.cols != n { fail .DimensionMismatch }
+    if !e.is_finite() { fail .NotFinite }
+    let one = Vec.filled(n, 1.0f64)
+    let rows = even_rows(e)?
+    let columns = even_rows(sided(rows, e, one).transpose())?
+    let even = sided(rows, e, columns)
+    let .Some(rough) = solve(even, Matrix.identity(n)) else { fail .Singular }
+    let (x, condition, off) = (wide(rough), std.num.max(1.0f64, norm1(even) * norm1(rough)), std.f64.INFINITY)
+    for _ in 0..REFINEMENTS {
+        let left = wide_add(wide(Matrix.identity(n)), -1.0, wide_mul(wide(even), x))
+        let step = rough.mul(left.hi)
+        x = wide_add(x, 1.0, wide(step))
+        off = total(step) / total(x.hi)
+        if off <= EPS * EPS * condition { break }
+    }
+    if n > 0 && !(off <= EPS * EPS * condition) { fail .Singular }
+    let out = Wide { hi: sided(columns, x.hi, rows), lo: sided(columns, x.lo, rows) }
+    if !out.hi.is_finite() { fail .Overflow }
+    (out, condition)
+}
+
+priv const REFINEMENTS: u64 = 12
+
+/// Powers of two that bring the largest entry of each row near 1.
+priv fn even_rows(m: Matrix) -> Vec<f64> fails { Error } {
+    let out: Vec<f64> = []
+    for i in 0..m.rows {
+        let size: f64 = 0.0
+        for j in 0..m.cols { size = std.num.max(size, m.at(i, j).abs()) }
+        if size == 0.0 { fail .Singular }
+        out.push(power(1.0 / size))
+    }
+    out
+}
+
+/// Solves the equation of the explicit model, which is `e^-1 a` and `e^-1 b` where there is an `e`.
+priv fn riccati(a: Matrix, b: Matrix, q: Matrix, r: Matrix, cross: Option<Matrix>, time: Time, e: Option<Matrix> = .None) -> Riccati fails { Error } {
     let (n, m) = (a.rows, b.cols)
     let s = match cross {
         .Some(v) => v.clone(),
@@ -67,12 +136,21 @@ priv fn riccati(a: Matrix, b: Matrix, q: Matrix, r: Matrix, cross: Option<Matrix
     if !(a.is_finite() && b.is_finite() && q.is_finite() && r.is_finite() && s.is_finite()) { fail .NotFinite }
     if !is_symmetric(q) || !is_symmetric(r) { fail .NotSymmetric }
     let _ = Weight.of(r)?
-    let given = Regulator { time, a: a.clone(), b: b.clone(), q: symmetric_part(q), r: symmetric_part(r), s }
+    let (rates, drive, blur) = (wide(a), wide(b), 1.0f64)
+    if e is .Some(left) {
+        if left.rows != n { fail .DimensionMismatch }
+        let (back, off) = inverted(left)?
+        rates = wide_mul(back, rates)
+        drive = wide_mul(back, drive)
+        blur = off
+        if !rates.hi.is_finite() || !drive.hi.is_finite() { fail .Overflow }
+    }
+    let given = posed(time, rates, drive, blur, symmetric_part(q), symmetric_part(r), s)
     // Balancing helps badly scaled problems, but can hide the small numbers of others.
     try { given.solved(balance(given))? } catch {
         Error.Inaccurate { .. } => given.solved(Vec.filled(n, 1.0f64))?,
         Error.NoStabilizingSolution => given.solved(Vec.filled(n, 1.0f64))?,
-        e => fail e,
+        other => fail other,
     }
 }
 
@@ -132,6 +210,7 @@ priv fn Regulator.solved(p: Regulator, t: [f64]) -> Riccati fails { Error } {
     let scaled = Regulator {
         time: p.time, a: sided(back, p.a, t), b: b.scale(half), q: q.scale(1.0 / cost),
         r: sided(input, p.r, input), s: sided(t, p.s, input).scale(1.0 / half),
+        a_rest: sided(back, p.a_rest, t), b_rest: sided(back, p.b_rest, input).scale(half), blur: p.blur,
     }
     if !(scaled.a.is_finite() && scaled.b.is_finite() && scaled.q.is_finite() && scaled.r.is_finite() && scaled.s.is_finite()) { fail .Overflow }
     let found = scaled.answer()?
@@ -153,8 +232,8 @@ priv fn Regulator.judge(p: Regulator, x: Matrix) -> Judged fails { Error } {
     if !whole.is_finite() || !reach.is_finite() { fail .NoStabilizingSolution }
     let weight = try { Weight.of(whole)? } catch { Error.NotPositiveDefinite => fail Error.NoStabilizingSolution, e => fail e }
     let gain = weight.solve(reach.add(1.0, p.s.transpose()))
-    let wa = wide(p.a)
-    let wb = wide(p.b)
+    let wa = Wide { hi: p.a.clone(), lo: p.a_rest.clone() }
+    let wb = Wide { hi: p.b.clone(), lo: p.b_rest.clone() }
     let wx = wide(x)
     let ws = wide(p.s)
     let wr = wide(p.r)
@@ -185,7 +264,7 @@ priv fn Regulator.judge(p: Regulator, x: Matrix) -> Judged fails { Error } {
     let steps = (2 * n + 2 * m + 8).to_f64() * EPS
     Judged {
         gain, gain_rounding, closed: closed.hi.clone(), residual: residual.hi.clone(),
-        rounding: steps * steps * terms + norm1(whole) * gain_rounding * gain_rounding,
+        rounding: steps * steps * p.blur * terms + norm1(whole) * gain_rounding * gain_rounding,
         to_gain: norm1(weight.solve(bt)) * (if discrete { norm1(closed.hi) } else { 1.0 }),
     }
 }
@@ -296,21 +375,30 @@ priv fn stable_subspace(p: Regulator) -> Matrix fails { Error } {
 /// Designs the state feedback `u = -gain * x` that minimizes the integral of `x^T Q x + 2 x^T S u + u^T R u`,
 /// or for a discrete model the sum, where `S` is `cross`. For models without delays. `Q` must be positive
 /// semidefinite, which is not checked. Go controlsys `Lqr` and `Dlqr`.
-pub fn System.lqr(s: System, q: Matrix, r: Matrix, cross: Option<Matrix> = .None) -> Riccati fails { Error } {
+pub fn System.lqr(s: System, q: Matrix, r: Matrix, cross: Option<Matrix> = .None) -> Riccati fails { Error } { lqr_with(s, .None, q, r, cross)? }
+
+/// `lqr` for `E x' = A x + B u`.
+priv fn lqr_with(s: System, e: Option<Matrix>, q: Matrix, r: Matrix, cross: Option<Matrix>) -> Riccati fails { Error } {
     if s.has_delay() { fail .DelayUnsupported }
-    riccati(s.a, s.b, q, r, cross, if s.is_continuous() { .Continuous } else { .Discrete })?
+    riccati(s.a, s.b, q, r, cross, domain(s), e)?
 }
+
+priv fn domain(s: System) -> Time { if s.is_continuous() { .Continuous } else { .Discrete } }
 
 /// `lqr` with an integrator of `r - y` for each output `y`, whose states follow those of the model, so that a
 /// constant `r` is tracked without error. `Q` weighs all of them. Go controlsys `Lqi`.
-pub fn System.lqi(s: System, q: Matrix, r: Matrix, cross: Option<Matrix> = .None) -> Riccati fails { Error } {
+pub fn System.lqi(s: System, q: Matrix, r: Matrix, cross: Option<Matrix> = .None) -> Riccati fails { Error } { lqi_with(s, .None, q, r, cross)? }
+
+/// `lqi` for `E x' = A x + B u`.
+priv fn lqi_with(s: System, e: Option<Matrix>, q: Matrix, r: Matrix, cross: Option<Matrix>) -> Riccati fails { Error } {
     if s.has_delay() { fail .DelayUnsupported }
     if s.states() == 0 { fail .NoStates }
     let (n, p) = (s.states(), s.outputs())
     let rate = if s.is_continuous() { 1.0f64 } else { s.dt }
     let kept = if s.is_continuous() { Matrix.zeros(p, p) } else { Matrix.identity(p) }
     let a = blocks(s.a, Matrix.zeros(n, p), s.c.scale(-rate), kept)
-    riccati(a, stacked(s.b, s.d.scale(-rate)), q, r, cross, if s.is_continuous() { .Continuous } else { .Discrete })?
+    let whole: Option<Matrix> = if e is .Some(given) { .Some(diagonal(given, Matrix.identity(p))) } else { .None }
+    riccati(a, stacked(s.b, s.d.scale(-rate)), q, r, cross, domain(s), whole)?
 }
 
 /// Designs a controller for sample time `dt` that minimizes the cost `lqr` gives the continuous model `s`, between

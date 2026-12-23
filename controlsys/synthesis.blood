@@ -221,7 +221,7 @@ priv fn Aligned.game(t: Aligned, gamma: f64) -> Option<Game> fails { Error } {
 priv fn saddle(a: Matrix, b: Matrix, c: Matrix, d: Matrix, against: u64) -> Option<(Matrix, Matrix)> fails { Error } {
     let (n, r, s) = (a.rows, gram(d), c.transpose().mul(d))
     for i in 0..against { r.data[i * r.cols + i] -= 1.0 }
-    let p = Regulator { time: .Continuous, a: a.clone(), b: b.clone(), q: gram(c), r: r.clone(), s: s.clone() }
+    let p = posed(.Continuous, wide(a), wide(b), 1.0, gram(c), r, s)
     let x = try { stable_subspace(p)? } catch {
         Error.NoStabilizingSolution => return .None,
         Error.NotConverged => return .None,
