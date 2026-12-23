@@ -46,3 +46,8 @@
 {"version":1,"task_id":"EWCT6Q","kind":"claim","at":"2026-12-23T07:11:57.319073Z","agent":"claude-opus-5-6@macbook"}
 {"version":1,"task_id":"F6P5LN","kind":"done","at":"2026-12-23T07:13:01.732699Z","agent":"claude-opus-5-6@macbook","text":"dtrmm (16 option sets), dtrmv, dsyrk exact against blas.Ref, NaN in hidden triangles, sizes either side of the block. Also dot, ddot, dnrm2, dgemv."}
 {"version":1,"task_id":"YDNBOS","kind":"done","at":"2026-12-23T07:13:01.764714Z","agent":"claude-opus-5-6@macbook","text":"dsymv, dsyr2, dsyr2k exact against full-matrix dgemm, hidden triangle neither read nor written."}
+{"version":1,"task_id":"EWCT6Q","kind":"done","at":"2026-12-23T07:16:32.661645Z","agent":"claude-opus-5-6@macbook","text":"Norms and dgecon match gonum incl. Hilbert, singular, 1e300 and 1e-300. dlatrs residual-checked on 2400 wild-range triangles. gonum Dlatrs lower path is off by one in its running maximum; harmless because of the overflow margin, fixed in the port."}
+{"version":1,"task_id":"I4KQVT","kind":"claim","at":"2026-12-23T07:16:32.700857Z","agent":"claude-opus-5-6@macbook"}
+{"version":1,"task_id":"I4KQVT","kind":"done","at":"2026-12-23T07:16:32.72496Z","agent":"claude-opus-5-6@macbook","text":"dtrti2, dtrtri, dgetri; singular returns false; |A*inv(A)-I|_1 \u003c= n*eps/rcond up to n=140."}
+{"version":1,"task_id":"LIWVRK","kind":"claim","at":"2026-12-23T07:16:32.738718Z","agent":"claude-opus-5-6@macbook"}
+{"version":1,"task_id":"LIWVRK","kind":"done","at":"2026-12-23T07:16:32.751811Z","agent":"claude-opus-5-6@macbook","text":"dpotf2/dpotrf/dpotrs/dpotri/dpocon/dlauu2/dlauum match gonum; hidden triangle holds NaN and survives; blocked sizes to 200."}

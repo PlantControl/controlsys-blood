@@ -1,0 +1,321 @@
+/// Condition estimates from triangular factors.
+namespace dlapack
+
+const EPS: f64 = 2.220446049250313e-16
+const HUGE: f64 = 1.7976931348623157e308
+const ESTIMATE_LIMIT: u64 = 5
+
+@derive(Copy, Eq)
+pub enum Request { Done, Multiply, MultiplyTrans }
+
+/// What `dlacn2` keeps between calls: the estimate so far, and where it is in the search.
+@derive(Copy)
+pub struct Estimate { value: f64, stage: u64, column: u64, tries: u64 }
+
+pub fn new_estimate() -> Estimate { Estimate { value: 0.0, stage: 0, column: 0, tries: 0 } }
+
+priv fn sign_of(x: f64) -> f64 { if x >= 0.0 { 1.0 } else { -1.0 } }
+
+fn unit_vector(at: u64, mut x: [f64]) {
+    for v in mut x { v = 0.0 }
+    x[at] = 1.0
+}
+
+/// Estimates the 1-norm of a matrix known only through products with it. Call it until it returns
+/// `Done`, each time first replacing `x` with `A * x` or `A^T * x` as it asked. `signs` is scratch.
+pub fn dlacn2(mut x: [f64], mut signs: [f64], mut e: Estimate) -> Request requires x.len() > 0 && signs.len() == x.len() {
+    let n = x.len()
+    if e.stage == 0 {
+        for i in 0..n { x[i] = 1.0 / n.to_f64() }
+        e.stage = 1
+        return .Multiply
+    }
+    if e.stage == 1 {
+        if n == 1 {
+            e.value = x[0].abs()
+            return .Done
+        }
+        e.value = dblas.dasum(n, x, 1)
+        for i in 0..n {
+            signs[i] = sign_of(x[i])
+            x[i] = signs[i]
+        }
+        e.stage = 2
+        return .MultiplyTrans
+    }
+    if e.stage == 2 {
+        e.column = dblas.idamax(n, x, 1)
+        e.tries = 2
+        unit_vector(e.column, mut x)
+        e.stage = 3
+        return .Multiply
+    }
+    if e.stage == 3 {
+        let before = e.value
+        e.value = dblas.dasum(n, x, 1)
+        let changed: bool = false
+        for i in 0..n { if sign_of(x[i]) != signs[i] { changed = true } }
+        if changed && e.value > before {
+            for i in 0..n {
+                signs[i] = sign_of(x[i])
+                x[i] = signs[i]
+            }
+            e.stage = 4
+            return .MultiplyTrans
+        }
+    }
+    if e.stage == 4 {
+        let last = e.column
+        e.column = dblas.idamax(n, x, 1)
+        if x[last] != x[e.column].abs() && e.tries < ESTIMATE_LIMIT {
+            e.tries += 1
+            unit_vector(e.column, mut x)
+            e.stage = 3
+            return .Multiply
+        }
+    }
+    if e.stage == 5 {
+        e.value = std.num.max(e.value, 2.0 * dblas.dasum(n, x, 1) / (3 * n).to_f64())
+        return .Done
+    }
+    for i in 0..n {
+        let v = 1.0 + i.to_f64() / (n - 1).to_f64()
+        x[i] = if i % 2 == 0 { v } else { -v }
+    }
+    e.stage = 5
+    .Multiply
+}
+
+/// `x := x / a`, in steps when `1 / a` would overflow or underflow.
+pub fn drscl(n: u64, a: f64, mut x: [f64], incx: u64) requires dblas.fits(n, 0, incx, x.len()) {
+    let bottom = a
+    let top: f64 = 1.0
+    loop {
+        let smaller_bottom = bottom * SAFE_MIN
+        let smaller_top = top * SAFE_MIN
+        if top != 0.0 && smaller_bottom.abs() > top.abs() {
+            dblas.dscal(n, SAFE_MIN, mut x, incx)
+            bottom = smaller_bottom
+        } else if smaller_top.abs() > bottom.abs() {
+            dblas.dscal(n, 1.0 / SAFE_MIN, mut x, incx)
+            top = smaller_top
+        } else {
+            dblas.dscal(n, top / bottom, mut x, incx)
+            return
+        }
+    }
+}
+
+/// Fills `cnorm` with the 1-norm of each column of a triangle, leaving out the diagonal.
+priv fn column_norms(uplo: dblas.Uplo, n: u64, a: [f64], lda: u64, mut cnorm: [f64]) {
+    for j in 0..n {
+        let (lo, hi) = if uplo == .Upper { (0u64, j) } else { (j + 1, n) }
+        let sum: f64 = 0.0
+        for i in lo..hi { sum += a[i * lda + j].abs() }
+        cnorm[j] = sum
+    }
+}
+
+/// A factor that brings the column norms below `big`, or 0 if the triangle holds an infinity or
+/// NaN. Leaves `cnorm` multiplied by it.
+priv fn shrink_columns(uplo: dblas.Uplo, n: u64, a: [f64], lda: u64, small: f64, mut cnorm: [f64]) -> f64 {
+    let top = dlange(.MaxAbs, 1, n, cnorm, n)
+    if top <= 1.0 / small { return 1.0 }
+    if top <= HUGE {
+        let t = 1.0 / (small * top)
+        dblas.dscal(n, t, mut cnorm, 1)
+        return t
+    }
+    let entry: f64 = 0.0
+    for j in 0..n {
+        let (lo, hi) = if uplo == .Upper { (0u64, j) } else { (j + 1, n) }
+        for i in lo..hi { entry = worse(entry, a[i * lda + j].abs()) }
+    }
+    if !(entry <= HUGE) { return 0.0 }
+    let t = 1.0 / (small * entry)
+    for j in 0..n {
+        if cnorm[j] <= HUGE {
+            cnorm[j] *= t
+            continue
+        }
+        let (lo, hi) = if uplo == .Upper { (0u64, j) } else { (j + 1, n) }
+        let sum: f64 = 0.0
+        for i in lo..hi { sum += t * a[i * lda + j].abs() }
+        cnorm[j] = sum
+    }
+    t
+}
+
+/// A lower bound on the reciprocal of the largest value a plain triangular solve can meet.
+priv fn growth_bound(plain: bool, forward: bool, diag: dblas.Diag, n: u64, a: [f64], lda: u64, cnorm: [f64], xmax: f64, small: f64) -> f64 {
+    let grow = 1.0 / std.num.max(xmax, small)
+    if diag == .Unit { grow = std.num.min(1.0, grow) }
+    let bound = grow
+    for step in 0..n {
+        if grow <= small { return grow }
+        let j = if forward { step } else { n - 1 - step }
+        let d = if diag == .Unit { 1.0 } else { a[j * lda + j].abs() }
+        if diag == .Unit {
+            grow /= 1.0 + cnorm[j]
+        } else if plain {
+            bound = std.num.min(bound, std.num.min(1.0, d) * grow)
+            grow = if d + cnorm[j] >= small { grow * (d / (d + cnorm[j])) } else { 0.0 }
+        } else {
+            let reach = 1.0 + cnorm[j]
+            grow = std.num.min(grow, bound / reach)
+            if reach > d { bound *= d / reach }
+        }
+    }
+    if diag == .Unit { grow } else if plain { bound } else { std.num.min(grow, bound) }
+}
+
+/// Solves `op(A) * x = s * b` for a triangular `A`, with `b` given in `x`, and returns the `s <= 1`
+/// that keeps `x` from overflowing. A singular `A` gives `s = 0` and a solution of `op(A) * x = 0`.
+///
+/// `cnorm` holds the 1-norm of each off-diagonal column: computed here, or taken as given when
+/// `have_norms`. Differs from gonum v0.20.27, whose lower-triangular path takes its running
+/// maximum from the element before the largest one.
+pub fn dlatrs(
+    uplo: dblas.Uplo, trans: blas.Transpose, diag: dblas.Diag, have_norms: bool, n: u64,
+    a: [f64], lda: u64, mut x: [f64], mut cnorm: [f64],
+) -> f64 requires dblas.fits_matrix(n, n, lda, a.len()) && x.len() == n && cnorm.len() == n {
+    if n == 0 { return 1.0 }
+    let small = SAFE_MIN / EPS
+    let big = 1.0 / small
+    let plain: bool = trans is .NoTrans
+    let forward = (uplo == .Lower) == plain
+    if !have_norms { column_norms(uplo, n, a, lda, mut cnorm) }
+    let t = shrink_columns(uplo, n, a, lda, small, mut cnorm)
+    let xmax = x[dblas.idamax(n, x, 1)].abs()
+    if t == 0.0 || (t == 1.0 && growth_bound(plain, forward, diag, n, a, lda, cnorm, xmax, small) > small) {
+        dblas.dtrsv(uplo, trans, diag, n, a, lda, mut x, 1)
+        return 1.0
+    }
+    let scale: f64 = 1.0
+    if xmax > big {
+        scale = big / xmax
+        dblas.dscal(n, scale, mut x, 1)
+        xmax = big
+    }
+    for step in 0..n {
+        let j = if forward { step } else { n - 1 - step }
+        let (lo, hi) = if uplo == .Upper { (0u64, j) } else { (j + 1, n) }
+        let d = if diag == .Unit { t } else { a[j * lda + j] * t }
+        let divided: bool = false
+        if !plain {
+            let xj = x[j].abs()
+            let rec = 1.0 / std.num.max(xmax, 1.0)
+            let factor = t
+            if cnorm[j] > (big - xj) * rec {
+                rec *= 0.5
+                if d.abs() > 1.0 {
+                    rec = std.num.min(1.0, rec * d.abs())
+                    factor /= d
+                    divided = true
+                }
+                if rec < 1.0 {
+                    dblas.dscal(n, rec, mut x, 1)
+                    scale *= rec
+                    xmax *= rec
+                }
+            }
+            let sum: f64 = 0.0
+            for i in lo..hi { sum += (a[i * lda + j] * factor) * x[i] }
+            x[j] = if divided { x[j] / d - sum } else { x[j] - sum }
+        }
+        if !divided && d != 1.0 {
+            let xj = x[j].abs()
+            let size = d.abs()
+            if size == 0.0 {
+                unit_vector(j, mut x)
+                scale = 0.0
+                xmax = 0.0
+            } else {
+                if size < 1.0 && xj > size * big {
+                    let rec = if size > small { 1.0 / xj } else { size * big / xj }
+                    if plain && size <= small && cnorm[j] > 1.0 { rec /= cnorm[j] }
+                    dblas.dscal(n, rec, mut x, 1)
+                    scale *= rec
+                    xmax *= rec
+                }
+                x[j] /= d
+            }
+        }
+        if !plain {
+            xmax = std.num.max(xmax, x[j].abs())
+            continue
+        }
+        let xj = x[j].abs()
+        if xj > 1.0 {
+            let rec = 1.0 / xj
+            if cnorm[j] > (big - xmax) * rec {
+                dblas.dscal(n, rec * 0.5, mut x, 1)
+                scale *= rec * 0.5
+            }
+        } else if xj * cnorm[j] > big - xmax {
+            dblas.dscal(n, 0.5, mut x, 1)
+            scale *= 0.5
+        }
+        if lo < hi {
+            let v = x[j] * t
+            for i in lo..hi { x[i] -= v * a[i * lda + j] }
+            xmax = x[lo + dblas.idamax(hi - lo, x[lo..hi], 1)].abs()
+        }
+    }
+    if t != 1.0 { dblas.dscal(n, 1.0 / t, mut cnorm, 1) }
+    scale / t
+}
+
+@derive(Copy)
+struct Solve { uplo: dblas.Uplo, trans: blas.Transpose, diag: dblas.Diag }
+
+priv fn uses(solves: [Solve], uplo: dblas.Uplo) -> bool {
+    for s in solves { if s.uplo == uplo { return true } }
+    false
+}
+
+/// Reciprocal condition number of a matrix whose inverse is applied by the solves in `direct`, and
+/// whose transposed inverse by those in `transposed`. All read triangles of `a`.
+priv fn reciprocal(n: u64, a: [f64], lda: u64, anorm: f64, direct: [Solve], transposed: [Solve]) -> f64 {
+    let x = Vec.filled(n, 0.0f64)
+    let signs = Vec.filled(n, 0.0f64)
+    let upper = Vec.filled(n, 0.0f64)
+    let lower = Vec.filled(n, 0.0f64)
+    if uses(direct, .Upper) { column_norms(.Upper, n, a, lda, mut upper) }
+    if uses(direct, .Lower) { column_norms(.Lower, n, a, lda, mut lower) }
+    let e = new_estimate()
+    loop {
+        let request = dlacn2(mut x, mut signs, mut e)
+        if request == .Done { return if e.value == 0.0 { 0.0 } else { (1.0 / e.value) / anorm } }
+        let scale: f64 = 1.0
+        for s in if request == .Multiply { direct } else { transposed } {
+            scale *= if s.uplo == .Upper {
+                dlatrs(s.uplo, s.trans, s.diag, true, n, a, lda, mut x, mut upper)
+            } else {
+                dlatrs(s.uplo, s.trans, s.diag, true, n, a, lda, mut x, mut lower)
+            }
+        }
+        if scale != 1.0 {
+            if scale == 0.0 || scale < x[dblas.idamax(n, x, 1)].abs() * SAFE_MIN { return 0.0 }
+            drscl(n, scale, mut x, 1)
+        }
+    }
+}
+
+/// Estimates `1 / (|A| * |A^-1|)` in the 1-norm or infinity norm, from the factors `dgetrf` left in
+/// `a` and the norm `anorm` of the original matrix. A singular matrix gives 0.
+pub fn dgecon(norm: Norm, n: u64, a: [f64], lda: u64, anorm: f64) -> f64
+    requires (norm == .One || norm == .Inf) && !(anorm < 0.0) && dblas.fits_matrix(n, n, lda, a.len()) {
+    if n == 0 { return 1.0 }
+    if anorm.is_nan() { return anorm }
+    if anorm == 0.0 || anorm == std.f64.INFINITY { return 0.0 }
+    let direct = [
+        Solve { uplo: .Lower, trans: .NoTrans, diag: .Unit },
+        Solve { uplo: .Upper, trans: .NoTrans, diag: .NonUnit },
+    ]
+    let transposed = [
+        Solve { uplo: .Upper, trans: .Trans, diag: .NonUnit },
+        Solve { uplo: .Lower, trans: .Trans, diag: .Unit },
+    ]
+    if norm == .One { reciprocal(n, a, lda, anorm, direct, transposed) } else { reciprocal(n, a, lda, anorm, transposed, direct) }
+}

@@ -1,0 +1,87 @@
+namespace dlapack
+
+/// Fills the triangle opposite `uplo` with a marker that must survive.
+fn mark(uplo: dblas.Uplo, n: u64, lda: u64, move a: Vec<f64>) -> Vec<f64> {
+    for i in 0..n { for j in 0..n { if i != j && (uplo == .Upper) != (j > i) { a[i * lda + j] = std.f64.NAN } } }
+    a
+}
+
+/// Whether two matrices agree in one triangle and `a` still has the marker in the other.
+fn same_triangle(uplo: dblas.Uplo, n: u64, lda: u64, a: [f64], want: [f64], tol: f64) -> bool {
+    for i in 0..n {
+        for j in 0..n {
+            if i != j && (uplo == .Upper) != (j > i) {
+                if !a[i * lda + j].is_nan() { return false }
+            } else if !((a[i * lda + j] - want[i * lda + j]).abs() <= tol * std.num.max(1.0, want[i * lda + j].abs())) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+test "Cholesky factor, solve, inverse and condition match gonum" {
+    for t in cholesky_fixtures() {
+        let uplo: dblas.Uplo = if t.upper { .Upper } else { .Lower }
+        let a = mark(uplo, t.n, t.lda, t.a.clone())
+        assert dpotrf(uplo, t.n, mut a, t.lda) == t.ok
+        if !t.ok { continue }
+        assert same_triangle(uplo, t.n, t.lda, a, t.factor, 1e-13)
+        assert near(dpocon(uplo, t.n, a, t.lda, t.anorm), t.rcond, 1e-11)
+        let x = t.b.clone()
+        dpotrs(uplo, t.n, 2, a, t.lda, mut x, 2)
+        assert close(x, t.x, 1e-11)
+        assert dpotri(uplo, t.n, mut a, t.lda)
+        assert same_triangle(uplo, t.n, t.lda, a, t.inverse, 1e-11)
+    }
+}
+
+test "blocked Cholesky agrees with unblocked, reproduces A, and solves and inverts" {
+    provide { blas.Ref } {
+        for n in [63u64, 64, 65, 130, 200] {
+            let lda = n + 1
+            let g = random(n * n, n)
+            let a = Vec.filled(n * lda, 0.0f64)
+            blas.Blas.dgemm(.NoTrans, .Trans, n, n, n, 1.0, g, n, g, n, 0.0, mut a, lda)?
+            for i in 0..n { a[i * lda + i] += n.to_f64() }
+            for uplo in [dblas.Uplo.Upper, dblas.Uplo.Lower] {
+                let f = mark(uplo, n, lda, a.clone())
+                let plain = f.clone()
+                assert dpotrf(uplo, n, mut f, lda)
+                assert dpotf2(uplo, n, mut plain, lda)
+                assert same_triangle(uplo, n, lda, f, plain, 1e-13)
+
+                let clean = f.clone()
+                for i in 0..n { for j in 0..n { if clean[i * lda + j].is_nan() { clean[i * lda + j] = 0.0 } } }
+                let r = a.clone()
+                let (first, second): (blas.Transpose, blas.Transpose) = if uplo == .Upper { (.Trans, .NoTrans) } else { (.NoTrans, .Trans) }
+                blas.Blas.dgemm(first, second, n, n, n, -1.0, clean, lda, clean, lda, 1.0, mut r, lda)?
+                assert dlange(.One, n, n, r, lda) <= n.to_f64() * EPS * dlange(.One, n, n, a, lda)
+
+                let x = a.clone()
+                dpotrs(uplo, n, n, f, lda, mut x, lda)
+                for i in 0..n { x[i * lda + i] -= 1.0 }
+                assert dlange(.MaxAbs, n, n, x, lda) <= 1e-12
+
+                assert dpotri(uplo, n, mut f, lda)
+                for i in 0..n { for j in 0..n { if f[i * lda + j].is_nan() { f[i * lda + j] = f[j * lda + i] } } }
+                let r = identity(n)
+                blas.Blas.dgemm(.NoTrans, .NoTrans, n, n, n, 1.0, a, lda, f, lda, -1.0, mut r, n)?
+                assert dlange(.MaxAbs, n, n, r, n) <= 1e-12
+            }
+        }
+    }
+}
+
+test "a matrix that is not positive definite is refused in any block, as is NaN" {
+    for uplo in [dblas.Uplo.Upper, dblas.Uplo.Lower] {
+        for at in [0u64, 40, 99] {
+            let a = identity(100)
+            a[at * 101] = -1.0
+            assert !dpotrf(uplo, 100, mut a, 100)
+            a = identity(100)
+            a[at * 101] = std.f64.NAN
+            assert !dpotrf(uplo, 100, mut a, 100)
+        }
+    }
+}

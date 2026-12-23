@@ -1,0 +1,139 @@
+/// Cholesky factorization of symmetric positive definite matrices. One triangle of `a` is used; the
+/// other is neither read nor written.
+namespace dlapack
+
+const CHOLESKY_BLOCK: u64 = 64
+
+/// Unblocked `A = U^T * U` or `A = L * L^T` in place. Returns false if `A` is not positive definite,
+/// leaving the triangle partly factored.
+pub fn dpotf2(uplo: dblas.Uplo, n: u64, mut a: [f64], lda: u64) -> bool requires dblas.fits_matrix(n, n, lda, a.len()) {
+    for j in 0..n {
+        let row = j * lda
+        if uplo == .Lower {
+            for k in 0..j {
+                let sum = dblas.dot(a[row..row + k], a[k * lda..k * lda + k])
+                a[row + k] = (a[row + k] - sum) / a[k * lda + k]
+            }
+            a[row + j] -= dblas.dot(a[row..row + j], a[row..row + j])
+        }
+        let d = a[row + j]
+        if !(d > 0.0) { return false }
+        let root = d.sqrt()
+        a[row + j] = root
+        if uplo == .Upper && j + 1 < n {
+            dblas.dscal(n - j - 1, 1.0 / root, mut a[row + j + 1..row + n], 1)
+            for i in j + 1..n { dblas.daxpy_in(n - i, -a[row + i], mut a, row + i, 1, i * lda + i, 1) }
+        }
+    }
+    true
+}
+
+/// Blocked `A = U^T * U` or `A = L * L^T` in place. Returns false if `A` is not positive definite,
+/// leaving the triangle partly factored.
+pub fn dpotrf(uplo: dblas.Uplo, n: u64, mut a: [f64], lda: u64) -> bool requires dblas.fits_matrix(n, n, lda, a.len()) {
+    let nb = CHOLESKY_BLOCK
+    if n <= nb { return dpotf2(uplo, n, mut a, lda) }
+    let len = a.len()
+    let corner = Vec.filled(nb * nb, 0.0f64)
+    let panel = Vec.filled(nb * n, 0.0f64)
+    let j: u64 = 0
+    while j < n {
+        let jb = std.num.min(nb, n - j)
+        let next = j + jb
+        let rest = n - next
+        if !dpotf2(uplo, jb, mut a[j * lda + j..len], lda) { return false }
+        if rest > 0 {
+            dblas.dlacpy(jb, jb, a[j * lda + j..len], lda, mut corner, jb)
+            if uplo == .Upper {
+                dblas.dtrsm(.Left, .Upper, .Trans, .NonUnit, jb, rest, 1.0, corner, jb, mut a[j * lda + next..len], lda)
+                dblas.dlacpy(jb, rest, a[j * lda + next..len], lda, mut panel, rest)
+                dblas.dsyrk(.Upper, .Trans, rest, jb, -1.0, panel, rest, 1.0, mut a[next * lda + next..len], lda)
+            } else {
+                dblas.dtrsm(.Right, .Lower, .Trans, .NonUnit, rest, jb, 1.0, corner, jb, mut a[next * lda + j..len], lda)
+                dblas.dlacpy(rest, jb, a[next * lda + j..len], lda, mut panel, jb)
+                dblas.dsyrk(.Lower, .NoTrans, rest, jb, -1.0, panel, jb, 1.0, mut a[next * lda + next..len], lda)
+            }
+        }
+        j = next
+    }
+    true
+}
+
+/// Solves `A * X = B` in place from the factor `dpotrf` left in `a`.
+pub fn dpotrs(uplo: dblas.Uplo, n: u64, nrhs: u64, a: [f64], lda: u64, mut b: [f64], ldb: u64)
+    requires dblas.fits_matrix(n, n, lda, a.len()) && dblas.fits_matrix(n, nrhs, ldb, b.len()) {
+    let (first, second): (blas.Transpose, blas.Transpose) = if uplo == .Upper { (.Trans, .NoTrans) } else { (.NoTrans, .Trans) }
+    dblas.dtrsm(.Left, uplo, first, .NonUnit, n, nrhs, 1.0, a, lda, mut b, ldb)
+    dblas.dtrsm(.Left, uplo, second, .NonUnit, n, nrhs, 1.0, a, lda, mut b, ldb)
+}
+
+/// Unblocked `U * U^T` or `L^T * L` in place.
+pub fn dlauu2(uplo: dblas.Uplo, n: u64, mut a: [f64], lda: u64) requires dblas.fits_matrix(n, n, lda, a.len()) {
+    for i in 0..n {
+        let row = i * lda
+        if uplo == .Upper {
+            for j in i..n { a[row + j] = dblas.dot(a[row + j..row + n], a[j * lda + j..j * lda + n]) }
+        } else {
+            for k in 0..i { dblas.daxpy_in(k + 1, a[row + k], mut a, row, 1, k * lda, 1) }
+            let d = a[row + i]
+            dblas.dscal(i + 1, d, mut a[row..row + i + 1], 1)
+        }
+    }
+}
+
+/// Blocked `U * U^T` or `L^T * L` in place.
+pub fn dlauum(uplo: dblas.Uplo, n: u64, mut a: [f64], lda: u64) requires dblas.fits_matrix(n, n, lda, a.len()) {
+    let nb = CHOLESKY_BLOCK
+    if n <= nb {
+        dlauu2(uplo, n, mut a, lda)
+        return
+    }
+    let len = a.len()
+    let corner = Vec.filled(nb * nb, 0.0f64)
+    let far = Vec.filled(n * n, 0.0f64)
+    let i: u64 = 0
+    while i < n {
+        let ib = std.num.min(nb, n - i)
+        let next = i + ib
+        let rest = n - next
+        dblas.dlacpy(ib, ib, a[i * lda + i..len], lda, mut corner, ib)
+        if uplo == .Upper {
+            dblas.dtrmm(.Right, .Upper, .Trans, .NonUnit, i, ib, 1.0, corner, ib, mut a[i..len], lda)
+        } else {
+            dblas.dtrmm(.Left, .Lower, .Trans, .NonUnit, ib, i, 1.0, corner, ib, mut a[i * lda..len], lda)
+        }
+        dlauu2(uplo, ib, mut a[i * lda + i..len], lda)
+        if rest > 0 && uplo == .Upper {
+            dblas.dlacpy(next, rest, a[next..len], lda, mut far, rest)
+            let own = far[i * rest..next * rest]
+            dblas.dgemm(.NoTrans, .Trans, i, ib, rest, 1.0, far, rest, own, rest, 1.0, mut a[i..len], lda)
+            dblas.dsyrk(.Upper, .NoTrans, ib, rest, 1.0, own, rest, 1.0, mut a[i * lda + i..len], lda)
+        } else if rest > 0 {
+            dblas.dlacpy(rest, next, a[next * lda..len], lda, mut far, next)
+            let own = far[i..rest * next]
+            dblas.dgemm(.Trans, .NoTrans, ib, i, rest, 1.0, own, next, far, next, 1.0, mut a[i * lda..len], lda)
+            dblas.dsyrk(.Lower, .Trans, ib, rest, 1.0, own, next, 1.0, mut a[i * lda + i..len], lda)
+        }
+        i = next
+    }
+}
+
+/// One triangle of the inverse, in place, from the factor `dpotrf` left in `a`. Returns false if
+/// the factor is singular.
+pub fn dpotri(uplo: dblas.Uplo, n: u64, mut a: [f64], lda: u64) -> bool requires dblas.fits_matrix(n, n, lda, a.len()) {
+    if !dtrtri(uplo, .NonUnit, n, mut a, lda) { return false }
+    dlauum(uplo, n, mut a, lda)
+    true
+}
+
+/// Estimates `1 / (|A| * |A^-1|)` in the 1-norm, from the factor `dpotrf` left in `a` and the 1-norm
+/// `anorm` of the original matrix.
+pub fn dpocon(uplo: dblas.Uplo, n: u64, a: [f64], lda: u64, anorm: f64) -> f64
+    requires !(anorm < 0.0) && dblas.fits_matrix(n, n, lda, a.len()) {
+    if n == 0 { return 1.0 }
+    if anorm.is_nan() { return anorm }
+    if anorm == 0.0 || anorm == std.f64.INFINITY { return 0.0 }
+    let (first, second): (blas.Transpose, blas.Transpose) = if uplo == .Upper { (.Trans, .NoTrans) } else { (.NoTrans, .Trans) }
+    let solves = [Solve { uplo, trans: first, diag: .NonUnit }, Solve { uplo, trans: second, diag: .NonUnit }]
+    reciprocal(n, a, lda, anorm, solves, solves)
+}

@@ -74,3 +74,5 @@ func random(rnd *rand.Rand, n int) []float64 {
 	}
 	return xs
 }
+
+func float(x float64) string { return strings.Trim(floats([]float64{x}), "[]") }

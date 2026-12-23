@@ -1,0 +1,167 @@
+namespace dlapack
+
+fn near(x: f64, y: f64, tol: f64) -> bool { x == y || (x - y).abs() <= tol * y.abs() }
+
+fn identity(n: u64) -> Vec<f64> {
+    let a = Vec.filled(n * n, 0.0f64)
+    for i in 0..n { a[i * n + i] = 1.0 }
+    a
+}
+
+test "norms, condition estimates and inverses match gonum" {
+    for t in condition_fixtures() {
+        assert dlange(.MaxAbs, t.n, t.n, t.a, t.lda) == t.max
+        assert near(dlange(.One, t.n, t.n, t.a, t.lda), t.one, 1e-14)
+        assert near(dlange(.Inf, t.n, t.n, t.a, t.lda), t.inf, 1e-14)
+        assert near(dlange(.Frobenius, t.n, t.n, t.a, t.lda), t.frobenius, 1e-14)
+        let lu = t.a.clone()
+        let ipiv = Vec.filled(t.n, 0u64)
+        let _ = dgetrf(t.n, t.n, mut lu, t.lda, mut ipiv)
+        let tol = 1e-13 + (if t.rcond_one > 1e-12 { 1e-15 / t.rcond_one } else { 0.0 })
+        assert near(dgecon(.One, t.n, lu, t.lda, t.one), t.rcond_one, tol)
+        assert near(dgecon(.Inf, t.n, lu, t.lda, t.inf), t.rcond_inf, tol)
+        assert dgetri(t.n, mut lu, t.lda, ipiv) == t.invertible
+        if t.invertible {
+            for i in 0..t.n { for j in 0..t.n { assert near(lu[i * t.lda + j], t.inverse[i * t.lda + j], tol * 1e2) } }
+        }
+    }
+}
+
+test "norms pass NaN on and dlassq carries a sum across calls" {
+    for norm in [Norm.MaxAbs, Norm.One, Norm.Inf, Norm.Frobenius] {
+        assert dlange(norm, 2, 2, [1.0, std.f64.NAN, 3.0, std.f64.INFINITY], 2).is_nan()
+        assert dlange(norm, 0, 3, [], 3) == 0.0
+    }
+    let x: [f64; 5] = [3e200, 1.0, 2e-200, 4e200, 1e-300]
+    let first = dlassq(2, x, 1, 0.0, 1.0)
+    let whole = dlassq(3, x[2..5], 1, first.0, first.1)
+    assert near(whole.0 * whole.1.sqrt(), 5e200, 1e-15)
+    let tiny = dlassq(2, [3e-200, 4e-200], 1, 0.0, 1.0)
+    assert near(tiny.0 * tiny.1.sqrt(), 5e-200, 1e-15)
+}
+
+test "drscl divides even when the reciprocal is out of range" {
+    let x: [f64; 3] = [4e-310, 7.0, 2e-310]
+    drscl(2, 2e-310, mut x, 2)
+    assert near(x[0], 2.0, 1e-12) && x[1] == 7.0 && near(x[2], 1.0, 1e-12)
+    let y: [f64; 1] = [1e308]
+    drscl(1, 1.5e308, mut y, 1)
+    assert near(y[0], 1.0 / 1.5, 1e-15)
+}
+
+test "dlatrs solves the scaled system without overflow for triangles of wild range" {
+    let n: u64 = 6
+    let scaled: u64 = 0
+    for seed in 1..=300u64 {
+        let raw = random(n * n + n, seed)
+        let powers = random(n * n, seed + 1000)
+        for uplo in [dblas.Uplo.Upper, dblas.Uplo.Lower] {
+            for trans in [blas.Transpose.NoTrans, blas.Transpose.Trans] {
+                for diag in [dblas.Diag.NonUnit, dblas.Diag.Unit] {
+                    let a = Vec.filled(n * n, std.f64.NAN)
+                    for i in 0..n {
+                        for j in 0..n {
+                            let stored = if uplo == .Upper { j >= i } else { j <= i }
+                            if !stored || (i == j && diag == .Unit) { continue }
+                            a[i * n + j] = raw[i * n + j] * (powers[i * n + j] * 200.0).exp()
+                        }
+                    }
+                    let b = raw[n * n..n * n + n].to_vec()
+                    let x = b.clone()
+                    let cnorm = Vec.filled(n, 0.0f64)
+                    let s = dlatrs(uplo, trans, diag, false, n, a, n, mut x, mut cnorm)
+                    assert s >= 0.0 && s <= 1.0
+                    if s < 1.0 { scaled += 1 }
+                    let again = b.clone()
+                    assert dlatrs(uplo, trans, diag, true, n, a, n, mut again, mut cnorm) == s
+                    assert again == x
+                    for i in 0..n {
+                        let sum = -s * b[i]
+                        let size = (s * b[i]).abs()
+                        let underflow: f64 = 1e-322
+                        for j in 0..n {
+                            let (r, c) = if trans is .NoTrans { (i, j) } else { (j, i) }
+                            if (uplo == .Upper && c < r) || (uplo == .Lower && c > r) { continue }
+                            let e = if r == c && diag == .Unit { 1.0 } else { a[r * n + c] }
+                            sum += e * x[j]
+                            size += (e * x[j]).abs()
+                            underflow += e.abs() * 1e-322
+                        }
+                        assert sum.abs() <= 1e-14 * size + underflow
+                    }
+                }
+            }
+        }
+    }
+    assert scaled > 50
+}
+
+test "dlatrs returns a null vector for a singular triangle" {
+    let a: [f64; 9] = [2.0, 1.0, 3.0, 0.0, 0.0, 4.0, 0.0, 0.0, 5.0]
+    let cnorm: [f64; 3] = [0.0; 3]
+    let x: [f64; 3] = [1.0, 1.0, 1.0]
+    assert dlatrs(.Upper, .NoTrans, .NonUnit, false, 3, a, 3, mut x, mut cnorm) == 0.0
+    assert x == [-0.5, 1.0, 0.0]
+}
+
+test "dtrtri and dgetri invert on both sides of the block size, within the condition bound" {
+    provide { blas.Ref } {
+        for n in [1u64, 7, 64, 65, 140] {
+            let lda = n + 2
+            let a = random(n * lda, n)
+            let anorm = dlange(.One, n, n, a, lda)
+            let lu = a.clone()
+            let ipiv = Vec.filled(n, 0u64)
+            assert dgetrf(n, n, mut lu, lda, mut ipiv)
+            let rcond = dgecon(.One, n, lu, lda, anorm)
+            assert rcond > 0.0 && rcond <= 1.0
+            assert dgetri(n, mut lu, lda, ipiv)
+            let r = identity(n)
+            blas.Blas.dgemm(.NoTrans, .NoTrans, n, n, n, 1.0, a, lda, lu, lda, -1.0, mut r, n)?
+            assert dlange(.One, n, n, r, n) <= n.to_f64() * EPS / rcond
+
+            for uplo in [dblas.Uplo.Upper, dblas.Uplo.Lower] {
+                for diag in [dblas.Diag.NonUnit, dblas.Diag.Unit] {
+                    let t = random(n * lda, n + 7)
+                    let full = Vec.filled(n * lda, 0.0f64)
+                    for i in 0..n {
+                        for j in 0..n {
+                            if i == j {
+                                t[i * lda + j] = if diag == .Unit { std.f64.NAN } else { 3.0 + t[i * lda + j] }
+                                full[i * lda + j] = if diag == .Unit { 1.0 } else { t[i * lda + j] }
+                            } else if (uplo == .Upper) == (j > i) {
+                                t[i * lda + j] /= n.to_f64()
+                                full[i * lda + j] = t[i * lda + j]
+                            } else {
+                                t[i * lda + j] = 77.0
+                            }
+                        }
+                    }
+                    assert dtrtri(uplo, diag, n, mut t, lda)
+                    let r = identity(n)
+                    dblas.dtrmm(.Right, uplo, .NoTrans, diag, n, n, 1.0, t, lda, mut full, lda)
+                    for i in 0..n {
+                        for j in 0..n {
+                            assert (full[i * lda + j] - r[i * n + j]).abs() <= 1e-13
+                            if i != j && (uplo == .Upper) != (j > i) { assert t[i * lda + j] == 77.0 }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a zero on the diagonal is not invertible and the triangle is left alone" {
+    let a: [f64; 4] = [2.0, 1.0, 5.0, 0.0]
+    assert !dtrtri(.Upper, .NonUnit, 2, mut a, 2)
+    assert a == [2.0, 1.0, 5.0, 0.0]
+    assert !dgetri(2, mut a, 2, [0, 1])
+}
+
+test "dgecon handles its special norms" {
+    assert dgecon(.One, 1, [2.0], 1, 0.0) == 0.0
+    assert dgecon(.One, 1, [2.0], 1, std.f64.INFINITY) == 0.0
+    assert dgecon(.One, 1, [2.0], 1, std.f64.NAN).is_nan()
+    assert dgecon(.One, 0, [], 1, 1.0) == 1.0
+}

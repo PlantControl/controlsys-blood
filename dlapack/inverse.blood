@@ -1,0 +1,71 @@
+/// Inverses from triangular and LU factors.
+namespace dlapack
+
+const INVERSE_BLOCK: u64 = 64
+
+/// Unblocked inverse of a triangular matrix in place.
+pub fn dtrti2(uplo: dblas.Uplo, diag: dblas.Diag, n: u64, mut a: [f64], lda: u64)
+    requires dblas.fits_matrix(n, n, lda, a.len()) {
+    let column = Vec.filled(n, 0.0f64)
+    for step in 0..n {
+        let j = if uplo == .Upper { step } else { n - 1 - step }
+        let (lo, count) = if uplo == .Upper { (0u64, j) } else { (j + 1, n - j - 1) }
+        let factor: f64 = -1.0
+        if diag == .NonUnit {
+            a[j * lda + j] = 1.0 / a[j * lda + j]
+            factor = -a[j * lda + j]
+        }
+        if count == 0 { continue }
+        for i in 0..count { column[i] = a[(lo + i) * lda + j] }
+        dblas.dtrmv(uplo, .NoTrans, diag, count, a[lo * lda + lo..a.len()], lda, mut column, 1)
+        for i in 0..count { a[(lo + i) * lda + j] = factor * column[i] }
+    }
+}
+
+/// Inverse of a triangular matrix in place. Returns false, leaving `a` alone, if a diagonal element
+/// is exactly zero.
+pub fn dtrtri(uplo: dblas.Uplo, diag: dblas.Diag, n: u64, mut a: [f64], lda: u64) -> bool
+    requires dblas.fits_matrix(n, n, lda, a.len()) {
+    if diag == .NonUnit { for i in 0..n { if a[i * lda + i] == 0.0 { return false } } }
+    if n <= INVERSE_BLOCK {
+        dtrti2(uplo, diag, n, mut a, lda)
+        return true
+    }
+    let nb = INVERSE_BLOCK
+    let len = a.len()
+    let panel = Vec.filled(n * nb, 0.0f64)
+    let blocks = (n + nb - 1) / nb
+    for step in 0..blocks {
+        let j = (if uplo == .Upper { step } else { blocks - 1 - step }) * nb
+        let jb = std.num.min(nb, n - j)
+        let (lo, count) = if uplo == .Upper { (0u64, j) } else { (j + jb, n - j - jb) }
+        if count > 0 {
+            dblas.dlacpy(count, jb, a[lo * lda + j..len], lda, mut panel, jb)
+            dblas.dtrmm(.Left, uplo, .NoTrans, diag, count, jb, 1.0, a[lo * lda + lo..len], lda, mut panel, jb)
+            dblas.dtrsm(.Right, uplo, .NoTrans, diag, count, jb, -1.0, a[j * lda + j..len], lda, mut panel, jb)
+            dblas.dlacpy(count, jb, panel, jb, mut a[lo * lda + j..len], lda)
+        }
+        dtrti2(uplo, diag, jb, mut a[j * lda + j..len], lda)
+    }
+    true
+}
+
+/// Inverse of a matrix in place from the factors and pivots of `dgetrf`. Returns false if `U` is
+/// singular.
+pub fn dgetri(n: u64, mut a: [f64], lda: u64, ipiv: [u64]) -> bool
+    requires dblas.fits_matrix(n, n, lda, a.len()) && ipiv.len() == n {
+    if !dtrtri(.Upper, .NonUnit, n, mut a, lda) { return false }
+    let l = Vec.filled(n * n, 0.0f64)
+    for i in 0..n {
+        for j in 0..i {
+            l[i * n + j] = a[i * lda + j]
+            a[i * lda + j] = 0.0
+        }
+    }
+    dblas.dtrsm(.Right, .Lower, .NoTrans, .Unit, n, n, 1.0, l, std.num.max(1, n), mut a, lda)
+    for step in 0..n {
+        let j = n - 1 - step
+        if ipiv[j] != j { dblas.dswap_in(n, mut a, j, lda, ipiv[j], lda) }
+    }
+    true
+}

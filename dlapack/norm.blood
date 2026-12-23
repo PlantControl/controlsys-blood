@@ -1,0 +1,76 @@
+/// Matrix norms that neither overflow nor underflow early.
+namespace dlapack
+
+const SMALL_SQUARE: f64 = 1.4916681462400413e-154
+const BIG_SQUARE: f64 = 1.997919072202235e146
+const SCALE_UP: f64 = 4.4989137945431964e161
+const SCALE_DOWN: f64 = 1.1113793747425387e-162
+
+@derive(Copy, Eq, Show)
+pub enum Norm { MaxAbs, One, Inf, Frobenius }
+
+/// The larger of a running maximum and a new value, letting NaN through.
+fn worse(top: f64, v: f64) -> f64 { if top < v || v.is_nan() { v } else { top } }
+
+/// Adds the squares of `x` to a sum held as `scale^2 * sumsq`, and returns the new pair.
+pub fn dlassq(n: u64, x: [f64], incx: u64, scale: f64, sumsq: f64) -> (f64, f64)
+    requires dblas.fits(n, 0, incx, x.len()) {
+    if scale.is_nan() || sumsq.is_nan() { return (scale, sumsq) }
+    let sum = if scale == 0.0 { 0.0 } else { sumsq }
+    let factor = if sum == 0.0 { 1.0 } else { scale }
+    if n == 0 { return (factor, sum) }
+    let small: f64 = 0.0
+    let medium: f64 = 0.0
+    let big: f64 = 0.0
+    for i in 0..n {
+        let v = x[i * incx].abs()
+        if v > BIG_SQUARE {
+            big += (v * SCALE_DOWN) * (v * SCALE_DOWN)
+        } else if v < SMALL_SQUARE {
+            small += (v * SCALE_UP) * (v * SCALE_UP)
+        } else {
+            medium += v * v
+        }
+    }
+    if sum > 0.0 {
+        let v = factor * sum.sqrt()
+        if v > BIG_SQUARE {
+            big += (v * SCALE_DOWN) * (v * SCALE_DOWN)
+        } else if v < SMALL_SQUARE {
+            small += (v * SCALE_UP) * (v * SCALE_UP)
+        } else {
+            medium += factor * (factor * sum)
+        }
+    }
+    if big > 0.0 {
+        if medium > 0.0 || medium.is_nan() { big += (medium * SCALE_DOWN) * SCALE_DOWN }
+        return (1.0 / SCALE_DOWN, big)
+    }
+    if small > 0.0 {
+        if !(medium > 0.0 || medium.is_nan()) { return (1.0 / SCALE_UP, small) }
+        let tiny = small.sqrt() / SCALE_UP
+        return (1.0, medium + tiny * tiny)
+    }
+    (1.0, medium)
+}
+
+/// The chosen norm of an `m x n` matrix; NaN if any element is NaN.
+pub fn dlange(norm: Norm, m: u64, n: u64, a: [f64], lda: u64) -> f64 requires dblas.fits_matrix(m, n, lda, a.len()) {
+    if m == 0 || n == 0 { return 0.0 }
+    let top: f64 = 0.0
+    match norm {
+        .MaxAbs => for i in 0..m { for v in a[i * lda..i * lda + n] { top = worse(top, v.abs()) } }
+        .Inf => for i in 0..m { top = worse(top, dblas.dasum(n, a[i * lda..i * lda + n], 1)) }
+        .One => for j in 0..n { top = worse(top, dblas.dasum(m, a[j..a.len()], lda)) }
+        .Frobenius => {
+            let (scale, sum) = (0.0f64, 1.0f64)
+            for i in 0..m {
+                let next = dlassq(n, a[i * lda..i * lda + n], 1, scale, sum)
+                scale = next.0
+                sum = next.1
+            }
+            top = scale * sum.sqrt()
+        }
+    }
+    top
+}
