@@ -44,7 +44,7 @@ priv fn between(left: Matrix, h: System, right: Matrix) -> System fails { Error 
 }
 
 /// `h` with `left` and `right` applied to its outer signals only.
-priv fn Looped.between(left: Matrix, l: Looped, right: Matrix) -> Looped fails { Error } {
+priv fn dress(left: Matrix, l: Looped, right: Matrix) -> Looped fails { Error } {
     let same = Matrix.identity(l.count())
     Looped { h: between(diagonal(left, same), l.h, diagonal(right, same))?, tau: l.tau.clone() }
 }
@@ -205,20 +205,13 @@ priv fn pulled(s: System) -> Looped fails { Error } {
 }
 
 priv fn pulled_by_input(s: System, groups: [Vec<u64>]) -> Looped fails { Error } {
-    let (m, p) = (s.inputs(), s.outputs())
+    let p = s.outputs()
     let open = opened(s)?
     let all: Option<Looped> = .None
     for g in groups {
-        let pick = Matrix.zeros(g.len(), m)
-        for r in 0..g.len() { pick.data[r * m + g[r]] = 1.0 }
-        let before = [s.delays.input[j] + column_least(s.delays.path, j) for j in g]
-        let after = s.output_delay()
-        if !g.is_empty() {
-            let least = column_least(s.delays.path, g[0])
-            for i in 0..p { after[i] += s.delays.path.at(i, g[0]) - least }
-        }
-        let enter = Looped.between(Matrix.identity(g.len()), delay_line(before, s.dt)?, pick)?
-        let copy = Looped.between(Matrix.identity(p), open, pick.transpose())?
+        let (pick, before, after) = group_delays(s, g)
+        let enter = dress(Matrix.identity(g.len()), delay_line(before, s.dt)?, pick)?
+        let copy = dress(Matrix.identity(p), open, pick.transpose())?
         let part = chain(chain(enter, copy)?, delay_line(after, s.dt)?)?
         all = match all {
             .Some(rest) => .Some(sum(rest, part)?),
@@ -227,6 +220,20 @@ priv fn pulled_by_input(s: System, groups: [Vec<u64>]) -> Looped fails { Error }
     }
     let .Some(l) = all else { fail .DimensionMismatch }
     l
+}
+
+/// For one of the `path_groups`: the matrix that picks its inputs, and all their delays as delays at those
+/// inputs and at the outputs.
+priv fn group_delays(s: System, g: [u64]) -> (Matrix, Vec<f64>, Vec<f64>) {
+    let pick = Matrix.zeros(g.len(), s.inputs())
+    for r in 0..g.len() { pick.data[r * pick.cols + g[r]] = 1.0 }
+    let before = [s.delays.input[j] + column_least(s.delays.path, j) for j in g]
+    let after = s.output_delay()
+    if !g.is_empty() {
+        let least = column_least(s.delays.path, g[0])
+        for i in 0..after.len() { after[i] += s.delays.path.at(i, g[0]) - least }
+    }
+    (pick, before, after)
 }
 
 /// The model whose response is the transpose of this one's.

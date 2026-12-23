@@ -78,6 +78,18 @@ priv fn scalar(a: f64, b: f64, c: f64, d: f64, dt: f64) -> System fails { Error 
     System.of(matrix(1, 1, [a]), matrix(1, 1, [b]), matrix(1, 1, [c]), matrix(1, 1, [d]), dt)?
 }
 
+test "LQR of a stiff plant matches its exact solution" {
+    // From Newton's method in 260-bit arithmetic. Go controlsys v2.5.2-0.20261217 is off by 6e-9 here.
+    let s = System.of(
+        matrix(3, 3, [-1.0, 1.0, 0.0, 0.0, -100.0, 1000.0, 0.0, 0.0, -10000.0]), matrix(3, 1, [0.0, 0.0, 10000.0]),
+        Matrix.identity(3), Matrix.zeros(3, 1), 0.0,
+    )?
+    let found = s.lqr(matrix(3, 3, [1.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 3.0]), matrix(1, 1, [0.5]))?
+    let want: Vec<f64> = [0.4503352438034965, 0.0006041790871188495, 2.228559090455165e-05, 0.0006041790871188495, 0.00237665099921515, 8.734638396439797e-05, 2.228559090455165e-05, 8.734638396439797e-05, 8.554875078599574e-05]
+    let relative = [v / want[0] for v in want]
+    assert off(found.x.scale(1.0 / want[0]), relative) <= 1e-12
+}
+
 test "models with wrong sizes, sample times or entries are refused" {
     assert (try { let _ = Matrix.of(2, 2, [1.0, 2.0])?; false } catch { e => e == Error.DimensionMismatch })
     assert (try { let _ = Matrix.of(1, 1, [std.f64.NAN])?; false } catch { e => e == Error.NotFinite })

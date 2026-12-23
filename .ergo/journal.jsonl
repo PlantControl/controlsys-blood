@@ -191,3 +191,7 @@
 {"version":1,"task_id":"WBAKOW","kind":"done","at":"2026-12-23T08:44:11.483491Z","text":"series, parallel, feedback and lft with exact delays; checked against Go responses and against the loop equation itself, MIMO, continuous and discrete. Undelayed models still use the plain formulas."}
 {"version":1,"task_id":"RBQHDW","kind":"done","at":"2026-12-23T08:44:11.502028Z","agent":"claude-opus-5-6@macbook","text":"frequency_response, response_at, gain_db, phase_deg, nichols_phase_deg, singular_values. A pole on the axis fails with AtPole where Go returns Inf; doubtful entries fail with Inaccurate. Each frequency costs a dense O(n^3) solve, no Hessenberg sweep yet. Default grid needs zeros, split into its own task."}
 {"version":1,"task_id":"DDPC3A","kind":"created","at":"2026-12-23T08:44:11.579121Z"}
+{"version":1,"task_id":"IIW72S","kind":"claim","at":"2026-12-23T08:44:24.294157Z","agent":"claude-opus-5-6@macbook"}
+{"version":1,"task_id":"PY2ILS","kind":"created","at":"2026-12-23T08:48:43.430289Z"}
+{"version":1,"task_id":"IIW72S","kind":"done","at":"2026-12-23T08:49:40.378979Z","agent":"claude-opus-5-6@macbook","text":"simulate (lsim and discrete simulate), step, impulse, initial, automatic grids, test_signal. Fractional input and output delays are exact at the samples. Discrete internal delays exact; continuous ones refused until XMNCFA. No final-state output yet (Go has opts.FinalState)."}
+{"version":1,"task_id":"XMNCFA","kind":"claim","at":"2026-12-23T08:49:40.398919Z","agent":"claude-opus-5-6@macbook"}

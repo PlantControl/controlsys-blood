@@ -9,6 +9,8 @@ pub enum Error {
     NotFinite,
     /// A sample time that is negative, NaN or infinite, or zero where a discrete model is wanted.
     InvalidSampleTime,
+    /// A time grid that is negative, not finite or has too many samples.
+    InvalidTimeGrid,
     /// Models with different sample times.
     DomainMismatch,
     /// A continuous model where a discrete one is needed, or the reverse.

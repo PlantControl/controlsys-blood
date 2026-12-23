@@ -1,0 +1,314 @@
+/// Responses over time.
+namespace controlsys
+
+/// Time constants an automatic grid covers.
+priv const TIME_CONSTANTS: f64 = 7.0
+/// The longest automatic grid, in time and in samples after the first.
+priv const LONGEST: f64 = 10000.0
+priv const MOST_STEPS: f64 = 100000.0
+/// The most samples any grid may have.
+priv const MAX_SAMPLES: u64 = 100000000
+/// How near two times must be to count as one, relative to the sample time.
+priv const TIME_ROUNDING: f64 = 1e-9
+
+/// When to sample a response, always from time 0.
+@derive(Copy, std.Eq, std.Show)
+pub enum Grid {
+    /// Long enough for the slowest pole to settle or the fastest to grow, as in Go controlsys.
+    Automatic,
+    /// Up to `end`, with the sample time of a discrete model or one that suits a continuous one.
+    Until { end: f64 },
+    /// `count` samples `dt` apart. A discrete model needs its own sample time.
+    Every { dt: f64, count: u64 },
+}
+
+/// Outputs over time, for each input that was driven.
+@derive(std.Eq, std.Show)
+pub struct TimeResponse { priv dt: f64, priv count: u64, priv outputs: u64, priv inputs: u64, priv values: Vec<f64> }
+
+pub fn TimeResponse.times(r: TimeResponse) -> Vec<f64> { [k.to_f64() * r.dt for k in 0..r.count] }
+
+/// Output `i` at sample `k` when input `j` is driven.
+pub fn TimeResponse.at(r: TimeResponse, k: u64, i: u64, j: u64) -> f64
+    requires k < r.count && i < r.outputs && j < r.inputs { r.values[(k * r.outputs + i) * r.inputs + j] }
+
+/// The response from state `x0` to inputs `u`, one row per sample, each held until the next. Row `k` of
+/// the result is the output at time `k * dt`. Exact at the samples for any delay outside the model;
+/// signals and states before time 0 are zero. A discrete model needs its own sample time. Path delays
+/// that no input and output delays can stand for need `x0 = 0`, since the states then belong to no
+/// one path.
+pub fn System.simulate(s: System, u: Matrix, dt: f64, x0: [f64]) -> Matrix fails { Error } {
+    if u.cols != s.inputs() || x0.len() != s.states() { fail .DimensionMismatch }
+    if !u.is_finite() || !finite(x0) { fail .NotFinite }
+    check_step(s, dt)?
+    let groups = path_groups(s.delays.path)
+    if groups.len() > 1 && !still(x0) { fail .DelayUnsupported }
+    let y = Matrix.zeros(u.rows, s.outputs())
+    let open = opened(s)?
+    for g in groups {
+        let (pick, before, after) = group_delays(s, g)
+        let part = dress(Matrix.identity(s.outputs()), open, pick.transpose())?
+        y = y.add(1.0, run(part, u.mul(pick.transpose()), dt, x0, before, after)?)
+    }
+    if !y.is_finite() { fail .Overflow }
+    y
+}
+
+/// The response of each output to a unit step in each input.
+pub fn System.step(s: System, grid: Grid) -> TimeResponse fails { Error } {
+    let (dt, count) = sample_times(s, grid, longest_delay(s)?)?
+    let u = Matrix { rows: count, cols: 1, data: Vec.filled(count, 1.0f64) }
+    let columns: Vec<Matrix> = []
+    for j in 0..s.inputs() {
+        columns.push(run(one_input(s, j)?, u, dt, Vec.filled(s.states(), 0.0f64), [0.0], delays_from(s, j)?)?)
+    }
+    gathered(columns, dt, count, s.outputs())?
+}
+
+/// The response of each output to a unit impulse in each input: of unit area for a continuous model,
+/// without the impulse that `D` passes on at once, and a single sample of 1 for a discrete one.
+pub fn System.impulse(s: System, grid: Grid) -> TimeResponse fails { Error } {
+    let (dt, count) = sample_times(s, grid, longest_delay(s)?)?
+    let u = Matrix.zeros(count, 1)
+    if !s.is_continuous() { u.data[0] = 1.0 }
+    let columns: Vec<Matrix> = []
+    for j in 0..s.inputs() {
+        let x0 = if s.is_continuous() { part(s.b, 0, j, s.states(), 1).data.clone() } else { Vec.filled(s.states(), 0.0f64) }
+        columns.push(run(one_input(s, j)?, u, dt, x0, [0.0], delays_from(s, j)?)?)
+    }
+    gathered(columns, dt, count, s.outputs())?
+}
+
+/// The response to the state `x0` alone. Output delays hold it back, input delays do not.
+pub fn System.initial(s: System, x0: [f64], grid: Grid) -> TimeResponse fails { Error } {
+    if x0.len() != s.states() { fail .DimensionMismatch }
+    if !finite(x0) { fail .NotFinite }
+    let groups = path_groups(s.delays.path)
+    if groups.len() > 1 && !still(x0) { fail .DelayUnsupported }
+    let (_, before, after) = group_delays(s, groups[0])
+    let latest: f64 = 0.0
+    for t in after { latest = std.num.max(latest, t) }
+    if !latest.is_finite() { fail .Overflow }
+    let (dt, count) = sample_times(s, grid, latest)?
+    let free = dress(Matrix.identity(s.outputs()), opened(s)?, Matrix.zeros(s.inputs(), groups[0].len()))?
+    let y = run(free, Matrix.zeros(count, groups[0].len()), dt, x0, before, after)?
+    gathered([y], dt, count, s.outputs())?
+}
+
+priv fn still(x0: [f64]) -> bool {
+    for v in x0 { if v != 0.0 { return false } }
+    true
+}
+
+priv fn check_step(s: System, dt: f64) fails { Error } {
+    if !dt.is_finite() || dt <= 0.0 { fail .InvalidSampleTime }
+    if !s.is_continuous() && dt != s.dt { fail .DomainMismatch }
+}
+
+/// The model from input `j` alone.
+priv fn one_input(s: System, j: u64) -> Looped fails { Error } {
+    let only = Matrix.zeros(s.inputs(), 1)
+    only.data[j] = 1.0
+    dress(Matrix.identity(s.outputs()), opened(s)?, only)?
+}
+
+/// The delay from input `j` to each output.
+priv fn delays_from(s: System, j: u64) -> Vec<f64> fails { Error } {
+    let t = s.total_delay()?
+    [t.at(i, j) for i in 0..t.rows]
+}
+
+/// The longest total delay outside the model.
+priv fn longest_delay(s: System) -> f64 fails { Error } {
+    let longest: f64 = 0.0
+    for t in s.total_delay()?.data { longest = std.num.max(longest, t) }
+    longest
+}
+
+priv fn gathered(columns: [Matrix], dt: f64, count: u64, outputs: u64) -> TimeResponse fails { Error } {
+    let inputs = columns.len()
+    let values = Vec.filled(count * outputs * inputs, 0.0f64)
+    for j in 0..inputs {
+        if !columns[j].is_finite() { fail .Overflow }
+        for i in 0..count * outputs { values[i * inputs + j] = columns[j].data[i] }
+    }
+    TimeResponse { dt, count, outputs, inputs, values }
+}
+
+/// The sample time and number of samples of a grid. `delay` is the longest delay the response shows.
+priv fn sample_times(s: System, grid: Grid, delay: f64) -> (f64, u64) fails { Error } {
+    if grid is .Every { dt, count } {
+        check_step(s, dt)?
+        if count > MAX_SAMPLES { fail .InvalidTimeGrid }
+        return (dt, count)
+    }
+    let unit = if s.is_continuous() { 1.0f64 } else { s.dt }
+    // The horizon of each pole, and the size of the fastest.
+    let (settle, grow, fastest) = (0.0f64, std.f64.INFINITY, 0.0f64)
+    for p in s.poles()? {
+        let size = p.abs()
+        if !s.is_continuous() && size == 0.0 { continue }
+        let rate = if s.is_continuous() { p.re } else { std.f64.ln(size) / s.dt }
+        let speed = if s.is_continuous() { size } else { std.f64.hypot(rate, std.f64.atan2(p.im, p.re) / s.dt) }
+        if speed <= 1e-10 { continue }
+        fastest = std.num.max(fastest, speed)
+        if rate > 1e-10 * speed { grow = std.num.min(grow, TIME_CONSTANTS / rate) }
+        settle = std.num.max(settle, TIME_CONSTANTS / if rate.abs() > 1e-10 * speed && rate < 0.0 { -rate } else { speed })
+    }
+    if fastest == 0.0 { settle = if s.is_continuous() { 1.0f64 } else { 100.0 * s.dt } }
+    let end = match grid {
+        .Until { end } => end,
+        _ => {
+            let span = delay
+            for t in s.internal.tau { span += t }
+            let long = std.num.min((if grow.is_finite() { grow } else { settle }) + span * unit, LONGEST)
+            if s.is_continuous() { long } else {
+                std.num.min(std.num.max(long, std.num.max(10, s.states() + 1).to_f64() * s.dt), MOST_STEPS * s.dt)
+            }
+        }
+    }
+    if !end.is_finite() || end < 0.0 { fail .InvalidTimeGrid }
+    if !s.is_continuous() {
+        let steps = (end / s.dt + TIME_ROUNDING).floor()
+        if !(steps < MAX_SAMPLES.to_f64()) { fail .InvalidTimeGrid }
+        return (s.dt, steps.to_u64() + 1)
+    }
+    if end == 0.0 { return (1.0, 1) }
+    let dt = end / 100.0
+    if fastest > 0.0 { dt = std.num.min(dt, 0.05 / fastest) }
+    dt = std.num.max(dt, end / MOST_STEPS)
+    if !(dt > 0.0) { fail .InvalidTimeGrid }
+    let steps = std.num.min(std.num.max(-(-(end / dt - TIME_ROUNDING)).floor(), 1.0), MOST_STEPS)
+    (end / steps, steps.to_u64() + 1)
+}
+
+/// A delay as whole samples and a part of a sample, in units of time.
+@derive(Copy)
+priv struct Lag { whole: f64, rest: f64 }
+
+priv fn lag(delay: f64, dt: f64, continuous: bool) -> Lag fails { Error } {
+    if !continuous { return Lag { whole: delay, rest: 0.0 } }
+    let samples = delay / dt
+    if !samples.is_finite() { fail .Overflow }
+    let near = samples.round()
+    if (samples - near).abs() <= TIME_ROUNDING + 4.0 * EPS * near { return Lag { whole: near, rest: 0.0 } }
+    Lag { whole: samples.floor(), rest: delay - samples.floor() * dt }
+}
+
+/// How a time `at` after a sample depends on the state at the sample, and on inputs that change to
+/// their `new` values part of the way there.
+priv struct Reach { state: Matrix, old: Matrix, new: Matrix }
+
+/// `x` at `at` when input `j` changes after `change[j]`.
+priv fn reach(h: System, at: f64, change: [f64]) -> Reach fails { Error } {
+    let (n, m) = (h.states(), h.inputs())
+    if at == 0.0 { return Reach { state: Matrix.identity(n), old: Matrix.zeros(n, m), new: Matrix.zeros(n, m) } }
+    let whole = hold(h, at)?
+    let r = Reach { state: whole.a.clone(), old: whole.b.clone(), new: Matrix.zeros(n, m) }
+    for j in 0..m {
+        if change[j] >= at { continue }
+        let late = hold(h, at - change[j])?
+        for i in 0..n {
+            r.new.data[i * m + j] = late.b.at(i, j)
+            r.old.data[i * m + j] = whole.b.at(i, j) - late.b.at(i, j)
+        }
+    }
+    r
+}
+
+/// Outputs at each sample, for inputs delayed by `before` and outputs by `after`.
+priv fn run(l: Looped, u: Matrix, dt: f64, x0: [f64], before: [f64], after: [f64]) -> Matrix fails { Error } {
+    let (n, q, m, p, count) = (l.h.states(), l.tau.len(), u.cols, after.len(), u.rows)
+    let continuous = l.h.is_continuous()
+    if continuous && q > 0 { fail .DelayUnsupported }
+    let enter: Vec<Lag> = []
+    for t in before { enter.push(lag(t, dt, continuous)?) }
+    let change = [v.rest for v in enter]
+    let next = if continuous { reach(l.h, dt, change)? } else {
+        Reach { state: l.h.a.clone(), old: Matrix.zeros(n, m), new: part(l.h.b, 0, 0, n, m) }
+    }
+
+    // States and delayed signals at every sample; `fresh` and `stale` are each input after and before
+    // it changes between samples.
+    let (x, w) = (Matrix.zeros(count + 1, n), Matrix.zeros(count + 1, q))
+    let (fresh, stale) = (Matrix.zeros(count, m), Matrix.zeros(count, m))
+    for i in 0..n { x.data[i] = x0[i] }
+    for k in 0..count {
+        for j in 0..m {
+            let sent = k.to_f64() - enter[j].whole
+            if sent >= 0.0 { fresh.data[k * m + j] = u.at(sent.to_u64(), j) }
+            if sent >= 1.0 { stale.data[k * m + j] = u.at(sent.to_u64() - 1, j) }
+        }
+        for i in 0..n {
+            let v = along(next.state, i, x, k) + along(next.new, i, fresh, k) + along(next.old, i, stale, k)
+            for j in 0..q { v += l.h.b.at(i, m + j) * w.at(k, j) }
+            x.data[(k + 1) * n + i] = v
+        }
+        for i in 0..q {
+            let back = k.to_f64() + l.tau[i]
+            if back > count.to_f64() { continue }
+            let z = along(l.h.c, p + i, x, k)
+            for j in 0..m { z += l.h.d.at(p + i, j) * fresh.at(k, j) }
+            for j in 0..q { z += l.h.d.at(p + i, m + j) * w.at(k, j) }
+            w.data[back.to_u64() * q + i] = z
+        }
+    }
+
+    let y = Matrix.zeros(count, p)
+    for i in 0..p {
+        let leave = lag(after[i], dt, continuous)?
+        // Output i at sample k shows the model at `at` after an earlier sample.
+        let at = if leave.rest == 0.0 { 0.0f64 } else { dt - leave.rest }
+        let back = if leave.rest == 0.0 { leave.whole } else { leave.whole + 1.0 }
+        for v in mut change { if (v - at).abs() <= TIME_ROUNDING * dt { v = at } }
+        let c = part(l.h.c, i, 0, 1, n)
+        let there = if at == 0.0 { Reach { state: c.clone(), old: Matrix.zeros(1, m), new: Matrix.zeros(1, m) } } else {
+            let r = reach(l.h, at, change)?
+            Reach { state: c.mul(r.state), old: c.mul(r.old), new: c.mul(r.new) }
+        }
+        for j in 0..m {
+            if change[j] <= at { there.new.data[j] += l.h.d.at(i, j) } else { there.old.data[j] += l.h.d.at(i, j) }
+        }
+        for k in 0..count {
+            if k.to_f64() < back { continue }
+            let from = (k.to_f64() - back).to_u64()
+            let v = along(there.state, 0, x, from) + along(there.new, 0, fresh, from) + along(there.old, 0, stale, from)
+            for j in 0..q { v += l.h.d.at(i, m + j) * w.at(from, j) }
+            y.data[k * p + i] = v
+        }
+        change = [v.rest for v in enter]
+    }
+    y
+}
+
+/// The product of row `i` of `a` with row `k` of `x`, over the columns of `x`.
+priv fn along(a: Matrix, i: u64, x: Matrix, k: u64) -> f64 requires x.cols <= a.cols && i < a.rows && k < x.rows {
+    dblas.ddot(x.cols, a.data[i * a.cols..i * a.cols + x.cols], 1, x.data[k * x.cols..k * x.cols + x.cols], 1)
+}
+
+/// Periodic test signals between 0 and 1, or -1 and 1 for a sine. All start at 0.
+@derive(Copy, std.Eq, std.Show)
+pub enum Signal {
+    Sine,
+    /// 0 for the first half of each period, then 1.
+    Square,
+    /// 1 at the first sample at or after the end of each period, else 0.
+    Pulse,
+}
+
+/// `count` samples of a signal, `dt` apart.
+pub fn test_signal(kind: Signal, period: f64, dt: f64, count: u64) -> Vec<f64> fails { Error } {
+    if !period.is_finite() || !(period > 0.0) || !dt.is_finite() || !(dt > 0.0) { fail .InvalidTimeGrid }
+    if count > MAX_SAMPLES { fail .InvalidTimeGrid }
+    [level(kind, k, dt / period) for k in 0..count]
+}
+
+priv fn level(kind: Signal, k: u64, step: f64) -> f64 {
+    let turns = k.to_f64() * step
+    let whole = (turns + TIME_ROUNDING).floor()
+    match kind {
+        .Sine => std.f64.sin(2.0 * std.f64.PI * (turns - turns.floor())),
+        .Square => if turns - whole >= 0.5 - TIME_ROUNDING { 1.0 } else { 0.0 },
+        .Pulse => if k > 0 && whole > ((k - 1).to_f64() * step + TIME_ROUNDING).floor() { 1.0 } else { 0.0 },
+    }
+}

@@ -21,6 +21,9 @@ traps. Numerical outcomes (singular, not positive definite, not converged) are r
 
 **Ranges and indices.** `u64`, half-open ranges, zero-based pivots.
 
+**Go bugs.** Do not port them. When a result differs from Go, settle which is right with exact or
+high-precision arithmetic, make the port right, and check whether Go's main branch already has a fix.
+
 **Checking.** Use three kinds of evidence, as they apply:
 
 - Exact: on small whole numbers `f64` sums are exact, so compare BLAS results bit for bit.
