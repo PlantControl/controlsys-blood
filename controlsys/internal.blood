@@ -1,0 +1,331 @@
+/// Delays inside a model, where no input or output delay can stand for them.
+namespace controlsys
+
+/// Signals `z` that come back after `tau` as `w`: `x' = A x + B u + b w`, `y = C x + D u + above w` and
+/// `z = c x + left u + corner w`.
+@derive(std.Eq, std.Show)
+priv struct Internal { tau: Vec<f64>, b: Matrix, c: Matrix, above: Matrix, left: Matrix, corner: Matrix }
+
+priv fn no_internal(states: u64, outputs: u64, inputs: u64) -> Internal {
+    Internal {
+        tau: [], b: Matrix.zeros(states, 0), c: Matrix.zeros(0, states), above: Matrix.zeros(outputs, 0),
+        left: Matrix.zeros(0, inputs), corner: Matrix.zeros(0, 0),
+    }
+}
+
+/// A model `h` without delays, whose last `tau.len()` outputs come back delayed as its last inputs.
+/// Connections of delayed models are made in this form.
+priv struct Looped { h: System, tau: Vec<f64> }
+
+priv fn Looped.count(l: Looped) -> u64 { l.tau.len() }
+priv fn Looped.inputs(l: Looped) -> u64 { l.h.inputs() - l.count() }
+priv fn Looped.outputs(l: Looped) -> u64 { l.h.outputs() - l.count() }
+
+/// `s` with its internal delays opened up. Leaves out the delays outside it.
+priv fn opened(s: System) -> Looped fails { Error } {
+    let v = s.internal.clone()
+    let h = System.of(s.a.clone(), beside(s.b, v.b), stacked(s.c, v.c), blocks(s.d, v.above, v.left, v.corner), s.dt)?
+    Looped { h, tau: v.tau.clone() }
+}
+
+priv fn closed(l: Looped) -> System fails { Error } {
+    let (n, m, p, q) = (l.h.states(), l.inputs(), l.outputs(), l.count())
+    let s = System.of(l.h.a.clone(), part(l.h.b, 0, 0, n, m), part(l.h.c, 0, 0, p, n), part(l.h.d, 0, 0, p, m), l.h.dt)?
+    s.internal = Internal {
+        tau: l.tau.clone(), b: part(l.h.b, 0, m, n, q), c: part(l.h.c, p, 0, q, n), above: part(l.h.d, 0, m, p, q),
+        left: part(l.h.d, p, 0, q, m), corner: part(l.h.d, p, m, q, q),
+    }
+    s
+}
+
+/// `left * h * right`.
+priv fn between(left: Matrix, h: System, right: Matrix) -> System fails { Error } {
+    computed(h.a.clone(), h.b.mul(right), left.mul(h.c), left.mul(h.d).mul(right), h.dt)?
+}
+
+/// `h` with `left` and `right` applied to its outer signals only.
+priv fn Looped.between(left: Matrix, l: Looped, right: Matrix) -> Looped fails { Error } {
+    let same = Matrix.identity(l.count())
+    Looped { h: between(diagonal(left, same), l.h, diagonal(right, same))?, tau: l.tau.clone() }
+}
+
+/// Two models side by side, sharing nothing.
+priv fn side_by_side(s: System, t: System) -> System fails { Error } {
+    computed(diagonal(s.a, t.a), diagonal(s.b, t.b), diagonal(s.c, t.c), diagonal(s.d, t.d), s.dt)?
+}
+
+priv fn all_delays(s: Looped, t: Looped) -> Vec<f64> {
+    let tau = s.tau.clone()
+    for v in t.tau { tau.push(v) }
+    tau
+}
+
+/// Reorders signals `(a, b, c)` into `(a, c, b)`, given how many there are of each.
+priv fn swap(a: u64, b: u64, c: u64) -> Matrix {
+    let turned = blocks(Matrix.zeros(c, b), Matrix.identity(c), Matrix.identity(b), Matrix.zeros(b, c))
+    diagonal(Matrix.identity(a), turned)
+}
+
+/// The output of `first` drives `second`. No loop is closed, so nothing has to be inverted.
+priv fn chain(first: Looped, second: Looped) -> Looped fails { Error } {
+    let (q1, q2, dt) = (first.count(), second.count(), first.h.dt)
+    let head = side_by_side(first.h, System.gain(Matrix.identity(q2), dt)?)?
+    let tail = side_by_side(second.h, System.gain(Matrix.identity(q1), dt)?)?
+    let ordered = between(swap(first.outputs(), q1, q2), head, Matrix.identity(head.inputs()))?
+    let h = plain_series(ordered, tail)?
+    let tau = all_delays(first, second)
+    Looped { h: between(swap(second.outputs(), q2, q1), h, Matrix.identity(h.inputs()))?, tau }
+}
+
+/// Sends `(u, w1, w2)` to `(u, w1, u, w2)`.
+priv fn fan(shared: u64, q1: u64, q2: u64) -> Matrix {
+    let (keep, again) = (Matrix.identity(shared + q1), Matrix.zeros(shared + q2, shared + q1))
+    put(mut again, 0, 0, Matrix.identity(shared))
+    let late = Matrix.zeros(shared + q2, q2)
+    put(mut late, shared, 0, Matrix.identity(q2))
+    blocks(keep, Matrix.zeros(shared + q1, q2), again, late)
+}
+
+/// Both models share their inputs and their outputs add.
+priv fn sum(s: Looped, t: Looped) -> Looped fails { Error } {
+    let (q1, q2) = (s.count(), t.count())
+    let h = between(fan(s.outputs(), q1, q2).transpose(), side_by_side(s.h, t.h)?, fan(s.inputs(), q1, q2))?
+    let tau = all_delays(s, t)
+    Looped { h, tau }
+}
+
+/// Closes `controller` around `plant`, as `feedback` does.
+priv fn loop_around(plant: Looped, controller: Looped, sign: f64) -> Looped fails { Error } {
+    let (m, p, q1, q2) = (plant.inputs(), plant.outputs(), plant.count(), controller.count())
+    let both = side_by_side(plant.h, controller.h)?
+    let links = Matrix.zeros(both.inputs(), both.outputs())
+    put(mut links, 0, p + q1, Matrix.identity(m).scale(sign))
+    put(mut links, m + q1, 0, Matrix.identity(p))
+    let h = plain_feedback(both, System.gain(move links, both.dt)?, 1.0)?
+    let tau = all_delays(plant, controller)
+    Looped { h: between(skip(p + q1, m, q2).transpose(), h, skip(m + q1, p, q2))?, tau }
+}
+
+/// Joins `s` and `t` as `lft` does.
+priv fn star(s: Looped, t: Looped, nu: u64, ny: u64) -> Looped fails { Error } {
+    let (q1, q2) = (s.count(), t.count())
+    let both = side_by_side(s.h, t.h)?
+    let links = Matrix.zeros(both.inputs(), both.outputs())
+    put(mut links, s.inputs() - nu, s.h.outputs(), Matrix.identity(nu))
+    put(mut links, s.h.inputs(), s.outputs() - ny, Matrix.identity(ny))
+    let h = plain_feedback(both, System.gain(move links, both.dt)?, 1.0)?
+    let enter = left_over(s.inputs() - nu, nu, q1, ny, t.inputs() - ny, q2)
+    let leave = left_over(s.outputs() - ny, ny, q1, nu, t.outputs() - nu, q2)
+    Looped { h: between(leave.transpose(), h, enter)?, tau: all_delays(s, t) }
+}
+
+/// Sends `(a, b, w1, w2)` to `(a, 0, w1, 0, b, w2)`, with `gap1` and `gap2` zeros.
+priv fn left_over(a: u64, gap1: u64, q1: u64, gap2: u64, b: u64, q2: u64) -> Matrix {
+    let m = Matrix.zeros(a + gap1 + q1 + gap2 + b + q2, a + b + q1 + q2)
+    put(mut m, 0, 0, Matrix.identity(a))
+    put(mut m, a + gap1, a + b, Matrix.identity(q1))
+    put(mut m, a + gap1 + q1 + gap2, a, Matrix.identity(b))
+    put(mut m, a + gap1 + q1 + gap2 + b, a + b + q1, Matrix.identity(q2))
+    m
+}
+
+/// Sends `(a, c)` to `(a, 0, c)`, with `gap` zeros.
+priv fn skip(a: u64, gap: u64, c: u64) -> Matrix {
+    let m = Matrix.zeros(a + gap + c, a + c)
+    put(mut m, 0, 0, Matrix.identity(a))
+    put(mut m, a + gap, a, Matrix.identity(c))
+    m
+}
+
+/// Passes each signal on after its own delay.
+priv fn delay_line(delays: [f64], dt: f64) -> Looped fails { Error } {
+    let k = delays.len()
+    let tau = [t for t in delays if t != 0.0]
+    let d = Matrix.zeros(k + tau.len(), k + tau.len())
+    let next = k
+    for j in 0..k {
+        if delays[j] == 0.0 { d.data[j * d.cols + j] = 1.0 } else {
+            d.data[j * d.cols + next] = 1.0
+            d.data[next * d.cols + j] = 1.0
+            next += 1
+        }
+    }
+    if !finite(tau) { fail .Overflow }
+    Looped { h: System.gain(move d, dt)?, tau }
+}
+
+priv fn finite(values: [f64]) -> bool {
+    for v in values { if !v.is_finite() { return false } }
+    true
+}
+
+/// The smallest element of column `j`, or 0 if there are no rows.
+priv fn column_least(m: Matrix, j: u64) -> f64 {
+    if m.rows == 0 { return 0.0 }
+    let least = m.at(0, j)
+    for i in 1..m.rows { least = std.num.min(least, m.at(i, j)) }
+    least
+}
+
+/// Groups the inputs whose path delays differ only by a constant. Within a group, path delays are the
+/// same as delays at the inputs and the outputs.
+priv fn path_groups(path: Matrix) -> Vec<Vec<u64>> {
+    let groups: Vec<Vec<u64>> = []
+    for j in 0..path.cols {
+        let found: bool = false
+        for g in mut groups {
+            if !found && same_shape(path, g[0], j) {
+                g.push(j)
+                found = true
+            }
+        }
+        if !found { groups.push([j]) }
+    }
+    if groups.is_empty() { groups.push([]) }
+    groups
+}
+
+priv fn same_shape(path: Matrix, j: u64, k: u64) -> bool {
+    let (a, b) = (column_least(path, j), column_least(path, k))
+    for i in 0..path.rows {
+        let (u, v) = (path.at(i, j), path.at(i, k))
+        if ((u - a) - (v - b)).abs() > 8.0 * EPS * std.num.max(u, v) { return false }
+    }
+    true
+}
+
+/// `s` with every delay, inside or outside, in the loop. Path delays that no input and output delays
+/// can stand for need one copy of the model for each group of inputs, or of outputs if those are fewer.
+priv fn pulled(s: System) -> Looped fails { Error } {
+    if !has_outer_delay(s) { return opened(s)? }
+    let (inputs, outputs) = (path_groups(s.delays.path), path_groups(s.delays.path.transpose()))
+    if outputs.len() >= inputs.len() { return pulled_by_input(s, inputs)? }
+    let l = pulled_by_input(transposed(s)?, outputs)?
+    Looped { h: transposed(l.h)?, tau: l.tau.clone() }
+}
+
+priv fn pulled_by_input(s: System, groups: [Vec<u64>]) -> Looped fails { Error } {
+    let (m, p) = (s.inputs(), s.outputs())
+    let open = opened(s)?
+    let all: Option<Looped> = .None
+    for g in groups {
+        let pick = Matrix.zeros(g.len(), m)
+        for r in 0..g.len() { pick.data[r * m + g[r]] = 1.0 }
+        let before = [s.delays.input[j] + column_least(s.delays.path, j) for j in g]
+        let after = s.output_delay()
+        if !g.is_empty() {
+            let least = column_least(s.delays.path, g[0])
+            for i in 0..p { after[i] += s.delays.path.at(i, g[0]) - least }
+        }
+        let enter = Looped.between(Matrix.identity(g.len()), delay_line(before, s.dt)?, pick)?
+        let copy = Looped.between(Matrix.identity(p), open, pick.transpose())?
+        let part = chain(chain(enter, copy)?, delay_line(after, s.dt)?)?
+        all = match all {
+            .Some(rest) => .Some(sum(rest, part)?),
+            .None => .Some(part),
+        }
+    }
+    let .Some(l) = all else { fail .DimensionMismatch }
+    l
+}
+
+/// The model whose response is the transpose of this one's.
+priv fn transposed(s: System) -> System fails { Error } {
+    let t = System.of(s.a.transpose(), s.c.transpose(), s.b.transpose(), s.d.transpose(), s.dt)?
+    t.delays = Delays { input: s.output_delay(), output: s.input_delay(), path: s.delays.path.transpose() }
+    let v = s.internal.clone()
+    t.internal = Internal {
+        tau: v.tau.clone(), b: v.c.transpose(), c: v.b.transpose(), above: v.left.transpose(),
+        left: v.above.transpose(), corner: v.corner.transpose(),
+    }
+    t
+}
+
+pub fn System.has_internal_delay(s: System) -> bool { !s.internal.tau.is_empty() }
+
+/// A model `h` without delays, and delays `tau`: this model is `h` with its last `tau.len()` outputs
+/// returned to its last inputs after those delays. Delays outside the model are included, which may take
+/// copies of its states if path delays differ.
+pub fn System.delay_model(s: System) -> (System, Vec<f64>) fails { Error } {
+    let l = pulled(s)?
+    (l.h.clone(), l.tau.clone())
+}
+
+/// The model whose `delay_model` is `h` and `tau`. Each delay must be above zero, and `h` have none.
+pub fn System.from_delay_model(h: System, tau: [f64]) -> System fails { Error } {
+    if h.has_delay() { fail .DelayUnsupported }
+    if tau.len() > h.inputs() || tau.len() > h.outputs() { fail .DimensionMismatch }
+    check_delays(h, tau, tau.len())?
+    for t in tau { if t == 0.0 { fail .ZeroInternalDelay } }
+    closed(Looped { h: h.clone(), tau: [t for t in tau] })?
+}
+
+/// The same model with every delay inside it.
+pub fn System.pull_delays(s: System) -> System fails { Error } { closed(pulled(s)?)? }
+
+/// The model with its internal delays set to zero. Delays outside it stay. Fails with `AlgebraicLoop`
+/// if the loop then depends on itself at once.
+pub fn System.zero_delay_approx(s: System) -> System fails { Error } {
+    if !s.has_internal_delay() { return s.clone() }
+    let l = opened(s)?
+    let (m, p, q) = (l.inputs(), l.outputs(), l.count())
+    let links = Matrix.zeros(m + q, p + q)
+    put(mut links, m, p, Matrix.identity(q))
+    let h = plain_feedback(l.h, System.gain(move links, s.dt)?, 1.0)?
+    delayed(between(skip(p, q, 0).transpose(), h, skip(m, q, 0))?, s.delays.clone())
+}
+
+/// Removes internal delays that carry nothing or lead nowhere, and merges equal ones whose signals are
+/// multiples of each other.
+pub fn System.minimal_delays(s: System) -> System fails { Error } {
+    let l = opened(s)?
+    let before = l.count() + 1
+    while l.count() < before {
+        before = l.count()
+        l = merged(l)?
+        let t = merged(Looped { h: transposed(l.h)?, tau: l.tau.clone() })?
+        l = Looped { h: transposed(t.h)?, tau: t.tau.clone() }
+    }
+    let out = closed(l)?
+    out.delays = s.delays.clone()
+    out
+}
+
+/// Drops the first delay whose signal is a multiple, possibly zero, of another's with the same delay.
+priv fn merged(l: Looped) -> Looped fails { Error } {
+    let (n, m, p, q) = (l.h.states(), l.inputs(), l.outputs(), l.count())
+    let into = beside(part(l.h.c, p, 0, q, n), part(l.h.d, p, 0, q, m + q))
+    for j in 0..q {
+        for k in 0..q {
+            let zero = is_multiple(into, j, 0.0, j)
+            if !zero && (k == j || l.tau[k] != l.tau[j]) { continue }
+            let factor = if zero { 0.0f64 } else { ratio(into, j, k) }
+            if !is_multiple(into, j, factor, k) { continue }
+            // What signal j brought back, signal k now brings back `factor` times.
+            let right = skip(m + j, 1, q - j - 1)
+            let kept = if k > j { k - 1 } else { k }
+            if !zero { right.data[(m + j) * right.cols + m + kept] = factor }
+            let h = between(skip(p + j, 1, q - j - 1).transpose(), l.h, right)?
+            return Looped { h, tau: [l.tau[i] for i in 0..q if i != j] }
+        }
+    }
+    Looped { h: l.h.clone(), tau: l.tau.clone() }
+}
+
+/// Row `j` over row `k` at the largest element of row `k`, or 0 if that row is zero.
+priv fn ratio(m: Matrix, j: u64, k: u64) -> f64 {
+    let (size, r) = (0.0f64, 0.0f64)
+    for i in 0..m.cols {
+        if m.at(k, i).abs() > size {
+            size = m.at(k, i).abs()
+            r = m.at(j, i) / m.at(k, i)
+        }
+    }
+    r
+}
+
+/// Whether row `j` is exactly `factor` times row `k`.
+priv fn is_multiple(m: Matrix, j: u64, factor: f64, k: u64) -> bool {
+    for i in 0..m.cols { if m.at(j, i) != factor * m.at(k, i) { return false } }
+    true
+}

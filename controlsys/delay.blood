@@ -51,14 +51,17 @@ pub fn System.input_delay(s: System) -> Vec<f64> { s.delays.input.clone() }
 pub fn System.output_delay(s: System) -> Vec<f64> { s.delays.output.clone() }
 pub fn System.path_delay(s: System) -> Matrix { s.delays.path.clone() }
 
-pub fn System.has_delay(s: System) -> bool {
+/// Whether anything is delayed, inside the model or outside it.
+pub fn System.has_delay(s: System) -> bool { s.has_internal_delay() || has_outer_delay(s) }
+
+priv fn has_outer_delay(s: System) -> bool {
     for v in s.delays.input { if v != 0.0 { return true } }
     for v in s.delays.output { if v != 0.0 { return true } }
     for v in s.delays.path.data { if v != 0.0 { return true } }
     false
 }
 
-/// The whole delay from each input to each output.
+/// The delay from each input to each output, without those inside the model.
 pub fn System.total_delay(s: System) -> Matrix fails { Error } {
     let total = s.delays.path.clone()
     for i in 0..total.rows { for j in 0..total.cols { total.data[i * total.cols + j] += s.delays.input[j] + s.delays.output[i] } }
@@ -69,9 +72,9 @@ pub fn System.total_delay(s: System) -> Matrix fails { Error } {
 /// Whether two delays agree up to the rounding of the sums they came from.
 priv fn same_delay(a: f64, b: f64) -> bool { (a - b).abs() <= 8.0 * EPS * std.num.max(a, b) }
 
-/// The delays of `second * first`. They factor out of the product only if every path from an input to
-/// an output, through any signal between the models, takes the same time.
-priv fn series_delays(first: System, second: System) -> Delays fails { Error } {
+/// The delays of `second * first`, or nothing if they do not factor out: every path from an input to an
+/// output, through any signal between the models, must take the same time.
+priv fn series_delays(first: System, second: System) -> Option<Delays> fails { Error } {
     let path = Matrix.zeros(second.outputs(), first.inputs())
     for i in 0..path.rows {
         for j in 0..path.cols {
@@ -79,18 +82,18 @@ priv fn series_delays(first: System, second: System) -> Delays fails { Error } {
                 let t = first.delays.path.at(k, j) + (first.delays.output[k] + second.delays.input[k]) + second.delays.path.at(i, k)
                 if !t.is_finite() { fail .Overflow }
                 if k == 0 { path.data[i * path.cols + j] = t }
-                if !same_delay(t, path.at(i, j)) { fail .NeedsInternalDelay }
+                if !same_delay(t, path.at(i, j)) { return .None }
             }
         }
     }
-    Delays { input: first.input_delay(), output: second.output_delay(), path }
+    .Some(Delays { input: first.input_delay(), output: second.output_delay(), path })
 }
 
-/// The delays of `s + t`, which must take the same time from each input to each output. What both have
-/// in common at the inputs and outputs stays there.
-priv fn parallel_delays(s: System, t: System) -> Delays fails { Error } {
+/// The delays of `s + t`, or nothing unless both take the same time from each input to each output.
+/// What they have in common at the inputs and outputs stays there.
+priv fn parallel_delays(s: System, t: System) -> Option<Delays> fails { Error } {
     let (a, b) = (s.total_delay()?, t.total_delay()?)
-    for i in 0..a.data.len() { if !same_delay(a.data[i], b.data[i]) { fail .NeedsInternalDelay } }
+    for i in 0..a.data.len() { if !same_delay(a.data[i], b.data[i]) { return .None } }
     let input = [std.num.min(s.delays.input[j], t.delays.input[j]) for j in 0..s.inputs()]
     let output = [std.num.min(s.delays.output[i], t.delays.output[i]) for i in 0..s.outputs()]
     let path = s.delays.path.clone()
@@ -99,10 +102,10 @@ priv fn parallel_delays(s: System, t: System) -> Delays fails { Error } {
             path.data[i * path.cols + j] += (s.delays.input[j] - input[j]) + (s.delays.output[i] - output[i])
         }
     }
-    Delays { input, output, path }
+    .Some(Delays { input, output, path })
 }
 
-/// Delays in samples of length `dt`, which must be whole.
+/// The delays outside the model in samples of length `dt`, which must be whole.
 priv fn sampled_delays(s: System, dt: f64) -> Delays fails { Error } {
     let out = s.delays.clone()
     for v in mut out.input { v = whole_samples(v, dt)? }

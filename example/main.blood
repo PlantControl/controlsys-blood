@@ -6,7 +6,7 @@ priv fn show(name: str, m: controlsys.Matrix) needs { std.sys.Stdio } fails { st
     std.sys.Stdio.write_out("\n")?
 }
 
-priv fn show_poles(name: str, poles: [controlsys.Complex]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+priv fn show_poles(name: str, poles: [dblas.Complex]) needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("${name}:")?
     for p in poles { std.sys.Stdio.write_out(" ${p.re} ${p.im}")? }
     std.sys.Stdio.write_out("\n")?

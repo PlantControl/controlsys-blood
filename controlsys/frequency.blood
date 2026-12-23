@@ -1,0 +1,213 @@
+/// Frequency response.
+namespace controlsys
+
+/// A point `s` or `z` of the complex plane, kept so that nothing near `z = 1` is lost to rounding.
+@derive(Copy)
+priv struct Point {
+    /// `s`, or `z - 1` for a discrete model.
+    from_dc: dblas.Complex,
+    /// 0 for `s`, 1 for `z`.
+    dc: f64,
+    /// The logarithm of `e^s` or `z`: its real part, and its imaginary part as a sum of two numbers.
+    growth: f64,
+    angle: f64,
+    angle_rest: f64,
+}
+
+/// `(p, e)` with `p + e = a * b` exactly.
+priv fn exact_product(a: f64, b: f64) -> (f64, f64) {
+    let p = a * b
+    let e = std.simd.f64x2.fma(std.simd.f64x2.splat(a), std.simd.f64x2.splat(b), std.simd.f64x2.splat(-p))
+    (p, std.simd.f64x2.lane(e, 0))
+}
+
+priv fn on_axis(s: System, omega: f64) -> Point fails { Error } {
+    if !omega.is_finite() { fail .NotFinite }
+    if s.is_continuous() {
+        return Point { from_dc: dblas.Complex { re: 0.0, im: omega }, dc: 0.0, growth: 0.0, angle: omega, angle_rest: 0.0 }
+    }
+    let (angle, angle_rest) = exact_product(omega, s.dt)
+    if !angle.is_finite() { fail .Overflow }
+    let half = std.f64.sin(0.5 * angle)
+    let from_dc = dblas.Complex { re: -2.0 * half * half, im: std.f64.sin(angle) }
+    Point { from_dc, dc: 1.0, growth: 0.0, angle, angle_rest }
+}
+
+priv fn at_point(s: System, z: dblas.Complex) -> Point fails { Error } {
+    if !z.re.is_finite() || !z.im.is_finite() { fail .NotFinite }
+    if s.is_continuous() { return Point { from_dc: z, dc: 0.0, growth: z.re, angle: z.im, angle_rest: 0.0 } }
+    let from_dc = dblas.Complex { re: z.re - 1.0, im: z.im }
+    Point { from_dc, dc: 1.0, growth: std.f64.ln(z.abs()), angle: std.f64.atan2(z.im, z.re), angle_rest: 0.0 }
+}
+
+/// `e^(-s t)`, or `z^-t`. Splitting the angle keeps the phase right after many turns.
+priv fn Point.delay(at: Point, t: f64) -> dblas.Complex fails { Error } {
+    if t == 0.0 { return dblas.Complex.one() }
+    let (angle, rest) = exact_product(at.angle, t)
+    let size = if at.growth == 0.0 { 1.0f64 } else { std.f64.exp(-at.growth * t) }
+    if !angle.is_finite() || !size.is_finite() { fail .Overflow }
+    let (sin, cos) = std.f64.sin_cos(angle)
+    let (sin_rest, cos_rest) = std.f64.sin_cos(rest + at.angle_rest * t)
+    dblas.Complex { re: size * (cos * cos_rest - sin * sin_rest), im: -size * (sin * cos_rest + cos * sin_rest) }
+}
+
+/// The response of a model from each input to each output at a list of frequencies.
+@derive(std.Eq, std.Show)
+pub struct FrequencyResponse { priv omega: Vec<f64>, priv outputs: u64, priv inputs: u64, priv values: Vec<dblas.Complex> }
+
+/// The response at each frequency, in radians per unit of time, with every delay exact. Fails with
+/// `AtPole` at a pole on the axis, and with `Inaccurate` where rounding may have moved an entry by more
+/// than `ACCURACY` of the terms that add up to it.
+pub fn System.frequency_response(s: System, omega: [f64]) -> FrequencyResponse fails { Error } {
+    let l = opened(s)?
+    let values: Vec<dblas.Complex> = []
+    for w in omega { for v in respond(s, l, on_axis(s, w)?)? { values.push(v) } }
+    FrequencyResponse { omega: [w for w in omega], outputs: s.outputs(), inputs: s.inputs(), values }
+}
+
+/// The response at one point `s`, or `z` for a discrete model, by rows. Fails as `frequency_response`.
+pub fn System.response_at(s: System, point: dblas.Complex) -> Vec<dblas.Complex> fails { Error } {
+    respond(s, opened(s)?, at_point(s, point)?)?
+}
+
+priv fn real(x: f64) -> dblas.Complex { dblas.Complex { re: x, im: 0.0 } }
+
+/// Solves for the states and the delayed signals together, so that a pole that the delays move away
+/// does no harm.
+priv fn respond(s: System, l: Looped, at: Point) -> Vec<dblas.Complex> fails { Error } {
+    let (n, m, p, q) = (s.states(), s.inputs(), s.outputs(), l.tau.len())
+    let k = n + q
+    let back: Vec<dblas.Complex> = []
+    for t in l.tau { back.push(at.delay(t)?) }
+    // [zI - A, -B2 w; -C2, I - D22 w] and, scaled alike, [B; D21]. Each row is scaled to about 1.
+    let (lhs, x) = (Vec.filled(k * k, dblas.Complex.zero()), Vec.filled(k * m, dblas.Complex.zero()))
+    for i in 0..k {
+        let row = if i < n { i } else { i - n + p }
+        let from = if i < n { l.h.a } else { l.h.c }
+        let into = if i < n { l.h.b } else { l.h.d }
+        for j in 0..n { lhs[i * k + j] = real(-from.at(row, j)) }
+        for j in 0..q { lhs[i * k + n + j] = back[j].scale(-into.at(row, m + j)) }
+        if i < n {
+            lhs[i * k + i] = dblas.Complex { re: at.from_dc.re + (at.dc - l.h.a.at(i, i)), im: at.from_dc.im }
+        } else {
+            lhs[i * k + i] = lhs[i * k + i].add(dblas.Complex.one())
+        }
+        let size: f64 = 0.0
+        for j in 0..k { size = std.num.max(size, lhs[i * k + j].abs1()) }
+        if size == 0.0 { fail .AtPole }
+        for j in 0..k { lhs[i * k + j] = dblas.Complex { re: lhs[i * k + j].re / size, im: lhs[i * k + j].im / size } }
+        for j in 0..m { x[i * m + j] = real(into.at(row, j) / size) }
+    }
+    let leave = Vec.filled(p * k, dblas.Complex.zero())
+    for i in 0..p {
+        for j in 0..n { leave[i * k + j] = real(l.h.c.at(i, j)) }
+        for j in 0..q { leave[i * k + n + j] = back[j].scale(l.h.d.at(i, m + j)) }
+    }
+
+    let y = Vec.filled(p * m, dblas.Complex.zero())
+    for i in 0..p { for j in 0..m { y[i * m + j] = real(l.h.d.at(i, j)) } }
+    if k > 0 && m > 0 {
+        let step = settle(k, m, lhs, mut x)?
+        for i in 0..p {
+            for j in 0..m {
+                let (sum, terms, doubt) = (y[i * m + j], y[i * m + j].abs(), 0.0f64)
+                for r in 0..k {
+                    sum = sum.add(leave[i * k + r].mul(x[r * m + j]))
+                    terms += leave[i * k + r].abs() * x[r * m + j].abs()
+                    doubt += leave[i * k + r].abs() * step[r * m + j].abs()
+                }
+                if !terms.is_finite() { fail .Overflow }
+                if !(doubt <= ACCURACY * terms) { fail .Inaccurate { estimate: doubt / terms } }
+                y[i * m + j] = sum
+            }
+        }
+    }
+    for i in 0..p {
+        for j in 0..m {
+            let outside = at.delay(s.delays.input[j])?.mul(at.delay(s.delays.output[i])?).mul(at.delay(s.delays.path.at(i, j))?)
+            y[i * m + j] = y[i * m + j].mul(outside)
+            if !y[i * m + j].abs1().is_finite() { fail .Overflow }
+        }
+    }
+    y
+}
+
+/// Solves `a x = b` in place and returns the last correction, whose size is an estimate of the error.
+priv fn settle(k: u64, m: u64, a: [dblas.Complex], mut x: [dblas.Complex]) -> Vec<dblas.Complex> fails { Error } {
+    let lu = [v for v in a]
+    let pivots = Vec.filled(k, 0u64)
+    if !dlapack.zgetrf(k, k, mut lu, k, mut pivots) { fail .AtPole }
+    let step = [v for v in x]
+    dlapack.zgetrs(.NoTrans, k, m, lu, k, pivots, mut x, m)
+    dblas.zgemm(.NoTrans, .NoTrans, k, m, k, dblas.Complex.one().neg(), a, k, x, m, dblas.Complex.one(), mut step, m)
+    dlapack.zgetrs(.NoTrans, k, m, lu, k, pivots, mut step, m)
+    for i in 0..k * m { x[i] = x[i].add(step[i]) }
+    step
+}
+
+pub fn FrequencyResponse.frequencies(r: FrequencyResponse) -> Vec<f64> { r.omega.clone() }
+
+/// From input `j` to output `i` at frequency number `k`.
+pub fn FrequencyResponse.at(r: FrequencyResponse, k: u64, i: u64, j: u64) -> dblas.Complex
+    requires k < r.omega.len() && i < r.outputs && j < r.inputs { r.values[(k * r.outputs + i) * r.inputs + j] }
+
+/// The gain in decibels from input `j` to output `i` at each frequency. Minus infinity where it is zero.
+pub fn FrequencyResponse.gain_db(r: FrequencyResponse, i: u64, j: u64) -> Vec<f64> requires i < r.outputs && j < r.inputs {
+    [20.0 * std.f64.log10(r.at(k, i, j).abs()) for k in 0..r.omega.len()]
+}
+
+/// The phase in degrees from input `j` to output `i` at each frequency, without jumps of more than half
+/// a turn. The frequencies must be close enough to follow the phase, above all with delays.
+pub fn FrequencyResponse.phase_deg(r: FrequencyResponse, i: u64, j: u64) -> Vec<f64> requires i < r.outputs && j < r.inputs {
+    let phase: Vec<f64> = []
+    for k in 0..r.omega.len() {
+        let z = r.at(k, i, j)
+        let v = std.f64.atan2(z.im, z.re) * 180.0 / std.f64.PI
+        if k > 0 {
+            let jump = v - phase[k - 1]
+            if jump.abs() > 180.0 {
+                let turns = ((jump + 180.0) / 360.0).floor()
+                // A rise of exactly half a turn stays a rise.
+                if jump > 0.0 && jump - 360.0 * turns == -180.0 { turns -= 1.0 }
+                v -= 360.0 * turns
+            }
+        }
+        phase.push(v)
+    }
+    phase
+}
+
+/// `phase_deg` shifted by whole turns to start above -360 and at most 0, as a Nichols chart shows it.
+pub fn FrequencyResponse.nichols_phase_deg(r: FrequencyResponse, i: u64, j: u64) -> Vec<f64> requires i < r.outputs && j < r.inputs {
+    let phase = r.phase_deg(i, j)
+    if phase.is_empty() { return phase }
+    let shift = -(-phase[0] / 360.0).floor() * 360.0
+    [v - shift for v in phase]
+}
+
+/// The singular values at each frequency, one row per frequency, largest first.
+pub fn FrequencyResponse.singular_values(r: FrequencyResponse) -> Matrix fails { Error } {
+    let (p, m) = (r.outputs, r.inputs)
+    let least = std.num.min(p, m)
+    let out = Matrix.zeros(r.omega.len(), least)
+    if least == 0 { return out }
+    for k in 0..r.omega.len() {
+        // [Re -Im; Im Re] has each singular value of the complex matrix twice.
+        let twice = Matrix.zeros(2 * p, 2 * m)
+        for i in 0..p {
+            for j in 0..m {
+                let z = r.at(k, i, j)
+                twice.data[i * 2 * m + j] = z.re
+                twice.data[i * 2 * m + m + j] = -z.im
+                twice.data[(p + i) * 2 * m + j] = z.im
+                twice.data[(p + i) * 2 * m + m + j] = z.re
+            }
+        }
+        let values = Vec.filled(2 * least, 0.0f64)
+        let none: [f64; 0] = []
+        let unused: [f64; 0] = []
+        if !dlapack.dgesvd(.Omit, .Omit, 2 * p, 2 * m, twice.data, 2 * m, mut values, mut none, 1, mut unused, 1) { fail .NotConverged }
+        for i in 0..least { out.data[k * least + i] = values[2 * i] }
+    }
+    out
+}

@@ -218,7 +218,7 @@ pub fn dlyap(a: Matrix, q: Matrix) -> Matrix fails { Error } { lyapunov(a, q, .D
 @derive(Copy, Eq)
 pub enum System.Gramian { Controllability, Observability }
 
-/// The Gramian of a stable model. Its delays make no difference.
+/// The Gramian of a stable model. Delays outside the model make no difference; those inside are refused.
 pub fn System.gramian(s: System, kind: System.Gramian) -> Matrix fails { Error } {
     if s.states() == 0 { fail .NoStates }
     if !s.is_stable()? { fail .Unstable }

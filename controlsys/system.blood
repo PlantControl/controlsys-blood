@@ -3,9 +3,9 @@ namespace controlsys
 
 /// `x' = A x + B u`, `y = C x + D u`, or `x[k+1] = A x[k] + B u[k]` when `dt > 0`. Built by
 /// `System.of` or `System.gain`, so its sizes always agree and its entries are finite. Signals may be
-/// delayed on the way in, on the way out, and between each input and output.
+/// delayed on the way in, on the way out, between each input and output, and inside the model.
 @derive(std.Eq, std.Show)
-pub struct System { priv a: Matrix, priv b: Matrix, priv c: Matrix, priv d: Matrix, priv dt: f64, priv delays: Delays }
+pub struct System { priv a: Matrix, priv b: Matrix, priv c: Matrix, priv d: Matrix, priv dt: f64, priv delays: Delays, priv internal: Internal }
 
 /// `dt` is the sample time, or 0 for a continuous model. The model has no delays until they are set.
 pub fn System.of(move a: Matrix, move b: Matrix, move c: Matrix, move d: Matrix, dt: f64) -> System fails { Error } {
@@ -15,7 +15,8 @@ pub fn System.of(move a: Matrix, move b: Matrix, move c: Matrix, move d: Matrix,
     }
     if !(a.is_finite() && b.is_finite() && c.is_finite() && d.is_finite()) { fail .NotFinite }
     let delays = no_delays(d.rows, d.cols)
-    System { a, b, c, d, dt, delays }
+    let internal = no_internal(a.rows, d.rows, d.cols)
+    System { a, b, c, d, dt, delays, internal }
 }
 
 /// A model without states: `y = D u`.

@@ -1,0 +1,233 @@
+namespace controlsys
+
+priv fn dressed(t: Response, controller: bool) -> System fails { Error } {
+    let s = if controller {
+        System.of(matrix(3, 3, t.ka), matrix(3, 2, t.kb), matrix(2, 3, t.kc), matrix(2, 2, t.kd), t.dt)?
+    } else {
+        System.of(matrix(3, 3, t.a), matrix(3, 2, t.b), matrix(2, 3, t.c), matrix(2, 2, t.d), t.dt)?
+    }
+    if controller {
+        s.set_input_delay(t.kinput)?
+        s.set_output_delay(t.koutput)?
+        s.set_path_delay(matrix(2, 2, t.kpath))?
+    } else {
+        s.set_input_delay(t.input)?
+        s.set_output_delay(t.output)?
+        s.set_path_delay(matrix(2, 2, t.path))?
+    }
+    s
+}
+
+/// Real and imaginary parts in turn.
+priv fn flat(values: [dblas.Complex]) -> Matrix {
+    let data: Vec<f64> = []
+    for z in values {
+        data.push(z.re)
+        data.push(z.im)
+    }
+    Matrix { rows: values.len(), cols: 2, data }
+}
+
+priv fn differ(s: System, t: System, omega: [f64]) -> f64 fails { Error } {
+    off(flat(s.frequency_response(omega)?.values), flat(t.frequency_response(omega)?.values).data)
+}
+
+priv fn times(n: u64, a: [dblas.Complex], b: [dblas.Complex]) -> Vec<dblas.Complex> {
+    let out = Vec.filled(n * n, dblas.Complex.zero())
+    dblas.zgemm(.NoTrans, .NoTrans, n, n, n, dblas.Complex.one(), a, n, b, n, dblas.Complex.zero(), mut out, n)
+    out
+}
+
+test "responses of delayed models and their connections match Go controlsys" {
+    for t in response_fixtures() {
+        let (s, k) = (dressed(t, false)?, dressed(t, true)?)
+        let r = s.frequency_response(t.omega)?
+        assert off(flat(r.values), t.plant) <= 1e-13
+        assert off(flat(series(s, k)?.frequency_response(t.omega)?.values), t.series) <= 1e-12
+        assert off(flat(parallel(s, k)?.frequency_response(t.omega)?.values), t.parallel) <= 1e-12
+        assert off(flat(feedback(s, k, .Negative)?.frequency_response(t.omega)?.values), t.closed) <= 1e-12
+        assert off(flat(lft(s, k, 1, 1)?.frequency_response(t.omega)?.values), t.star) <= 1e-12
+        assert off(r.singular_values()?, t.sigma) <= 1e-13
+        let (db, phase, nichols) = (r.gain_db(1, 0), r.phase_deg(1, 0), r.nichols_phase_deg(1, 0))
+        for i in 0..t.omega.len() {
+            assert (db[i] - t.bode[2 * i]).abs() <= 1e-10
+            assert (phase[i] - t.bode[2 * i + 1]).abs() <= 1e-10
+            assert (nichols[i] - t.nichols[i]).abs() <= 1e-10
+        }
+    }
+}
+
+test "a loop around delays has the response the loop equation asks for" {
+    for t in response_fixtures() {
+        let (s, k) = (dressed(t, false)?, dressed(t, true)?)
+        for sign in [Sign.Negative, Sign.Positive] {
+            let h = feedback(s, k, sign)?
+            let by = if sign == .Negative { -1.0f64 } else { 1.0 }
+            for w in t.omega {
+                let (p, c, y) = (s.frequency_response([w])?.values, k.frequency_response([w])?.values, h.frequency_response([w])?.values)
+                let around = times(2, p, times(2, c, y))
+                let left = [y[i].sub(around[i].scale(by)) for i in 0..4]
+                assert off(flat(left), flat(p).data) <= 1e-12
+            }
+        }
+    }
+}
+
+test "opening up a model's delays and closing them again changes nothing" {
+    for t in response_fixtures() {
+        for s in [dressed(t, false)?, feedback(dressed(t, false)?, dressed(t, true)?, .Negative)?] {
+            let inside = s.pull_delays()?
+            assert !has_outer_delay(inside)
+            assert differ(inside, s, t.omega)? <= 1e-13
+            let (h, tau) = s.delay_model()?
+            assert !h.has_delay()
+            assert System.from_delay_model(h, tau)? == inside
+            assert differ(inside.minimal_delays()?, s, t.omega)? <= 1e-12
+            let still = s.zero_delay_approx()?
+            assert !still.has_internal_delay()
+            assert differ(still, s, [0.0])? <= 1e-12
+            assert still.input_delay() == s.input_delay()
+        }
+    }
+}
+
+test "known loops: a delayed integrator, a delayed gain and a dead-time cancellation" {
+    let plant = integrator()?
+    plant.set_input_delay([0.7])?
+    let one = System.gain(Matrix.identity(1), 0.0)?
+    let h = feedback(plant, one, .Negative)?
+    let echo = System.gain(matrix(1, 1, [0.5]), 0.0)?
+    echo.set_output_delay([2.0])?
+    let comb = feedback(one, echo, .Positive)?
+    assert comb.states() == 0
+    for w in [0.0f64, 1e-9, 0.3, 1.0, 2.2, 40.0, 1e6] {
+        // 1 / (s e^(0.7 s) + 1), and 1 / (1 - 0.5 e^(-2 s)).
+        let (sin, cos) = std.f64.sin_cos(0.7 * w)
+        let want = dblas.Complex.one().div(dblas.Complex { re: 1.0 - w * sin, im: w * cos })
+        assert h.frequency_response([w])?.at(0, 0, 0).sub(want).abs() <= 1e-9 * want.abs()
+        let (s2, c2) = std.f64.sin_cos(2.0 * w)
+        let ring = dblas.Complex.one().div(dblas.Complex { re: 1.0 - 0.5 * c2, im: 0.5 * s2 })
+        assert comb.frequency_response([w])?.at(0, 0, 0).sub(ring).abs() <= 1e-14
+    }
+    // The pole at DC is moved away by the loop, and only the model without its delay keeps it.
+    assert h.dc_gain()? == matrix(1, 1, [1.0])
+    assert h.poles()? == [dblas.Complex { re: -1.0, im: 0.0 }]
+}
+
+test "delays that carry nothing are removed and equal ones are merged" {
+    // Both states pass the same delay; the last channel leads nowhere, and one comes from nowhere.
+    let h = System.of(
+        matrix(1, 1, [-1.0]), matrix(1, 6, [1.0, 0.0, 1.0, 1.0, 0.0, 1.0]), matrix(6, 1, [1.0, 0.0, 1.0, -2.0, 1.0, 0.0]),
+        Matrix.zeros(6, 6), 0.0,
+    )?
+    let s = System.from_delay_model(h, [0.5, 0.5, 0.5, 3.0])?
+    let least = s.minimal_delays()?
+    assert least.internal.tau == [0.5]
+    assert differ(least, s, [0.0, 0.3, 1.0, 5.0])? <= 1e-15
+    assert least.minimal_delays()? == least
+
+    h = System.of(matrix(1, 1, [-1.0]), matrix(1, 3, [1.0, 1.0, 1.0]), matrix(3, 1, [1.0, 1.0, 1.0]), Matrix.zeros(3, 3), 0.0)?
+    assert System.from_delay_model(h, [0.5, 0.25])?.minimal_delays()?.internal.tau.len() == 2
+}
+
+test "path delays take no more copies of the states than they need" {
+    let s = dressed(response_fixtures()[1], false)?
+    for (path, states) in [
+        ([1.0f64, 2.0, 3.0, 4.0], 3u64), ([1.0f64, 2.0, 3.0, 5.0], 6), ([0.0f64, 0.0, 0.0, 0.0], 3),
+    ] {
+        s.set_path_delay(matrix(2, 2, path))?
+        let inside = s.pull_delays()?
+        assert inside.states() == states
+        assert differ(inside, s, [0.0, 0.7, 3.0])? <= 1e-13
+    }
+    // Three inputs of different shapes and two outputs: copying for each output is cheaper.
+    let wide = System.of(matrix(1, 1, [-1.0]), matrix(1, 3, [1.0, 2.0, 3.0]), matrix(2, 1, [1.0, -1.0]), Matrix.zeros(2, 3), 0.0)?
+    wide.set_path_delay(matrix(2, 3, [0.0, 1.0, 2.0, 0.0, 3.0, 7.0]))?
+    assert wide.pull_delays()?.states() == 2
+    assert differ(wide.pull_delays()?, wide, [0.0, 0.7, 3.0])? <= 1e-14
+}
+
+test "responses hold near poles, near z = 1 and after many turns" {
+    // 1 / (s^2 + 1) on the shoulder of its pole, where 1 - w^2 = -2^-19 - 2^-40.
+    let tuned = System.of(matrix(2, 2, [0.0, 1.0, -1.0, 0.0]), matrix(2, 1, [0.0, 1.0]), matrix(1, 2, [1.0, 0.0]), matrix(1, 1, [0.0]), 0.0)?
+    let step = 1.0 / 1048576.0
+    let got = tuned.frequency_response([1.0 + step])?.at(0, 0, 0)
+    assert (got.re * (-2.0 * step - step * step) - 1.0).abs() <= 1e-9
+    assert got.im == 0.0
+    assert (try { let _ = tuned.frequency_response([1.0])?; false } catch { e => e == Error.AtPole })
+    assert (try { let _ = integrator()?.frequency_response([0.0])?; false } catch { e => e == Error.AtPole })
+
+    // 1 / (z - a) with a pole 1e-9 inside z = 1, seen at an angle of 1e-9: 1 / (1e-9 (1 + j)).
+    let a = 1.0 - 1e-9
+    let slow = System.of(matrix(1, 1, [a]), matrix(1, 1, [1.0]), matrix(1, 1, [1.0]), matrix(1, 1, [0.0]), 1.0)?
+    let gap = 1.0 - a
+    let near = slow.frequency_response([gap])?.at(0, 0, 0)
+    assert (near.re * gap - 0.5).abs() <= 1e-8 && (near.im * gap + 0.5).abs() <= 1e-8
+    assert (near.re - slow.response_at(dblas.Complex { re: 1.0, im: gap })?[0].re).abs() <= 1e-8 * near.re
+
+    // The angle, 94906267^2 = 9007199515875288 + 1, is no f64.
+    let line = System.gain(Matrix.identity(1), 0.0)?
+    line.set_input_delay([94906267.0])?
+    let far = line.frequency_response([94906267.0])?.at(0, 0, 0)
+    let (sin, cos) = std.f64.sin_cos(9007199515875288.0)
+    let (s1, c1) = std.f64.sin_cos(1.0)
+    assert (far.re - (cos * c1 - sin * s1)).abs() <= 1e-14 && (far.im + (sin * c1 + cos * s1)).abs() <= 1e-14
+
+    // e^(-j 2^40 (3 * 0.1)) for the f64 nearest 0.1, from 80-digit arithmetic.
+    let samples = System.gain(Matrix.identity(1), 0.1)?
+    samples.set_input_delay([1099511627776.0])?
+    let turned = samples.frequency_response([3.0])?.at(0, 0, 0)
+    assert (turned.re - (-0.12501537065504606)).abs() <= 1e-14 && (turned.im - (-0.9921548050077575)).abs() <= 1e-14
+
+    // The real part of 1 / (z - 1) is -1/2 at every frequency.
+    let counter = System.of(matrix(1, 1, [1.0]), matrix(1, 1, [1.0]), matrix(1, 1, [1.0]), matrix(1, 1, [0.0]), 1.0)?
+    assert (counter.frequency_response([1e-6])?.at(0, 0, 0).re + 0.5).abs() <= 1e-9
+}
+
+test "response_at evaluates anywhere in the plane" {
+    // e^(-0.5 s) / (s + 1) at s = 1 + 2j.
+    let s = System.of(matrix(1, 1, [-1.0]), matrix(1, 1, [1.0]), matrix(1, 1, [1.0]), matrix(1, 1, [0.0]), 0.0)?
+    s.set_path_delay(matrix(1, 1, [0.5]))?
+    let (sin, cos) = std.f64.sin_cos(1.0)
+    let want = dblas.Complex { re: cos, im: -sin }.scale(std.f64.exp(-0.5)).div(dblas.Complex { re: 2.0, im: 2.0 })
+    assert s.response_at(dblas.Complex { re: 1.0, im: 2.0 })?[0].sub(want).abs() <= 1e-15
+
+    // z^-2 / (z - 0.5) at z = 2j: 1 / (-4 (2j - 0.5)).
+    let z = System.of(matrix(1, 1, [0.5]), matrix(1, 1, [1.0]), matrix(1, 1, [1.0]), matrix(1, 1, [0.0]), 1.0)?
+    z.set_input_delay([2.0])?
+    let there = dblas.Complex.one().div(dblas.Complex { re: 2.0, im: -8.0 })
+    assert z.response_at(dblas.Complex { re: 0.0, im: 2.0 })?[0].sub(there).abs() <= 1e-15
+}
+
+test "lft joins everything, one side or nothing" {
+    for t in response_fixtures() {
+        let (s, k) = (dressed(t, false)?, dressed(t, true)?)
+        // [0 I; I 0] around a model with every signal joined is the model itself.
+        let cross = System.gain(blocks(Matrix.zeros(2, 2), Matrix.identity(2), Matrix.identity(2), Matrix.zeros(2, 2)), t.dt)?
+        assert differ(lft(cross, s, 2, 2)?, s, t.omega)? <= 1e-13
+        let apart = lft(s, k, 0, 0)?
+        for w in t.omega {
+            let (both, one, two) = (apart.frequency_response([w])?, s.frequency_response([w])?, k.frequency_response([w])?)
+            assert both.at(0, 1, 0).sub(one.at(0, 1, 0)).abs() <= 1e-13
+            assert both.at(0, 2, 3).sub(two.at(0, 0, 1)).abs() <= 1e-13
+            assert both.at(0, 0, 2) == dblas.Complex.zero()
+        }
+        assert (try { let _ = lft(s, k, 3, 1)?; false } catch { e => e == Error.DimensionMismatch })
+    }
+}
+
+test "bad delay models and frequencies are refused" {
+    let h = System.gain(Matrix.identity(2), 0.0)?
+    assert (try { let _ = System.from_delay_model(h, [0.0])?; false } catch { e => e == Error.ZeroInternalDelay })
+    assert (try { let _ = System.from_delay_model(h, [-1.0])?; false } catch { e => e == Error.NegativeDelay })
+    assert (try { let _ = System.from_delay_model(h, [1.0, 1.0, 1.0])?; false } catch { e => e == Error.DimensionMismatch })
+    assert (try { let _ = h.frequency_response([std.f64.NAN])?; false } catch { e => e == Error.NotFinite })
+    let s = System.from_delay_model(h, [1.0])?
+    assert (try { let _ = System.from_delay_model(s, [1.0])?; false } catch { e => e == Error.DelayUnsupported })
+    // w = z back at once: the loop has no answer without its delay.
+    assert (try { let _ = s.zero_delay_approx()?; false } catch { e => e == Error.AlgebraicLoop })
+    assert (try { let _ = s.is_stable()?; false } catch { e => e == Error.DelayUnsupported })
+    assert (try { let _ = s.c2d(1.0, .Tustin)?; false } catch { e => e == Error.DelayUnsupported })
+    let d = System.gain(Matrix.identity(2), 0.1)?
+    assert (try { let _ = System.from_delay_model(d, [0.5])?; false } catch { e => e == Error.FractionalDelay })
+}

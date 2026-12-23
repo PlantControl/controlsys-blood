@@ -3,7 +3,7 @@ namespace controlsys
 
 /// A Riccati solution `x`, the gain `R^-1 B^T X`, the poles of `A - B * gain`, and the estimated
 /// relative error of `x` and `gain`, whichever is larger.
-pub struct Riccati { pub x: Matrix, pub gain: Matrix, pub poles: Vec<Complex>, pub error: f64 }
+pub struct Riccati { pub x: Matrix, pub gain: Matrix, pub poles: Vec<dblas.Complex>, pub error: f64 }
 
 /// The input weight scaled to a unit diagonal, `R = D^-1 S D^-1`, with `S = U^T U`.
 priv struct Weight { d: Vec<f64>, u: Matrix, condition: f64 }
@@ -85,7 +85,7 @@ pub fn care(a: Matrix, b: Matrix, q: Matrix, r: Matrix) -> Riccati fails { Error
 priv const NEWTON_STEPS: u64 = 4
 
 /// The largest real part.
-priv fn rightmost(poles: [Complex]) -> f64 {
+priv fn rightmost(poles: [dblas.Complex]) -> f64 {
     let edge = -std.f64.INFINITY
     for p in poles { edge = std.num.max(edge, p.re) }
     edge

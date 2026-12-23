@@ -5,13 +5,8 @@ priv const EPS: f64 = 2.220446049250313e-16
 /// How near the stability boundary a pole counts as on it, relative to its size when above 1.
 priv const STABILITY_MARGIN: f64 = 1e-10
 
-@derive(Copy, std.Eq, std.Show)
-pub struct Complex { pub re: f64, pub im: f64 }
-
-pub fn Complex.abs(z: Complex) -> f64 { dlapack.dlapy2(z.re, z.im) }
-
 /// The eigenvalues of a square matrix, complex pairs together with the positive imaginary part first.
-pub fn eigenvalues(m: Matrix) -> Vec<Complex> fails { Error } {
+pub fn eigenvalues(m: Matrix) -> Vec<dblas.Complex> fails { Error } {
     if m.rows != m.cols { fail .DimensionMismatch }
     let n = m.rows
     if n == 0 { return [] }
@@ -26,14 +21,17 @@ pub fn eigenvalues(m: Matrix) -> Vec<Complex> fails { Error } {
     pairs(wr, wi)
 }
 
-priv fn pairs(wr: [f64], wi: [f64]) -> Vec<Complex> {
-    [Complex { re: wr[i], im: wi[i] } for i in 0..wr.len()]
+priv fn pairs(wr: [f64], wi: [f64]) -> Vec<dblas.Complex> {
+    [dblas.Complex { re: wr[i], im: wi[i] } for i in 0..wr.len()]
 }
 
-pub fn System.poles(s: System) -> Vec<Complex> fails { Error } { eigenvalues(s.a)? }
+/// With delays inside the model there are infinitely many poles; these are the poles without those delays.
+pub fn System.poles(s: System) -> Vec<dblas.Complex> fails { Error } { eigenvalues(s.zero_delay_approx()?.a)? }
 
 /// Whether every pole is clear of the stability boundary by a relative 1e-10, as in Go controlsys.
+/// Models with internal delays are refused, because `poles` does not settle their stability.
 pub fn System.is_stable(s: System) -> bool fails { Error } {
+    if s.has_internal_delay() { fail .DelayUnsupported }
     for p in s.poles()? {
         let margin = STABILITY_MARGIN * std.num.max(1.0, p.abs())
         let inside = if s.is_continuous() { -p.re } else { 1.0 - p.abs() }
@@ -44,6 +42,8 @@ pub fn System.is_stable(s: System) -> bool fails { Error } {
 
 /// The steady output for a constant unit input. A pole at DC fails, even where a zero cancels it.
 pub fn System.dc_gain(s: System) -> Matrix fails { Error } {
+    // Every delay passes a constant unchanged.
+    if s.has_internal_delay() { return s.zero_delay_approx()?.dc_gain()? }
     let n = s.states()
     if n == 0 { return s.d.clone() }
     let m = if s.is_continuous() { s.a.scale(-1.0) } else { Matrix.identity(n).add(-1.0, s.a) }

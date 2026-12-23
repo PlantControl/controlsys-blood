@@ -19,6 +19,8 @@ pub enum Error {
     AlgebraicLoop,
     /// A pole at DC, or too near to tell: s = 0 for a continuous model, z = 1 for a discrete one.
     PoleAtDc,
+    /// A response asked for at a pole.
+    AtPole,
     /// A matrix that must be inverted, or an equation that must be solved, is singular to working
     /// precision.
     Singular,
@@ -29,8 +31,8 @@ pub enum Error {
     FractionalDelay,
     /// A model with delays where the operation allows none.
     DelayUnsupported,
-    /// A connection whose exact result has delays inside it, which a model cannot hold yet.
-    NeedsInternalDelay,
+    /// A delay inside a model must be above zero.
+    ZeroInternalDelay,
     NotSymmetric,
     NotPositiveDefinite,
     /// A result beyond the range of `f64`.

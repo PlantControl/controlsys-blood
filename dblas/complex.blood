@@ -39,6 +39,8 @@ pub fn Complex.div(x: Complex, y: Complex) -> Complex {
     Complex { re: re / den / size, im: im / den / size }
 }
 
+pub fn Complex.abs(x: Complex) -> f64 { std.f64.hypot(x.re, x.im) }
+
 /// `|re| + |im|`, the size complex BLAS compares by.
 pub fn Complex.abs1(x: Complex) -> f64 { x.re.abs() + x.im.abs() }
 

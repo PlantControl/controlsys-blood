@@ -70,6 +70,26 @@ priv fn blocks(a: Matrix, b: Matrix, c: Matrix, d: Matrix) -> Matrix
     out
 }
 
+/// `[a b]`.
+priv fn beside(a: Matrix, b: Matrix) -> Matrix requires a.rows == b.rows {
+    blocks(a, b, Matrix.zeros(0, a.cols), Matrix.zeros(0, b.cols))
+}
+
+/// `[a; b]`.
+priv fn stacked(a: Matrix, b: Matrix) -> Matrix requires a.cols == b.cols {
+    blocks(a, Matrix.zeros(a.rows, 0), b, Matrix.zeros(b.rows, 0))
+}
+
+/// `[a 0; 0 b]`.
+priv fn diagonal(a: Matrix, b: Matrix) -> Matrix { blocks(a, Matrix.zeros(a.rows, b.cols), Matrix.zeros(b.rows, a.cols), b) }
+
+/// The `rows` by `cols` block that starts at `(row, col)`.
+priv fn part(m: Matrix, row: u64, col: u64, rows: u64, cols: u64) -> Matrix requires row + rows <= m.rows && col + cols <= m.cols {
+    let out = Matrix.zeros(rows, cols)
+    for i in 0..rows { for j in 0..cols { out.data[i * cols + j] = m.data[(row + i) * m.cols + col + j] } }
+    out
+}
+
 priv fn abs(m: Matrix) -> Matrix {
     let out = m.clone()
     for v in mut out.data { v = v.abs() }

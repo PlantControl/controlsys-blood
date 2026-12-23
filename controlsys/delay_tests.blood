@@ -12,15 +12,15 @@ priv fn delay_model(n: u64, seed: f64, input: [f64], output: [f64], path: [f64])
 
 priv fn without_delays(s: System) -> System { delayed(s.clone(), no_delays(s.outputs(), s.inputs())) }
 
-test "connections and discretization keep the delays Go controlsys keeps, and refuse the rest" {
-    let (kept, refused) = (0u64, 0u64)
+test "connections and discretization keep the same delays outside the model as Go controlsys" {
+    let (kept, inside) = (0u64, 0u64)
     for t in delayed_fixtures() {
         let s = delay_model(t.n, 0.5, t.input, t.output, t.path)?
         let u = delay_model(t.n, 2.5, t.input2, t.output2, t.path2)?
         assert s.has_delay()
         if t.series_inside {
-            assert (try { let _ = series(s, u)?; false } catch { e => e == Error.NeedsInternalDelay })
-            refused += 1
+            assert series(s, u)?.has_internal_delay()
+            inside += 1
         } else {
             let chained = series(s, u)?
             assert off(chained.total_delay()?, t.series_total) <= 1e-14
@@ -28,8 +28,8 @@ test "connections and discretization keep the delays Go controlsys keeps, and re
             kept += 1
         }
         if t.parallel_inside {
-            assert (try { let _ = parallel(s, u)?; false } catch { e => e == Error.NeedsInternalDelay })
-            refused += 1
+            assert parallel(s, u)?.has_internal_delay()
+            inside += 1
         } else {
             let sum = parallel(s, u)?
             assert sum.input_delay() == t.parallel_input
@@ -45,7 +45,7 @@ test "connections and discretization keep the delays Go controlsys keeps, and re
         }
     }
     assert kept >= 5
-    assert refused >= 5
+    assert inside >= 5
 }
 
 test "each kind of delay adds to the total of its own channels" {
@@ -83,7 +83,7 @@ test "bad delays are refused and leave the model as it was" {
     z.set_output_delay([3.0, 0.0])?
 }
 
-test "delays that are not whole samples, or are in a loop, are refused" {
+test "operations that cannot keep a delay refuse it" {
     let s = delay_model(1, 1.0, [0.3], [0.0], [0.0])?
     assert s.c2d(0.1, .ZeroOrderHold)?.input_delay() == [3.0]
     for method in [System.Discretization.ZeroOrderHold, System.Discretization.Tustin] {
@@ -95,8 +95,6 @@ test "delays that are not whole samples, or are in a loop, are refused" {
 
     s.set_input_delay([0.3])?
     let plain = without_delays(s)
-    assert (try { let _ = feedback(s, plain, .Negative)?; false } catch { e => e == Error.NeedsInternalDelay })
-    assert (try { let _ = feedback(plain, s, .Negative)?; false } catch { e => e == Error.NeedsInternalDelay })
     assert (try { let _ = s.lqr(Matrix.identity(1), Matrix.identity(1))?; false } catch { e => e == Error.DelayUnsupported })
     assert s.gramian(.Controllability)? == plain.gramian(.Controllability)?
     assert s.dc_gain()? == plain.dc_gain()?
