@@ -242,3 +242,5 @@
 {"version":1,"task_id":"PY2ILS","kind":"claim","at":"2026-12-23T10:22:52.367921Z","agent":"claude-opus-5-6@macbook"}
 {"version":1,"task_id":"PY2ILS","kind":"done","at":"2026-12-23T10:25:02.754739Z","agent":"claude-opus-5-6@macbook","text":"Holds part fast from slow states in twice the usual precision when |A| dt \u003e 64 and a gap allows; otherwise Inaccurate once squaring could cost 1e-8. Checked against 110-digit exponentials with rates 3e8, 2e4, 1, 0.3 mixed."}
 {"version":1,"task_id":"GYFSVU","kind":"claim","at":"2026-12-23T10:25:02.775812Z","agent":"claude-opus-5-6@macbook"}
+{"version":1,"task_id":"GYFSVU","kind":"done","at":"2026-12-23T10:28:41.967104Z","agent":"claude-opus-5-6@macbook","text":"c2d/d2c by .Matched, c2d_fit with rms and worst errors, no worse than Go's fits to 1e-5."}
+{"version":1,"task_id":"XRR3EQ","kind":"claim","at":"2026-12-23T10:28:41.995307Z","agent":"claude-opus-5-6@macbook"}

@@ -7,7 +7,7 @@ with the BLAS and LAPACK routines it needs written in pure Blood.
 |---|---|
 | `dblas` | BLAS routines missing from Blood's `blas` package, and a fast `dgemm` |
 | `dlapack` | LAPACK routines ported from gonum |
-| `controlsys` | State-space models with named signals, transfer functions, zero-pole-gain models, measured frequency responses, descriptor models, model arrays, assembly from physical parts, connections, block diagrams, exact delays and their Pade and Thiran approximations, poles, DC gain, frequency and time response, step metrics, conversion between continuous and discrete time, minimal and balanced reduction, transmission zeros, damping, H2 and H-infinity norms, gain, phase and disk margins, bandwidth, output covariance, Lyapunov equations, Gramians, Riccati equations, LQR in both time domains with integral action, and pole placement |
+| `controlsys` | State-space models with named signals, transfer functions, zero-pole-gain models, measured frequency responses, descriptor models, model arrays, assembly from physical parts, connections, block diagrams, exact delays and their Pade and Thiran approximations, poles, DC gain, frequency and time response, step metrics, conversion between continuous and discrete time by holds, bilinear maps, matched poles and least-squares fits, minimal and balanced reduction, transmission zeros, damping, H2 and H-infinity norms, gain, phase and disk margins, bandwidth, output covariance, Lyapunov equations, Gramians, Riccati equations, LQR in both time domains with integral action, and pole placement |
 | `example` | LQR for a cart with an inverted pendulum |
 
 ```sh

@@ -13,6 +13,8 @@ pub enum System.Discretization {
     Tustin,
     /// The bilinear map scaled to be exact at `frequency`, in rad/s.
     TustinAt { frequency: f64 },
+    /// Moves each pole and zero `r` to `e^(r dt)` and keeps the gain at DC. For single loops.
+    Matched,
 }
 
 priv const PADE: [Vec<f64>; 5] = [
@@ -71,15 +73,17 @@ pub fn System.c2d(s: System, dt: f64, method: System.Discretization, fractions: 
             .Exact => match method {
                 .Tustin => fail .FractionalDelay,
                 .TustinAt { .. } => fail .FractionalDelay,
+                .Matched => fail .FractionalDelay,
                 _ => hold_with_delays(s, dt, method)?,
             },
         }
     }
     let l = opened(s)?
     let z = sampled(l.h, dt, method)?
-    z.names.state = s.state_names()
+    let state = if method is .Matched { unnamed(z.states()) } else { s.state_names() }
+    z.names.state = state.clone()
     let out = closed(Looped { h: z, tau: [(t / dt).round() for t in l.tau] })?
-    out.names = s.names.clone()
+    out.names = Names { input: s.input_names(), output: s.output_names(), state }
     delayed(move out, sampled_delays(s, dt)?)
 }
 
@@ -102,6 +106,7 @@ priv fn sampled(s: System, dt: f64, method: System.Discretization) -> System fai
         },
         .Tustin => tustin(s, dt, tustin_rate(dt, 0.0)?)?,
         .TustinAt { frequency } => tustin(s, dt, tustin_rate(dt, frequency)?)?,
+        .Matched => matched(s, dt)?,
     }
 }
 
@@ -196,14 +201,18 @@ pub fn System.d2c(s: System, method: System.Discretization) -> System fails { Er
         .Impulse => fail .NotInvertible,
         .Tustin => untustin(l.h, tustin_rate(s.dt, 0.0)?)?,
         .TustinAt { frequency } => untustin(l.h, tustin_rate(s.dt, frequency)?)?,
+        .Matched => matched_back(l.h)?,
     }
-    let back = sampled(h, s.dt, method)?
-    let estimate = std.num.max(apart(back.a, l.h.a), apart(back.b, l.h.b))
-    if !(estimate <= ACCURACY) { fail .Inaccurate { estimate } }
+    // Matching keeps no states, and checks the response as it finds the roots.
+    if !(method is .Matched) {
+        let back = sampled(h, s.dt, method)?
+        let estimate = std.num.max(apart(back.a, l.h.a), apart(back.b, l.h.b))
+        if !(estimate <= ACCURACY) { fail .Inaccurate { estimate } }
+    }
     let tau = [t * s.dt for t in l.tau]
     if !finite(tau) { fail .Overflow }
     let c = closed(Looped { h, tau })?
-    c.names = s.names.clone()
+    c.names = Names { input: s.input_names(), output: s.output_names(), state: if method is .Matched { unnamed(c.states()) } else { s.state_names() } }
     let delays = Delays { input: [v * s.dt for v in s.delays.input], output: [v * s.dt for v in s.delays.output], path: s.delays.path.scale(s.dt) }
     if !finite(delays.input) || !finite(delays.output) || !delays.path.is_finite() { fail .Overflow }
     delayed(move c, move delays)
@@ -248,7 +257,7 @@ priv fn untustin(s: System, beta: f64) -> System fails { Error } {
 
 /// The matrix that takes the states and inputs `[x; u]` of a continuous model at time 0 to the states of
 /// `c2d` with the same `dt` and `method`. Only `FirstOrderHold` and the bilinear maps shift the states. Go
-/// controlsys `C2DMap`.
+/// controlsys `C2DMap`. `Matched` keeps no states and fails with `NotInvertible`.
 pub fn System.c2d_states(s: System, dt: f64, method: System.Discretization) -> Matrix fails { Error } {
     check_continuous(s, dt)?
     let one = Matrix.identity(s.states())
@@ -258,6 +267,7 @@ pub fn System.c2d_states(s: System, dt: f64, method: System.Discretization) -> M
         .FirstOrderHold => beside(one, integrals(s.a, s.b, dt, true)?.rising.scale(-1.0)),
         .Tustin => bilinear_states(s, tustin_rate(dt, 0.0)?),
         .TustinAt { frequency } => bilinear_states(s, tustin_rate(dt, frequency)?),
+        .Matched => fail .NotInvertible,
     }
     if !map.is_finite() { fail .Overflow }
     map

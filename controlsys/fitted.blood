@@ -1,0 +1,223 @@
+/// Discrete models fitted to the frequency response of continuous ones.
+namespace controlsys
+
+priv const FIT_ROUNDS: u64 = 12
+priv const FIT_REFINEMENTS: u64 = 40
+
+/// A fitted model and how far its response is from the one it stands for, below half the sampling frequency.
+@derive(std.Eq, std.Show)
+pub struct Fit {
+    pub system: System,
+    /// The root mean square of the error over that of the response, and the largest error over the largest response.
+    pub rms: f64,
+    pub worst: f64,
+}
+
+/// The response to fit, at points `z` of the unit circle. It has a pole of order `integrators` at 1, where it goes as
+/// `residue / (z - 1)^integrators`.
+priv struct Target { dt: f64, omega: Vec<f64>, g: Vec<dblas.Complex>, integrators: u64, residue: f64 }
+
+/// `c (zI - A)^-1 b + d + sum(tail[i] / (z - 1)^(i + 1))`, whose poles may be put anywhere by feedback `A - b k`.
+priv struct Trial { a: Matrix, b: Matrix, c: Vec<f64>, d: f64, tail: Vec<f64>, g: Vec<dblas.Complex>, error: f64 }
+
+/// The discrete model of the given number of states whose response is nearest that of a continuous one in the least-squares
+/// sense, at frequencies spread evenly up to half the sampling frequency. For single loops; `order` 0 asks for as many
+/// states as `s` has. Integrators stay, with their gain. A narrow resonance between the frequencies can be missed, and
+/// the result need not be stable. Delays must be whole samples. Go controlsys `C2DFit`.
+pub fn System.c2d_fit(s: System, dt: f64, order: u64) -> Fit fails { Error } {
+    if !s.is_continuous() { fail .WrongDomain }
+    if !dt.is_finite() || dt <= 0.0 { fail .InvalidSampleTime }
+    check_loop(s)?
+    if s.has_internal_delay() { fail .DelayUnsupported }
+    let delays = sampled_delays(s, dt)?
+    let bare = delayed(s.clone(), no_delays(1, 1))
+    let n = if order == 0 { s.states() } else { order }
+    let c = bare.zpk()?.channel(0, 0)
+    let (integrators, residue) = (0u64, dblas.Complex { re: c.gain, im: 0.0 })
+    for z in c.zeros { residue = residue.mul(z.neg()) }
+    let poles: Vec<dblas.Complex> = []
+    for p in c.poles {
+        if p.abs() * dt <= STABILITY_MARGIN {
+            integrators += 1
+            residue = residue.scale(dt)
+        } else {
+            poles.push(p)
+            residue = residue.div(p.neg())
+        }
+    }
+    if integrators > n { fail .InvalidOrder }
+    let count = std.num.max(513u64, 32 * n + 1)
+    let step = std.f64.PI / dt
+    let omega = if integrators > 0 { [step * (k.to_f64() + 0.5) / count.to_f64() for k in 0..count] } else { [step * k.to_f64() / (count - 1).to_f64() for k in 0..count] }
+    let t = Target { dt, omega: omega.clone(), g: bare.frequency_response(omega)?.values.clone(), integrators, residue: residue.re }
+
+    let (a, b) = first_poles(poles, n - integrators, dt)?
+    let best = t.with_poles(a, b)?
+    let now = Trial { a: best.a.clone(), b: best.b.clone(), c: best.c.clone(), d: best.d, tail: best.tail.clone(), g: best.g.clone(), error: best.error }
+    for _ in 0..FIT_ROUNDS {
+        if now.a.rows == 0 { break }
+        let next = try { t.with_poles(now.a.add(-1.0, now.b.mul(t.feedback_towards(now, false)?)), now.b)? } catch {
+            Error.AtPole => break,
+            Error.Inaccurate { .. } => break,
+            e => fail e,
+        }
+        now = next
+        if now.error < best.error { best = Trial { a: now.a.clone(), b: now.b.clone(), c: now.c.clone(), d: now.d, tail: now.tail.clone(), g: now.g.clone(), error: now.error } }
+    }
+    for _ in 0..FIT_REFINEMENTS {
+        if best.a.rows == 0 { break }
+        let k = t.feedback_towards(best, true)?
+        let (before, part_way, better) = (best.error, 1.0f64, false)
+        for _ in 0u64..12 {
+            let next: Option<Trial> = try { .Some(t.with_poles(best.a.add(-part_way, best.b.mul(k)), best.b)?) } catch {
+                Error.AtPole => .None,
+                Error.Inaccurate { .. } => .None,
+                e => fail e,
+            }
+            if next is .Some(found) {
+                if found.error < best.error {
+                    best = Trial { a: found.a.clone(), b: found.b.clone(), c: found.c.clone(), d: found.d, tail: found.tail.clone(), g: found.g.clone(), error: found.error }
+                    better = true
+                    break
+                }
+            }
+            part_way *= 0.5
+        }
+        if !better || before - best.error <= 1e-12 * before { break }
+    }
+
+    let z = best.system(dt)?
+    let between_them = [step * (k.to_f64() + 0.5) / (count + 1).to_f64() for k in 0..count + 1]
+    let (want, got) = (bare.frequency_response(between_them)?.values, z.frequency_response(between_them)?.values)
+    let (size, miss, top, worst) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    for i in 0..want.len() {
+        let gap = got[i].sub(want[i]).abs()
+        size = std.f64.hypot(size, want[i].abs())
+        miss = std.f64.hypot(miss, gap)
+        top = std.num.max(top, want[i].abs())
+        worst = std.num.max(worst, gap)
+    }
+    z.names = Names { input: s.input_names(), output: s.output_names(), state: unnamed(z.states()) }
+    Fit { system: delayed(z, delays), rms: relative(miss, size), worst: relative(worst, top) }
+}
+
+/// A chain with `count` poles: the slowest of `poles` as `matched` moves them, and others near 0 if there are too few.
+priv fn first_poles(poles: [dblas.Complex], count: u64, dt: f64) -> (Matrix, Matrix) fails { Error } {
+    let sorted = poles.to_vec()
+    sorted.sort_by(|x: dblas.Complex, y: dblas.Complex| -> std.Ordering { if x.abs() < y.abs() { .Less } else if x.abs() > y.abs() { .Greater } else { .Equal } })
+    let chosen: Vec<dblas.Complex> = []
+    for p in sorted {
+        if chosen.len() == count || p.im < 0.0 { continue }
+        let z = exponential(p.scale(dt))
+        if p.im == 0.0 { chosen.push(z) } else if chosen.len() + 2 <= count {
+            chosen.push(z)
+            chosen.push(z.conj())
+        } else { chosen.push(dblas.Complex { re: z.abs(), im: 0.0 }) }
+    }
+    while chosen.len() < count { chosen.push(dblas.Complex { re: 0.1 / (chosen.len() + 1).to_f64(), im: 0.0 }) }
+    let chain_of = Zpk.of(1, 1, [Roots { zeros: [], poles: chosen, gain: 1.0 }], dt)?.system()?
+    (chain_of.a.clone(), chain_of.b.clone())
+}
+
+/// The states' responses, by frequency and then by state, and in steady state.
+priv fn state_responses(a: Matrix, b: Matrix, t: Target) -> (Vec<dblas.Complex>, Vec<f64>) fails { Error } {
+    let n = a.rows
+    if n == 0 { return ([], []) }
+    let h = System.of(a.clone(), b.clone(), Matrix.identity(n), Matrix.zeros(n, 1), t.dt)?
+    let steady = if t.integrators > 0 { h.dc_gain()?.data.clone() } else { Vec.filled(n, 0.0f64) }
+    (h.frequency_response(t.omega)?.values.clone(), steady)
+}
+
+/// `1 / (z - 1)^i` at frequency number `k`.
+priv fn Target.pole(t: Target, k: u64, i: u64) -> dblas.Complex fails { Error } {
+    let w = dblas.Complex.one().div(on_axis(t.dt, t.omega[k])?.from_dc)
+    let out = dblas.Complex.one()
+    for _ in 0..i { out = out.mul(w) }
+    out
+}
+
+/// The best numerator for these poles.
+priv fn Target.with_poles(t: Target, a: Matrix, b: Matrix) -> Trial fails { Error } {
+    let (n, q) = (a.rows, t.integrators)
+    let free = n + 1 + (if q > 0 { q - 1 } else { 0 })
+    let (x, _) = state_responses(a, b, t)?
+    let (rows, count) = (Matrix.zeros(2 * t.g.len(), free), t.g.len())
+    let want = Vec.filled(2 * count, 0.0f64)
+    for k in 0..count {
+        for j in 0..free {
+            let v = if j < n { x[k * n + j] } else { t.pole(k, j - n)? }
+            rows.data[k * free + j] = v.re
+            rows.data[(count + k) * free + j] = v.im
+        }
+        let rest = if q > 0 { t.g[k].sub(t.pole(k, q)?.scale(t.residue)) } else { t.g[k] }
+        want[k] = rest.re
+        want[count + k] = rest.im
+    }
+    let y = least_squares(rows, want)?
+    let tail = y[n + 1..free].to_vec()
+    if q > 0 { tail.push(t.residue) }
+    let (g, error) = ([v for v in t.g], 0.0f64)
+    for k in 0..count {
+        let (re, im) = (0.0f64, 0.0f64)
+        for j in 0..free {
+            re += rows.data[k * free + j] * y[j]
+            im += rows.data[(count + k) * free + j] * y[j]
+        }
+        let miss = dblas.Complex { re: want[k] - re, im: want[count + k] - im }
+        g[k] = t.g[k].sub(miss)
+        error = std.f64.hypot(error, miss.abs())
+    }
+    if !error.is_finite() { fail .Overflow }
+    Trial { a: a.clone(), b: b.clone(), c: y[0..n].to_vec(), d: y[n], tail, g, error }
+}
+
+/// The feedback that moves the poles nearer the best ones. Taking the denominator to the other side of the equation
+/// gets near from anywhere; `last` asks for steps along the slope of the error itself, which only that can bring to rest.
+priv fn Target.feedback_towards(t: Target, now: Trial, last: bool) -> Matrix fails { Error } {
+    let (n, q, count) = (now.a.rows, t.integrators, t.g.len())
+    let free = n + 1 + (if q > 0 { q - 1 } else { 0 })
+    let (x, steady) = state_responses(now.a, now.b, t)?
+    let (rows, want) = (Matrix.zeros(2 * count, free + n), Vec.filled(2 * count, 0.0f64))
+    for k in 0..count {
+        let high = if q > 0 { t.pole(k, q)?.scale(t.residue) } else { dblas.Complex.zero() }
+        let by = if last { now.g[k] } else { t.g[k] }
+        for j in 0..free + n {
+            let v = if j < n { x[k * n + j] } else if j < free { t.pole(k, j - n)? } else { high.scale(steady[j - free]).sub(by.mul(x[k * n + j - free])) }
+            rows.data[k * (free + n) + j] = v.re
+            rows.data[(count + k) * (free + n) + j] = v.im
+        }
+        let rest = t.g[k].sub(if last { now.g[k] } else { high })
+        want[k] = rest.re
+        want[count + k] = rest.im
+    }
+    Matrix { rows: 1, cols: n, data: least_squares(rows, want)?[free..free + n].to_vec() }
+}
+
+priv fn Trial.system(t: Trial, dt: f64) -> System fails { Error } {
+    let (n, q) = (t.a.rows, t.tail.len())
+    let s = System.of(t.a.clone(), t.b.clone(), Matrix { rows: 1, cols: n, data: t.c.clone() }, matrix_of(t.d), dt)?
+    if q == 0 { return s }
+    let (a, b) = (Matrix.identity(q), Matrix.zeros(q, 1))
+    b.data[0] = 1.0
+    for i in 1..q { a.data[i * q + i - 1] = 1.0 }
+    parallel(s, System.of(move a, move b, Matrix { rows: 1, cols: q, data: t.tail.clone() }, matrix_of(0.0), dt)?)?
+}
+
+/// The shortest `x` that brings `m x` nearest `y`, with the columns first scaled alike.
+priv fn least_squares(m: Matrix, y: [f64]) -> Vec<f64> fails { Error } requires m.rows >= m.cols && y.len() == m.rows {
+    let (n, k) = (m.rows, m.cols)
+    if k == 0 { return [] }
+    let (scaled, size) = (m.clone(), Vec.filled(k, 0.0f64))
+    for i in 0..n { for j in 0..k { size[j] = std.f64.hypot(size[j], m.at(i, j)) } }
+    for i in 0..n { for j in 0..k { if size[j] > 0.0 { scaled.data[i * k + j] /= size[j] } } }
+    let (values, u, vt) = (Vec.filled(k, 0.0f64), Matrix.zeros(n, k), Matrix.zeros(k, k))
+    if !dlapack.dgesvd(.Thin, .Thin, n, k, scaled.data, k, mut values, mut u.data, k, mut vt.data, k) { fail .NotConverged }
+    let out = Vec.filled(k, 0.0f64)
+    for r in 0..k {
+        if values[r] <= n.to_f64() * EPS * values[0] { continue }
+        let along_u: f64 = 0.0
+        for i in 0..n { along_u += u.at(i, r) * y[i] }
+        for j in 0..k { if size[j] > 0.0 { out[j] += vt.at(r, j) * along_u / values[r] / size[j] } }
+    }
+    out
+}

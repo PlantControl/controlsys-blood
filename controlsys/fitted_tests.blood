@@ -1,0 +1,59 @@
+namespace controlsys
+
+test "matched and fitted models match Go controlsys or do better" {
+    for t in single_fixtures() {
+        let s = System.of(matrix(t.n, t.n, t.a), matrix(t.n, 1, t.b), matrix(1, t.n, t.c), matrix_of(t.d), 0.0)?
+        let z = s.c2d(t.dt, .Matched)?
+        assert off(flat(z.frequency_response(t.omega)?.values), t.matched) <= 1e-9
+        assert differ(z.d2c(.Matched)?, s, t.omega)? <= 1e-9
+        let fit = s.c2d_fit(t.dt, t.order)?
+        assert fit.system.states() == t.order
+        assert fit.rms <= t.rms * (1.0 + 1e-5)
+    }
+}
+
+test "poles and zeros at DC stay there" {
+    // (s + 2) / s^2 / (s + 1), by hand: poles 1, 1, e^-0.1 and zeros e^-0.2, -1.
+    let s = Zpk.of(1, 1, [Roots { zeros: [at(-2.0, 0.0)], poles: [at(0.0, 0.0), at(0.0, 0.0), at(-1.0, 0.0)], gain: 3.0 }], 0.0)?.system()?
+    s.set_input_delay([0.3])?
+    let z = s.c2d(0.1, .Matched)?
+    assert z.total_delay()?.at(0, 0) == 3.0
+    let c = z.zpk()?.channel(0, 0)
+    assert worst_match(c.poles, [at(1.0, 0.0), at(1.0, 0.0), at(std.f64.exp(-0.1), 0.0)], 1.0) <= 1e-7
+    assert worst_match(c.zeros, [at(-1.0, 0.0), at(std.f64.exp(-0.2), 0.0)], 1.0) <= 1e-9
+    // 6 / s^2 near DC.
+    let near = z.frequency_response([1e-3])?.at(0, 0, 0)
+    assert (near.abs() * 1e-6 / 6.0 - 1.0).abs() <= 1e-5
+    assert differ(z.d2c(.Matched)?, s, [0.1, 1.0, 5.0])? <= 1e-7
+
+    let fit = s.c2d_fit(0.1, 0)?
+    assert fit.system.states() == 3 && fit.rms <= 1e-3
+    assert (fit.system.frequency_response([1e-3])?.at(0, 0, 0).abs() * 1e-6 / 6.0 - 1.0).abs() <= 1e-5
+}
+
+test "zeros added at -1 are told from others, though rounding spreads them" {
+    let s = Zpk.of(1, 1, [Roots { zeros: [], poles: [at(-1.0, 0.0), at(-2.0, 0.0), at(-3.0, 1.0), at(-3.0, -1.0)], gain: 5.0 }], 0.0)?.system()?
+    let t = matrix(4, 4, [1.0, 0.3, 0.0, 0.2, -0.4, 1.0, 0.1, 0.0, 0.2, 0.0, 1.0, 0.5, 0.0, 0.6, -0.3, 1.0])
+    let z = s.c2d(0.2, .Matched)?.change_states(t)?
+    assert z.zeros()?.finite.len() == 3
+    let back = z.d2c(.Matched)?
+    assert back.zeros()?.finite.is_empty() && differ(back, s, [0.0, 1.0, 4.0])? <= 1e-9
+}
+
+test "a gain is fitted exactly, more states never fit worse, and bad requests are refused" {
+    assert System.gain(matrix_of(3.0), 0.0)?.c2d_fit(0.1, 0)?.worst <= 1e-14
+    let s = scalar(-1.0, 1.0, 1.0, 0.0, 0.0)?
+    let bad = System.gain(Matrix.identity(2), 0.0)?
+    assert (try { let _ = bad.c2d_fit(0.1, 0)?; false } catch { e => e == Error.NotSingleLoop })
+    assert (try { let _ = bad.c2d(0.1, .Matched)?; false } catch { e => e == Error.NotSingleLoop })
+    assert (try { let _ = integrator()?.series_with_itself()?; false } catch { e => e == Error.InvalidOrder })
+    // More states never fit worse.
+    let errors = [s.c2d_fit(0.5, k)?.rms for k in 1u64..5]
+    for k in 1..errors.len() { assert errors[k] <= errors[k - 1] * (1.0 + 1e-6) }
+    // A pole that sampling folds onto DC has no gain there to match.
+    let w = 2.0 * std.f64.PI / 0.1
+    let fast = System.of(matrix(2, 2, [0.0, w, -w, 0.0]), matrix(2, 1, [0.0, 1.0]), matrix(1, 2, [1.0, 0.0]), Matrix.zeros(1, 1), 0.0)?
+    assert (try { let _ = fast.c2d(0.1, .Matched)?; false } catch { e => e == Error.Singular })
+}
+
+priv fn System.series_with_itself(s: System) -> Fit fails { Error } { series(s, s)?.c2d_fit(0.1, 1)? }

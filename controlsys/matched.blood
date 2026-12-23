@@ -1,0 +1,81 @@
+/// Conversion between continuous and discrete time by matching poles and zeros.
+namespace controlsys
+
+/// `(e^x - 1) / x`, which is 1 at 0.
+priv fn growth(x: dblas.Complex) -> dblas.Complex {
+    if x.abs() < 1.0 {
+        let (sum, term) = (dblas.Complex.one(), dblas.Complex.one())
+        for k in 2u64..24 {
+            term = term.mul(x).scale(1.0 / k.to_f64())
+            sum = sum.add(term)
+        }
+        return sum
+    }
+    exponential(x).sub(dblas.Complex.one()).div(x)
+}
+
+priv fn exponential(x: dblas.Complex) -> dblas.Complex {
+    let (sin, cos) = std.f64.sin_cos(x.im)
+    let size = std.f64.exp(x.re)
+    dblas.Complex { re: size * cos, im: size * sin }
+}
+
+/// The steady gain that a factor `z - e^(r dt)` has for each unit of that of `s - r`. At `r = 0`, where both vanish, it
+/// is the ratio of their slopes, so poles and zeros at DC need no care.
+///
+/// A root that lands on 1 from elsewhere, as one at `2 pi j / dt` does, leaves no gain to match.
+priv fn steady_ratio(roots: [dblas.Complex], dt: f64) -> dblas.Complex fails { Error } {
+    let out = dblas.Complex.one()
+    for r in roots {
+        let each = growth(r.scale(dt))
+        if !(each.abs() * (1.0 + r.abs() * dt) > ACCURACY) { fail .Singular }
+        out = out.mul(each.scale(dt))
+    }
+    out
+}
+
+/// `c2d` with each pole and zero `r` moved to `e^(r dt)`. Zeros at -1 are added until there is one less than there are
+/// poles.
+priv fn matched(s: System, dt: f64) -> System fails { Error } {
+    check_loop(s)?
+    let c = s.zpk()?.channel(0, 0)
+    let out = Roots { zeros: [exponential(z.scale(dt)) for z in c.zeros], poles: [exponential(p.scale(dt)) for p in c.poles], gain: 0.0 }
+    let extra: f64 = 1.0
+    while out.zeros.len() + 1 < out.poles.len() {
+        out.zeros.push(dblas.Complex { re: -1.0, im: 0.0 })
+        extra *= 2.0
+    }
+    let (above, below) = (steady_ratio(c.poles, dt)?, steady_ratio(c.zeros, dt)?.scale(extra))
+    out.gain = c.gain * above.div(below).re
+    if !out.gain.is_finite() { fail .Overflow }
+    Zpk.of(1, 1, [out], dt)?.system()?
+}
+
+/// Undoes `matched`. All zeros at -1 are taken for ones that it added.
+priv fn matched_back(s: System) -> System fails { Error } {
+    check_loop(s)?
+    let c = s.zpk()?.channel(0, 0)
+    let near: u64 = 0
+    for z in c.zeros { if from_minus_one(z) < 0.25 { near += 1 } }
+    // A zero found k times over is only known to the k-th root of rounding.
+    let blur = if near > 0 { 10.0 * std.f64.pow(EPS, 1.0 / near.to_f64()) } else { 0.0 }
+    let kept = [z for z in c.zeros if from_minus_one(z) > blur]
+    let extra = (c.zeros.len() - kept.len()).to_f64().exp2()
+    let out = Roots { zeros: rates(kept, s.dt)?, poles: rates(c.poles, s.dt)?, gain: 0.0 }
+    out.gain = c.gain * steady_ratio(out.zeros, s.dt)?.scale(extra).div(steady_ratio(out.poles, s.dt)?).re
+    if !out.gain.is_finite() { fail .Overflow }
+    Zpk.of(1, 1, [out], 0.0)?.system()?
+}
+
+priv fn from_minus_one(z: dblas.Complex) -> f64 { std.f64.hypot(z.re + 1.0, z.im) }
+
+priv fn rates(roots: [dblas.Complex], dt: f64) -> Vec<dblas.Complex> fails { Error } {
+    let out: Vec<dblas.Complex> = []
+    for z in roots {
+        if z.im == 0.0 && z.re <= 0.0 { fail .NoLogarithm }
+        let r = dblas.Complex { re: log_size(z.re, z.im) / dt, im: std.f64.atan2(z.im, z.re) / dt }
+        if !r.abs1().is_finite() { fail .Overflow }
+        out.push(r)
+    }
+    out
+}
