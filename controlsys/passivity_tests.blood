@@ -1,0 +1,71 @@
+namespace controlsys
+
+test "passivity over a grid matches Go controlsys" {
+    for t in hermitian_fixtures() {
+        let s = System.of(matrix(3, 3, t.a), matrix(3, t.m, t.b), matrix(t.m, 3, t.c), matrix(t.m, t.m, t.d), t.dt)?
+        let (omega, least) = match s.sampled_passivity(t.omega, 1e-9)? {
+            .Violated { omega, least } => {
+                assert !t.passive
+                (omega, least)
+            }
+            .HeldOnGrid { omega, least, points } => {
+                assert t.passive && points == t.omega.len()
+                (omega, least)
+            }
+        }
+        assert omega == t.at && (least - t.least).abs() <= 1e-10 * (1.0 + t.least.abs())
+    }
+}
+
+test "a violation names its frequency, and a pass says what it covers" {
+    // (s + 1) / (s^2 + 0.1 s + 1) has a real part of (0.1 w^2 - w^2 + 1) / ..., negative past w^2 = 1 / 0.9.
+    let s = System.of(matrix(2, 2, [0.0, 1.0, -1.0, -0.1]), matrix(2, 1, [0.0, 1.0]), matrix(1, 2, [1.0, 1.0]), matrix_of(0.0), 0.0)?
+    assert s.sampled_passivity([0.0, 0.5, 1.0], 0.0)? is .HeldOnGrid { points: 3, .. }
+    assert s.sampled_passivity([], 0.0)? is .Violated { omega, least } && omega > 1.0 && least < 0.0
+    let r = s.frequency_response([1.0, 2.0])?
+    assert r.passivity(10.0)? is .HeldOnGrid { omega, .. } && omega == 2.0
+    assert (try { let _ = r.passivity(-1.0)?; false } catch { e => e == Error.InvalidTolerance })
+    assert (try { let _ = integrator()?.sampled_passivity([1.0], 0.0)?; false } catch { e => e == Error.Unstable })
+}
+
+/// `s + s^H` as a model of its own.
+priv fn with_mirror(s: System) -> System fails { Error } {
+    let (n, one) = (s.states(), Matrix.identity(s.states()))
+    if s.is_continuous() {
+        return parallel(s, System.of(s.a.transpose().scale(-1.0), s.c.transpose(), s.b.transpose().scale(-1.0), s.d.transpose(), 0.0)?)?
+    }
+    // B' (I/z - A')^-1 C' = -B' A^-T C' - B' A^-T (zI - A^-T)^-1 A^-T C'
+    let .Some(back) = solve(s.a.transpose(), one) else { fail .Singular }
+    let left = s.b.transpose().mul(back)
+    parallel(s, System.of(back.clone(), back.mul(s.c.transpose()), left.scale(-1.0), s.d.transpose().add(-1.0, left.mul(s.c.transpose())), s.dt)?)?
+}
+
+test "a spectral factor gives the response back and has a stable inverse" {
+    // 1 + 3 / (1 - s^2) = (4 - s^2) / (1 - s^2), so w = (s + 2) / (s + 1).
+    let g = with_mirror(scalar(-1.0, 1.0, 1.5, 0.5, 0.0)?)?
+    let w = g.spectral_factor()?
+    assert differ(w, scalar(-1.0, 1.0, 1.0, 1.0, 0.0)?, [0.0, 1.0, 9.0])? <= 1e-12
+    for dt in [0.0f64, 0.5] {
+        let a = if dt == 0.0 { matrix(3, 3, [-1.0, 0.5, 0.0, -0.3, -2.0, 0.4, 0.2, 0.0, -0.7]) } else { matrix(3, 3, [0.5, 0.2, 0.0, -0.3, 0.4, 0.1, 0.2, 0.0, -0.6]) }
+        let s = System.of(a, matrix(3, 2, [1.0, 0.0, 0.3, 1.0, -0.5, 0.2]), matrix(2, 3, [0.4, 0.1, -0.2, 0.0, 0.5, 0.3]), matrix(2, 2, [1.5, 0.4, -0.2, 2.0]), dt)?
+        let g = with_mirror(s)?.change_states(noise(6, 6, 3.0).add(3.0, Matrix.identity(6)))?
+        let w = g.spectral_factor()?
+        assert w.states() == 3 && w.is_stable()? && w.zeros()?.finite.len() == 3
+        for z in w.zeros()?.finite { assert is_clear(w, z) }
+        let (r, want) = (w.frequency_response([0.0, 1.0, 5.0])?, g.frequency_response([0.0, 1.0, 5.0])?)
+        for k in 0u64..3 { for i in 0u64..2 { for j in 0u64..2 {
+            let sum = r.at(k, 0, i).conj().mul(r.at(k, 0, j)).add(r.at(k, 1, i).conj().mul(r.at(k, 1, j)))
+            assert sum.sub(want.at(k, i, j)).abs() <= 1e-10
+        } } }
+    }
+}
+
+test "the spectral factor of a gain is its root, and what is not positive has none" {
+    assert System.gain(matrix(2, 2, [4.0, 0.0, 0.0, 9.0]), 0.0)?.spectral_factor()?.d.data == [2.0, 0.0, 0.0, 3.0]
+    let flat_one = System.gain(matrix(2, 2, [1.0, 1.0, 1.0, 1.0]), 0.0)?.spectral_factor()?.d
+    assert off(flat_one.mul(flat_one), [1.0, 1.0, 1.0, 1.0]) <= 1e-14
+    assert (try { let _ = System.gain(matrix_of(-1.0), 0.0)?.spectral_factor()?; false } catch { e => e == Error.NotPositiveDefinite })
+    assert (try { let _ = scalar(-1.0, 1.0, 1.0, 1.0, 0.0)?.spectral_factor()?; false } catch { e => e == Error.NotSymmetric })
+    // 1 - 3 / (1 - s^2) is negative at DC.
+    assert (try { let _ = with_mirror(scalar(-1.0, 1.0, -1.5, 0.5, 0.0)?)?.spectral_factor()?; false } catch { e => e == Error.NoStabilizingSolution })
+}

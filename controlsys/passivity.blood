@@ -1,0 +1,121 @@
+/// Passivity over a grid of frequencies, and spectral factors.
+namespace controlsys
+
+/// What a grid of frequencies shows about passivity: that the Hermitian part of the response has no negative eigenvalue.
+@derive(Copy, std.Eq, std.Show)
+pub enum Passivity {
+    /// The model is not passive: at `omega` the least eigenvalue is `least`.
+    Violated { omega: f64, least: f64 },
+    /// It holds at all `points` frequencies of the grid, with the least eigenvalue `least` at `omega`. Between them
+    /// anything may happen.
+    HeldOnGrid { omega: f64, least: f64, points: u64 },
+}
+
+/// Tests a stable model at the frequencies `omega`; none ask for 0 and `default_frequencies`. Eigenvalues down to
+/// `-tolerance` pass. Go controlsys `SampledPassive`.
+pub fn System.sampled_passivity(s: System, omega: [f64], tolerance: f64) -> Passivity fails { Error } {
+    if s.inputs() != s.outputs() { fail .DimensionMismatch }
+    if !s.is_stable()? { fail .Unstable }
+    let grid = omega.to_vec()
+    if grid.is_empty() {
+        grid = s.default_frequencies(240)?
+        grid.push(0.0)
+        ascend(mut grid)
+        grid.dedup()
+    }
+    s.frequency_response(grid)?.passivity(tolerance)?
+}
+
+/// Tests a measured response at its own frequencies. It says nothing about stability. Go controlsys `FRDPassive`.
+pub fn FrequencyResponse.passivity(r: FrequencyResponse, tolerance: f64) -> Passivity fails { Error } {
+    let (p, points) = (r.outputs(), r.frequencies().len())
+    if p != r.inputs() || p == 0 { fail .DimensionMismatch }
+    if points == 0 { fail .GridMismatch }
+    if !(tolerance >= 0.0) || !tolerance.is_finite() { fail .InvalidTolerance }
+    let (least, at) = (std.f64.INFINITY, 0.0f64)
+    for k in 0..points {
+        let v = least_hermitian(r, k)?
+        if v < least {
+            least = v
+            at = r.frequencies()[k]
+        }
+    }
+    if least < -tolerance { .Violated { omega: at, least } } else { .HeldOnGrid { omega: at, least, points } }
+}
+
+/// The least eigenvalue of `(h + h^H) / 2` at frequency number `k`, as that of a real matrix twice the size.
+priv fn least_hermitian(r: FrequencyResponse, k: u64) -> f64 fails { Error } {
+    let p = r.outputs()
+    let (n, values) = (2 * p, Vec.filled(2 * p, 0.0f64))
+    let m = Matrix.zeros(n, n)
+    for i in 0..p {
+        for j in 0..p {
+            let v = r.at(k, i, j).add(r.at(k, j, i).conj()).scale(0.5)
+            m.data[i * n + j] = v.re
+            m.data[(p + i) * n + p + j] = v.re
+            m.data[i * n + p + j] = -v.im
+            m.data[(p + i) * n + j] = v.im
+        }
+    }
+    if !m.is_finite() { fail .NotFinite }
+    if !dlapack.dsyev(.Omit, .Upper, n, mut m.data, n, mut values) { fail .NotConverged }
+    values[0]
+}
+
+/// The stable model `w`, with no zeros beyond the stability boundary, for which `w^H w` is the response of `g`. That must
+/// be Hermitian and positive definite at every frequency, up to infinity; a model without states need only be positive
+/// semidefinite. `NotSymmetric` if it is not Hermitian, `NotPositiveDefinite` or `NoStabilizingSolution` if it is not
+/// positive. Go controlsys `SpectralFactor` takes diagonal gains only.
+pub fn System.spectral_factor(g: System) -> System fails { Error } {
+    if g.inputs() != g.outputs() { fail .DimensionMismatch }
+    if g.has_delay() { fail .DelayUnsupported }
+    if g.states() == 0 {
+        if !is_symmetric(g.d) { fail .NotSymmetric }
+        return System.gain(symmetric_root(symmetric_part(g.d))?, g.dt)?
+    }
+    let omega = g.default_frequencies(60)?
+    omega.push(if g.is_continuous() { 0.0 } else { std.f64.PI / g.dt })
+    ascend(mut omega)
+    let want = g.frequency_response(omega)?.values
+    let p = g.inputs()
+    let size: f64 = 0.0
+    for v in want { size = std.num.max(size, v.abs()) }
+    for k in 0..omega.len() { for i in 0..p { for j in 0..i + 1 {
+        if want[(k * p + i) * p + j].sub(want[(k * p + j) * p + i].conj()).abs() > ACCURACY * size { fail .NotSymmetric }
+    } } }
+    let halves = g.split_stable()?
+    let h = halves.first
+    // The poles of a Hermitian response mirror each other in the boundary.
+    if h.states() != halves.rest.states() { fail .NoStabilizingSolution }
+    let (r, none) = (g.d.clone(), Matrix.zeros(h.states(), h.states()))
+    let found = if g.is_continuous() { care(h.a, h.b, none, symmetric_part(r), .Some(h.c.transpose()))? } else {
+        // What the other half adds to `d` shows at DC.
+        let causal = System.of(h.a.clone(), h.b.clone(), h.c.clone(), Matrix.zeros(p, p), g.dt)?.dc_gain()?
+        r = g.dc_gain()?.add(-1.0, causal).add(-1.0, causal.transpose())
+        dare(h.a, h.b, none, symmetric_part(r), .Some(h.c.transpose()))?
+    }
+    if !g.is_continuous() { r = r.add(1.0, h.b.transpose().mul(found.x).mul(h.b)) }
+    let root_of = symmetric_root(symmetric_part(r))?
+    let w = computed(h.a.clone(), h.b.clone(), root_of.mul(found.gain), root_of, g.dt)?
+    w.names.input = g.input_names()
+    let (got, gap) = (w.frequency_response(omega)?.values, 0.0f64)
+    for k in 0..omega.len() { for i in 0..p { for j in 0..p {
+        let sum = dblas.Complex.zero()
+        for q in 0..p { sum = sum.add(got[(k * p + q) * p + i].conj().mul(got[(k * p + q) * p + j])) }
+        gap = std.num.max(gap, sum.sub(want[(k * p + i) * p + j]).abs())
+    } } }
+    accept(relative(gap, size))?
+    w
+}
+
+/// The symmetric `x` with `x * x = m` for a symmetric positive semidefinite `m`.
+priv fn symmetric_root(m: Matrix) -> Matrix fails { Error } {
+    let n = m.rows
+    let (q, values) = (m.clone(), Vec.filled(n, 0.0f64))
+    if n == 0 { return q }
+    if !dlapack.dsyev(.Compute, .Upper, n, mut q.data, n, mut values) { fail .NotConverged }
+    if values[0] < -n.to_f64() * EPS * values[n - 1].abs() || values[n - 1] < 0.0 { fail .NotPositiveDefinite }
+    let one = Vec.filled(n, 1.0f64)
+    let roots = [std.num.max(v, 0.0).sqrt() for v in values]
+    sided(one, q, roots).mul(q.transpose())
+}

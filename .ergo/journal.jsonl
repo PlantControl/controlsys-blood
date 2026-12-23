@@ -248,3 +248,5 @@
 {"version":1,"task_id":"KPDAVQ","kind":"claim","at":"2026-12-23T10:31:54.357021Z","agent":"claude-opus-5-6@macbook"}
 {"version":1,"task_id":"WSLLLV","kind":"claim","at":"2026-12-23T10:37:15.884174Z","agent":"claude-opus-5-6@macbook"}
 {"version":1,"task_id":"WSLLLV","kind":"done","at":"2026-12-23T10:37:15.90231Z","agent":"claude-opus-5-6@macbook","text":"split_stable, split_slow, modal_truncation, modal_form, companion_form, scale_states; all match Go."}
+{"version":1,"task_id":"KPDAVQ","kind":"done","at":"2026-12-23T10:38:37.995652Z","agent":"claude-opus-5-6@macbook","text":"sampled_passivity on models and responses names its worst frequency and grid; spectral_factor also takes dynamic models, which Go refuses."}
+{"version":1,"task_id":"VVY7KC","kind":"claim","at":"2026-12-23T10:38:38.018451Z","agent":"claude-opus-5-6@macbook"}
