@@ -1,7 +1,7 @@
 namespace dblas
 
 /// Writes NaN over the strict triangle opposite `uplo`.
-fn hide(uplo: Uplo, n: u64, lda: u64, move a: Vec<f64>) -> Vec<f64> {
+priv fn hide(uplo: Uplo, n: u64, lda: u64, move a: Vec<f64>) -> Vec<f64> {
     for i in 0..n {
         for j in 0..n { if (uplo == .Upper && j < i) || (uplo == .Lower && j > i) { a[i * lda + j] = std.f64.NAN } }
     }
@@ -9,7 +9,7 @@ fn hide(uplo: Uplo, n: u64, lda: u64, move a: Vec<f64>) -> Vec<f64> {
 }
 
 /// Whole-number symmetric matrix.
-fn symmetric(n: u64, lda: u64, seed: u64) -> Vec<f64> {
+priv fn symmetric(n: u64, lda: u64, seed: u64) -> Vec<f64> {
     let a = whole(n * lda, seed)
     for i in 0..n { for j in 0..i { a[i * lda + j] = a[j * lda + i] } }
     a

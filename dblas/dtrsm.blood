@@ -35,7 +35,7 @@ pub fn dtrsm(
     }
 }
 
-fn solve_left(t: View, lower: bool, diag: Diag, m: u64, n: u64, mut b: [f64], ldb: u64) {
+priv fn solve_left(t: View, lower: bool, diag: Diag, m: u64, n: u64, mut b: [f64], ldb: u64) {
     for step in 0..m {
         let i = if lower { step } else { m - 1 - step }
         let (lo, hi) = if lower { (0u64, i) } else { (i + 1, m) }
@@ -51,7 +51,7 @@ fn solve_left(t: View, lower: bool, diag: Diag, m: u64, n: u64, mut b: [f64], ld
 }
 
 /// Solves `x * op(a) = x` for one row, using whichever of `a`'s rows are contiguous.
-fn solve_row(t: View, lower: bool, diag: Diag, mut x: [f64]) {
+priv fn solve_row(t: View, lower: bool, diag: Diag, mut x: [f64]) {
     let n = x.len()
     for step in 0..n {
         let k = if lower { n - 1 - step } else { step }

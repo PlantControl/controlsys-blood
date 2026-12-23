@@ -1,0 +1,125 @@
+namespace dlapack
+
+/// A copy of the `uplo` triangle in rows of `lda`, with NaN everywhere else.
+priv fn one_triangle(uplo: dblas.Uplo, n: u64, a: [f64], lda: u64) -> Vec<f64> {
+    let out = Vec.filled(n * lda, std.f64.NAN)
+    for i in 0..n { for j in 0..n { if (uplo is .Lower && j <= i) || (uplo is .Upper && j >= i) { out[i * lda + j] = a[i * n + j] } } }
+    out
+}
+
+priv fn random_symmetric(n: u64, seed: u64) -> Vec<f64> {
+    let a = random(n * n, seed)
+    for i in 0..n { for j in 0..i { a[j * n + i] = a[i * n + j] } }
+    a
+}
+
+/// Checks order, residual and orthogonality for both triangles, and that both calls agree.
+priv fn solves(n: u64, a: [f64], w: [f64]) -> bool needs { blas.Blas } fails { blas.Error } {
+    let room = 10.0 * n.to_f64() * EPS
+    let size = dlange(.One, n, n, a, n)
+    for uplo in [dblas.Uplo.Lower, dblas.Uplo.Upper] {
+        let lda = n + 2
+        let hidden = one_triangle(uplo, n, a, lda)
+        let (values, only) = (Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64))
+        if !dsyev(.Omit, uplo, n, mut hidden, lda, mut only) { return false }
+        if !dsyev(.Compute, uplo, n, mut hidden, lda, mut values) { return false }
+        let (z, t) = (Vec.filled(n * n, 0.0f64), Vec.filled(n * n, 0.0f64))
+        dblas.dlacpy(n, n, hidden, lda, mut z, n)
+        for i in 0..n {
+            t[i * (n + 1)] = values[i]
+            if i > 0 && !(values[i - 1] <= values[i]) { return false }
+            if !((values[i] - only[i]).abs() <= room * size) { return false }
+            if w.len() == n && !((values[i] - w[i]).abs() <= room * size) { return false }
+            if !hidden[i * lda + n].is_nan() { return false }
+        }
+        if !(similarity_error(n, a, z, t)? <= room * size) { return false }
+        if !(orthogonality_error(n, z)? <= room) { return false }
+    }
+    true
+}
+
+test "dsyev matches gonum's eigenvalues, clusters included, and its vectors are orthonormal" {
+    provide { blas.Ref } { for t in symmetric_fixtures() { assert solves(t.n, t.a, t.w)? } }
+}
+
+test "dsyev holds its residual across the block edges" {
+    provide { blas.Ref } { for n in [3u64, 31, 32, 33, 34, 65, 100] { assert solves(n, random_symmetric(n, n), [])? } }
+}
+
+test "dsytrd reduces to the tridiagonal matrix it reports" {
+    provide { blas.Ref } {
+        for n in [1u64, 2, 5, 40] {
+            let a = random_symmetric(n, n + 1)
+            let q = one_triangle(.Lower, n, a, n)
+            let (d, e, tau) = (Vec.filled(n, 0.0f64), Vec.filled(n - 1, 0.0f64), Vec.filled(n - 1, 0.0f64))
+            dsytrd(n, mut q, n, mut d, mut e, mut tau)
+            dorghr(n, 0, n, mut q, n, tau)
+            let t = Vec.filled(n * n, 0.0f64)
+            for i in 0..n { t[i * (n + 1)] = d[i] }
+            for i in 0..n - 1 {
+                t[i * n + i + 1] = e[i]
+                t[(i + 1) * n + i] = e[i]
+            }
+            assert similarity_error(n, a, q, t)? <= 10.0 * n.to_f64() * EPS * dlange(.One, n, n, a, n)
+        }
+    }
+}
+
+test "dlaev2 is right for every sign pattern" {
+    for a in [-3.0f64, 0.0, 1.0, 2.0] {
+        for b in [-2.0f64, 0.0, 1e-9, 5.0] {
+            for c in [-3.0f64, 0.0, 1.0, 7.0] {
+                let s = dlaev2(a, b, c)
+                assert s.large.abs() >= s.small.abs()
+                assert near(s.large + s.small, a + c, 1e-14) || (s.large + s.small - a - c).abs() <= 1e-14
+                assert (a * s.cs + b * s.sn - s.large * s.cs).abs() <= 1e-14
+                assert (b * s.cs + c * s.sn - s.large * s.sn).abs() <= 1e-14
+                assert (s.cs * s.cs + s.sn * s.sn - 1.0).abs() <= 1e-15
+            }
+        }
+    }
+}
+
+test "dsyev is safe near the ends of the range, keeps graded values and refuses NaN" {
+    let base = random_symmetric(6, 8)
+    let want = Vec.filled(6, 0.0f64)
+    assert dsyev(.Omit, .Lower, 6, mut base, 6, mut want)
+    for scale in [1e-300f64, 1e-200, 1e200, 1e300] {
+        let (a, w) = (base.clone(), Vec.filled(6, 0.0f64))
+        for x in mut a { x *= scale }
+        assert dsyev(.Compute, .Upper, 6, mut a, 6, mut w)
+        for i in 0..6 { assert (w[i] / scale - want[i]).abs() <= 1e-14 * 6.0 }
+    }
+    for graded in [[1.0f64, 1e8, 1e16], [1e16, 1e8, 1.0]] {
+        let (d, e): ([f64; 3], [f64; 2]) = (graded, [100.0, 100.0])
+        let none: [f64; 0] = []
+        assert dsteqr(.Omit, 3, mut d, mut e, mut none, 1)
+        assert near(d[0], 0.9999, 1e-10)
+        assert near(d[2], 1e16, 1e-15)
+    }
+    let w = Vec.filled(6, 0.0f64)
+    let bad = base.clone()
+    bad[12] = std.f64.NAN
+    assert !dsyev(.Compute, .Lower, 6, mut bad, 6, mut w)
+}
+
+test "dsteqr scales blocks whose squares would overflow or vanish" {
+    for scale in [1e-200f64, 1e200] {
+        let (d, e): ([f64; 4], [f64; 3]) = ([2.0 * scale; 4], [-scale; 3])
+        let none: [f64; 0] = []
+        assert dsteqr(.Omit, 4, mut d, mut e, mut none, 1)
+        for k in 1..=4u64 {
+            let want = 2.0 - 2.0 * (k.to_f64() * 0.6283185307179586).cos()
+            assert near(d[k - 1] / scale, want, 1e-14)
+        }
+    }
+}
+
+test "dsteqr finds the same eigenvalues for a graded matrix either way up" {
+    let (up, down): ([f64; 5], [f64; 5]) = ([1.0, 1e4, 1e8, 1e12, 1e16], [1e16, 1e12, 1e8, 1e4, 1.0])
+    let (e, f): ([f64; 4], [f64; 4]) = ([10.0, 1e5, 1e9, 1e13], [1e13, 1e9, 1e5, 10.0])
+    let none: [f64; 0] = []
+    assert dsteqr(.Omit, 5, mut up, mut e, mut none, 1)
+    assert dsteqr(.Omit, 5, mut down, mut f, mut none, 1)
+    assert up == down
+}

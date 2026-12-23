@@ -4,7 +4,7 @@ namespace dlapack
 /// The solution of a small Sylvester equation: `x` is row-major with two columns. `ok` is false if
 /// the equation was close to singular and its coefficients were perturbed.
 @derive(Copy)
-pub struct SmallSolution { x: [f64; 4], scale: f64, ok: bool }
+pub struct SmallSolution { pub x: [f64; 4], pub scale: f64, pub ok: bool }
 
 /// Solves `tl * X + sign * X * tr = scale * b` for an `n1 x n2` matrix `X`, with both orders 1 or 2,
 /// by elimination with complete pivoting. Every matrix is row-major with two columns. Pivots smaller
@@ -74,21 +74,21 @@ pub fn dlasy2(sign: f64, n1: u64, n2: u64, tl: [f64; 4], tr: [f64; 4], b: [f64; 
     SmallSolution { x, scale, ok }
 }
 
-fn swap(mut a: [f64], i: u64, j: u64) {
+priv fn swap(mut a: [f64], i: u64, j: u64) {
     let held = a[i]
     a[i] = a[j]
     a[j] = held
 }
 
 /// The block of a quasi-triangular matrix that holds diagonal element `i`: its start and order.
-fn block_at(i: u64, n: u64, t: [f64], ldt: u64) -> (u64, u64) {
+priv fn block_at(i: u64, n: u64, t: [f64], ldt: u64) -> (u64, u64) {
     if i > 0 && t[i * ldt + i - 1] != 0.0 { return (i - 1, 2) }
     if i + 1 < n && t[(i + 1) * ldt + i] != 0.0 { return (i, 2) }
     (i, 1)
 }
 
 /// The diagonal block at `at` of `op(t)`, as a 2x2 row-major matrix.
-fn small_block(trans: blas.Transpose, at: u64, order: u64, t: [f64], ldt: u64) -> [f64; 4] {
+priv fn small_block(trans: blas.Transpose, at: u64, order: u64, t: [f64], ldt: u64) -> [f64; 4] {
     let d: [f64; 4] = [0.0; 4]
     for i in 0..order {
         for j in 0..order {

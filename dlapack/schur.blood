@@ -1,8 +1,12 @@
 /// Real Schur form of a Hessenberg matrix by QR iteration.
 namespace dlapack
 
-const ROOT_TINY: f64 = 2.002083095183101e-146
-const EXCEPTIONAL_SHIFT_EVERY: u64 = 10
+priv const ROOT_TINY: f64 = 2.002083095183101e-146
+priv const EXCEPTIONAL_SHIFT_EVERY: u64 = 10
+
+/// Whether a routine also computes vectors, or updates the ones it is given.
+@derive(Copy, Eq)
+pub enum Vectors { Omit, Compute }
 
 @derive(Copy, Eq)
 pub enum SchurJob { Eigenvalues, Form }
@@ -13,7 +17,7 @@ pub enum SchurJob { Eigenvalues, Form }
 pub enum SchurVectors { None, Fresh, Update }
 
 @derive(Copy)
-pub struct Rotation { cs: f64, sn: f64, r: f64 }
+pub struct Rotation { pub cs: f64, pub sn: f64, pub r: f64 }
 
 /// The rotation with `cs * f + sn * g = r` and `cs * g - sn * f = 0`.
 pub fn dlartg(f: f64, g: f64) -> Rotation {
@@ -32,9 +36,9 @@ pub fn dlartg(f: f64, g: f64) -> Rotation {
 /// A 2x2 block in standard form, `[a b; c d]`, and the rotation that made it. Either `c` is zero and
 /// the eigenvalues are `a` and `d`, or `a == d`, `b * c < 0` and they are `a +- i * im`.
 @derive(Copy)
-pub struct Standard { a: f64, b: f64, c: f64, d: f64, im: f64, cs: f64, sn: f64 }
+pub struct Standard { pub a: f64, pub b: f64, pub c: f64, pub d: f64, pub im: f64, pub cs: f64, pub sn: f64 }
 
-fn standard(a: f64, b: f64, c: f64, d: f64, cs: f64, sn: f64) -> Standard {
+priv fn standard(a: f64, b: f64, c: f64, d: f64, cs: f64, sn: f64) -> Standard {
     let im = if c == 0.0 { 0.0 } else { b.abs().sqrt() * c.abs().sqrt() }
     Standard { a, b, c, d, im, cs, sn }
 }
@@ -89,7 +93,7 @@ pub fn dlanv2(a: f64, b: f64, c: f64, d: f64) -> Standard {
 }
 
 /// Whether the subdiagonal element of row `k` can be set to zero.
-fn negligible(k: u64, lo: u64, hi: u64, h: [f64], ldh: u64, tiny: f64) -> bool {
+priv fn negligible(k: u64, lo: u64, hi: u64, h: [f64], ldh: u64, tiny: f64) -> bool {
     let sub = h[k * ldh + k - 1].abs()
     if sub <= tiny { return true }
     let above = h[(k - 1) * ldh + k - 1]
@@ -110,11 +114,11 @@ fn negligible(k: u64, lo: u64, hi: u64, h: [f64], ldh: u64, tiny: f64) -> bool {
 
 /// Two shifts, `re1 +- i * im` when complex, and `im` zero otherwise.
 @derive(Copy)
-struct Shifts { re: f64, im: f64 }
+priv struct Shifts { re: f64, im: f64 }
 
 /// The shifts for a step on the block `l..=i`: the eigenvalues of its last 2x2 block, or when no
 /// progress has been made for a while, values chosen to break a cycle.
-fn choose_shifts(l: u64, i: u64, stalled: u64, h: [f64], ldh: u64) -> Shifts {
+priv fn choose_shifts(l: u64, i: u64, stalled: u64, h: [f64], ldh: u64) -> Shifts {
     let h11 = h[(i - 1) * ldh + i - 1]
     let h21 = h[i * ldh + i - 1]
     let h12 = h[(i - 1) * ldh + i]
@@ -163,21 +167,21 @@ priv fn reflect(count: u64, mut a: [f64], at: u64, step: u64, gap: u64, v1: f64,
 
 /// QR iteration on the block `lo..hi` of a Hessenberg matrix that is already triangular outside it.
 /// For `Form`, the whole of `h` becomes the Schur form; otherwise only the eigenvalues
-/// `wr[lo..hi] + i * wi[lo..hi]` are meaningful. With `want_z`, rows `z_rows` of `z` are multiplied
+/// `wr[lo..hi] + i * wi[lo..hi]` are meaningful. With `vectors` is `.Compute`, rows `z_rows` of `z` are multiplied
 /// by the same rotations.
 ///
 /// Returns 0 when every eigenvalue was found, and otherwise the end of the block that did not
 /// converge: the eigenvalues from there to `hi` are good.
 pub fn dlahqr(
-    job: SchurJob, want_z: bool, n: u64, lo: u64, hi: u64, mut h: [f64], ldh: u64,
+    job: SchurJob, vectors: Vectors, n: u64, lo: u64, hi: u64, mut h: [f64], ldh: u64,
     mut wr: [f64], mut wi: [f64], z_rows: (u64, u64), mut z: [f64], ldz: u64,
 ) -> u64 requires lo <= hi && hi <= n && dblas.fits_matrix(n, n, ldh, h.len()) && wr.len() >= hi && wi.len() >= hi
-    && (!want_z || (z_rows.0 <= z_rows.1 && dblas.fits_matrix(z_rows.1, n, ldz, z.len()))) {
+    && (vectors is .Omit || (z_rows.0 <= z_rows.1 && dblas.fits_matrix(z_rows.1, n, ldz, z.len()))) {
     for j in lo..hi { for i in j + 2..std.num.min(j + 4, hi) { h[i * ldh + j] = 0.0 } }
     let size = hi - lo
     let tiny = SAFE_MIN * (size.to_f64() / EPS)
     let limit = 30 * std.num.max(10, size)
-    let z_count = if want_z { z_rows.1 - z_rows.0 } else { 0 }
+    let z_count = if vectors is .Compute { z_rows.1 - z_rows.0 } else { 0 }
     let end = hi
     while end > lo {
         let i = end - 1
@@ -270,5 +274,5 @@ pub fn dhseqr(
     }
     if vectors == .Fresh { for i in 0..n { for j in 0..n { z[i * ldz + j] = if i == j { 1.0 } else { 0.0 } } } }
     for i in 2..n { for j in 0..i - 1 { h[i * ldh + j] = 0.0 } }
-    dlahqr(job, vectors != .None, n, lo, hi, mut h, ldh, mut wr, mut wi, (0, n), mut z, ldz)
+    dlahqr(job, if vectors is .None { .Omit } else { .Compute }, n, lo, hi, mut h, ldh, mut wr, mut wi, (0, n), mut z, ldz)
 }

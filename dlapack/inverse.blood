@@ -1,7 +1,7 @@
 /// Inverses from triangular and LU factors.
 namespace dlapack
 
-const INVERSE_BLOCK: u64 = 64
+priv const INVERSE_BLOCK: u64 = 64
 
 /// Unblocked inverse of a triangular matrix in place.
 pub fn dtrti2(uplo: dblas.Uplo, diag: dblas.Diag, n: u64, mut a: [f64], lda: u64)

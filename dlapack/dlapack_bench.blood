@@ -1,7 +1,7 @@
 /// Factorizations at the sizes of control models: `blood bench -k lapack`.
 namespace dlapack
 
-fn matrix(n: u64) -> Vec<f64> {
+priv fn matrix(n: u64) -> Vec<f64> {
     let v = Vec.with_capacity<f64>(n * n)
     let x: u64 = 12345
     for _ in 0..n * n {
@@ -11,7 +11,7 @@ fn matrix(n: u64) -> Vec<f64> {
     v
 }
 
-fn bench_lu(mut b: std.perf.Bencher, n: u64) -> u64 {
+priv fn bench_lu(mut b: std.perf.Bencher, n: u64) -> u64 {
     let a = matrix(n)
     let lu = a.clone()
     let ipiv = Vec.filled(n, 0u64)
@@ -23,7 +23,7 @@ fn bench_lu(mut b: std.perf.Bencher, n: u64) -> u64 {
 }
 
 /// The full path to a Schur form: balance, reduce, form `Q`, iterate.
-fn bench_schur(mut b: std.perf.Bencher, n: u64) -> u64 {
+priv fn bench_schur(mut b: std.perf.Bencher, n: u64) -> u64 {
     let a = matrix(n)
     let t = a.clone()
     let z = a.clone()

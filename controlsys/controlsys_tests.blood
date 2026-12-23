@@ -1,19 +1,19 @@
 namespace controlsys
 
-fn matrix(rows: u64, cols: u64, data: [f64]) -> Matrix requires data.len() == rows * cols {
+priv fn matrix(rows: u64, cols: u64, data: [f64]) -> Matrix requires data.len() == rows * cols {
     Matrix { rows, cols, data: data.to_vec() }
 }
 
-fn plant(t: Plant) -> System fails { Error } {
+priv fn plant(t: Plant) -> System fails { Error } {
     System.of(matrix(t.n, t.n, t.a), matrix(t.n, t.m, t.b), matrix(t.p, t.n, t.c), matrix(t.p, t.m, t.d), 0.0)?
 }
 
-fn controller(t: Plant) -> System fails { Error } {
+priv fn controller(t: Plant) -> System fails { Error } {
     System.of(matrix(2, 2, t.ka), matrix(2, t.p, t.kb), matrix(t.m, 2, t.kc), matrix(t.m, t.p, t.kd), 0.0)?
 }
 
 /// The largest difference relative to the largest expected element, or to 1 if that is smaller.
-fn off(got: Matrix, want: [f64]) -> f64 {
+priv fn off(got: Matrix, want: [f64]) -> f64 {
     assert got.data.len() == want.len()
     let (worst, size) = (0.0f64, 1.0f64)
     for i in 0..want.len() {
@@ -23,11 +23,11 @@ fn off(got: Matrix, want: [f64]) -> f64 {
     worst / size
 }
 
-fn same(s: System, a: [f64], b: [f64], c: [f64], d: [f64]) -> bool {
+priv fn same(s: System, a: [f64], b: [f64], c: [f64], d: [f64]) -> bool {
     off(s.a, a) <= 1e-12 && off(s.b, b) <= 1e-12 && off(s.c, c) <= 1e-12 && off(s.d, d) <= 1e-12
 }
 
-fn integrator() -> System fails { Error } { System.of(matrix(1, 1, [0.0]), matrix(1, 1, [1.0]), matrix(1, 1, [1.0]), matrix(1, 1, [0.0]), 0.0)? }
+priv fn integrator() -> System fails { Error } { System.of(matrix(1, 1, [0.0]), matrix(1, 1, [1.0]), matrix(1, 1, [1.0]), matrix(1, 1, [0.0]), 0.0)? }
 
 test "models match Go controlsys: connections, poles, DC gain and discretization" {
     for t in plant_fixtures() {
@@ -42,7 +42,8 @@ test "models match Go controlsys: connections, poles, DC gain and discretization
         }
         if t.stable { assert off(s.dc_gain()?, t.dc) <= 1e-12 }
         let z = s.c2d(t.dt, .ZeroOrderHold)?
-        assert same(z, t.zoh_a, t.zoh_b, t.c, t.d) && z.dt == t.dt
+        assert same(z, t.zoh_a, t.zoh_b, t.c, t.d)
+        assert z.dt == t.dt
         assert same(s.c2d(t.dt, .Tustin)?, t.tustin_a, t.tustin_b, t.tustin_c, t.tustin_d)
     }
 }
@@ -51,9 +52,11 @@ test "Gramians and LQR match Go controlsys" {
     for t in plant_fixtures() {
         let s = plant(t)?
         if t.stable {
-            assert off(s.gramian(.Controllability)?, t.wc) <= 1e-9 && off(s.gramian(.Observability)?, t.wo) <= 1e-9
+            assert off(s.gramian(.Controllability)?, t.wc) <= 1e-9
+            assert off(s.gramian(.Observability)?, t.wo) <= 1e-9
             let z = s.c2d(t.dt, .ZeroOrderHold)?
-            assert off(z.gramian(.Controllability)?, t.zoh_wc) <= 1e-9 && off(z.gramian(.Observability)?, t.zoh_wo) <= 1e-9
+            assert off(z.gramian(.Controllability)?, t.zoh_wc) <= 1e-9
+            assert off(z.gramian(.Observability)?, t.zoh_wo) <= 1e-9
         } else {
             let refused = try { s.gramian(.Controllability)?; false } catch { e => e == Error.Unstable }
             assert refused
@@ -62,23 +65,24 @@ test "Gramians and LQR match Go controlsys" {
         for i in 0..t.n { q.data[i * (t.n + 1)] = (i + 1).to_f64() }
         for i in 0..t.m { r.data[i * (t.m + 1)] = 0.5 * (i + 1).to_f64() }
         let found = s.lqr(q, r)?
-        assert off(found.x, t.x) <= 1e-9 && off(found.gain, t.gain) <= 1e-9
-        assert found.error <= ACCURACY && found.poles.len() == t.n
+        assert off(found.x, t.x) <= 1e-9
+        assert off(found.gain, t.gain) <= 1e-9
+        assert found.error <= ACCURACY
+        assert found.poles.len() == t.n
         for p in found.poles { assert p.re < 0.0 }
     }
 }
 
-fn scalar(a: f64, b: f64, c: f64, d: f64, dt: f64) -> System fails { Error } {
+priv fn scalar(a: f64, b: f64, c: f64, d: f64, dt: f64) -> System fails { Error } {
     System.of(matrix(1, 1, [a]), matrix(1, 1, [b]), matrix(1, 1, [c]), matrix(1, 1, [d]), dt)?
 }
 
 test "models with wrong sizes, sample times or entries are refused" {
-    let one = matrix(1, 1, [1.0])
     assert (try { let _ = Matrix.of(2, 2, [1.0, 2.0])?; false } catch { e => e == Error.DimensionMismatch })
     assert (try { let _ = Matrix.of(1, 1, [std.f64.NAN])?; false } catch { e => e == Error.NotFinite })
-    assert (try { let _ = System.of(one, matrix(2, 1, [1.0, 1.0]), one, one, 0.0)?; false } catch { e => e == Error.DimensionMismatch })
-    assert (try { let _ = System.of(one, one, one, one, -1.0)?; false } catch { e => e == Error.InvalidSampleTime })
-    assert (try { let _ = System.of(one, one, one, one, std.f64.INFINITY)?; false } catch { e => e == Error.InvalidSampleTime })
+    assert (try { let _ = System.of(Matrix.identity(1), matrix(2, 1, [1.0, 1.0]), Matrix.identity(1), Matrix.identity(1), 0.0)?; false } catch { e => e == Error.DimensionMismatch })
+    assert (try { let _ = scalar(1.0, 1.0, 1.0, 1.0, -1.0)?; false } catch { e => e == Error.InvalidSampleTime })
+    assert (try { let _ = scalar(1.0, 1.0, 1.0, 1.0, std.f64.INFINITY)?; false } catch { e => e == Error.InvalidSampleTime })
     let (s, z) = (integrator()?, scalar(0.0, 1.0, 1.0, 0.0, 0.1)?)
     let wide = System.gain(Matrix.zeros(1, 2), 0.0)?
     assert (try { let _ = series(s, z)?; false } catch { e => e == Error.DomainMismatch })
@@ -91,15 +95,22 @@ test "models with wrong sizes, sample times or entries are refused" {
 
 test "connections work without states and add in parallel" {
     let (two, three) = (System.gain(matrix(1, 1, [2.0]), 0.0)?, System.gain(matrix(1, 1, [3.0]), 0.0)?)
-    assert series(two, three)?.d.data == [6.0] && parallel(two, three)?.d.data == [5.0]
+    assert series(two, three)?.d.data == [6.0]
+    assert parallel(two, three)?.d.data == [5.0]
     assert feedback(two, three, .Negative)?.d.at(0, 0) == 2.0 / 7.0
-    assert two.poles()?.len() == 0 && two.is_stable()? && two.dc_gain()?.data == [2.0]
+    assert two.poles()?.len() == 0
+    assert two.is_stable()?
+    assert two.dc_gain()?.data == [2.0]
     let loop_model = feedback(integrator()?, two, .Negative)?
-    assert loop_model.a.data == [-2.0] && loop_model.dc_gain()?.data == [0.5]
-    assert series(two, integrator()?)?.b.data == [2.0] && series(integrator()?, two)?.c.data == [2.0]
+    assert loop_model.a.data == [-2.0]
+    assert loop_model.dc_gain()?.data == [0.5]
+    assert series(two, integrator()?)?.b.data == [2.0]
+    assert series(integrator()?, two)?.c.data == [2.0]
     let sum = parallel(scalar(-1.0, 1.0, 1.0, 0.0, 0.0)?, scalar(-2.0, 1.0, 4.0, 1.0, 0.0)?)?
-    assert sum.a.data == [-1.0, 0.0, 0.0, -2.0] && sum.dc_gain()?.data == [4.0]
-    assert two.c2d(0.1, .Tustin)?.d.data == [2.0] && two.c2d(0.1, .ZeroOrderHold)?.d.data == [2.0]
+    assert sum.a.data == [-1.0, 0.0, 0.0, -2.0]
+    assert sum.dc_gain()?.data == [4.0]
+    assert two.c2d(0.1, .Tustin)?.d.data == [2.0]
+    assert two.c2d(0.1, .ZeroOrderHold)?.d.data == [2.0]
 }
 
 test "a singular algebraic loop is refused even when rounding hides it" {
@@ -108,7 +119,7 @@ test "a singular algebraic loop is refused even when rounding hides it" {
     let hidden = System.gain(matrix(1, 1, [0.5 + EPS]), 0.0)?
     assert (try { let _ = feedback(exact, hidden, .Positive)?; false } catch { e => e == Error.AlgebraicLoop })
     let (p, k) = (matrix(2, 2, [1.0, 2.0, 3.0, 4.0]), matrix(2, 2, [-2.0, 1.0, 1.5, -0.5]))
-    assert (try { let _ = feedback(System.gain(p, 0.0)?, System.gain(k, 0.0)?, .Positive)?; false } catch { e => e == Error.AlgebraicLoop })
+    assert (try { let _ = feedback(System.gain(p.clone(), 0.0)?, System.gain(k.clone(), 0.0)?, .Positive)?; false } catch { e => e == Error.AlgebraicLoop })
     assert feedback(System.gain(p, 0.0)?, System.gain(k, 0.0)?, .Negative)?.d.data.len() == 4
 }
 
@@ -118,16 +129,20 @@ test "DC gain refuses a pole at DC but not a slow one" {
     let (b, c, d) = (matrix(3, 1, [1.0, 1.0, 1.0]), matrix(1, 3, [1.0, 1.0, 1.0]), matrix(1, 1, [0.0]))
     // Singular with no zero row, and only up to rounding.
     let hidden = matrix(3, 3, [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9])
-    assert (try { let _ = System.of(hidden, b, c, d, 0.0)?.dc_gain()?; false } catch { e => e == Error.PoleAtDc })
+    assert (try { let _ = System.of(hidden, b.clone(), c.clone(), d.clone(), 0.0)?.dc_gain()?; false } catch { e => e == Error.PoleAtDc })
     let slow = matrix(3, 3, [-1e-20, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, -1e5])
     assert (System.of(slow, b, c, d, 0.0)?.dc_gain()?.at(0, 0) / 1e20 - 1.0).abs() < 1e-14
     assert (scalar(0.5, 1.0, 1.0, 1.0, 0.1)?.dc_gain()?.at(0, 0) - 3.0).abs() < 1e-14
 }
 
 test "stability uses the right boundary for each domain" {
-    assert !integrator()?.is_stable()? && !scalar(1.0, 1.0, 1.0, 0.0, 0.1)?.is_stable()? && !scalar(-1.0, 1.0, 1.0, 0.0, 0.1)?.is_stable()?
-    assert scalar(-0.5, 1.0, 1.0, 0.0, 0.0)?.is_stable()? && scalar(0.5, 1.0, 1.0, 0.0, 0.1)?.is_stable()?
-    assert scalar(-3.0, 1.0, 1.0, 0.0, 0.0)?.is_stable()? && !scalar(-3.0, 1.0, 1.0, 0.0, 0.1)?.is_stable()?
+    assert !integrator()?.is_stable()?
+    assert !scalar(1.0, 1.0, 1.0, 0.0, 0.1)?.is_stable()?
+    assert !scalar(-1.0, 1.0, 1.0, 0.0, 0.1)?.is_stable()?
+    assert scalar(-0.5, 1.0, 1.0, 0.0, 0.0)?.is_stable()?
+    assert scalar(0.5, 1.0, 1.0, 0.0, 0.1)?.is_stable()?
+    assert scalar(-3.0, 1.0, 1.0, 0.0, 0.0)?.is_stable()?
+    assert !scalar(-3.0, 1.0, 1.0, 0.0, 0.1)?.is_stable()?
 }
 
 test "the matrix exponential is exact for nilpotent matrices and right at every order" {
@@ -143,10 +158,12 @@ test "the matrix exponential is exact for nilpotent matrices and right at every 
 
 test "discretization keeps integrators exact, survives a huge B and refuses bad requests" {
     let z = integrator()?.c2d(0.25, .ZeroOrderHold)?
-    assert z.a.data == [1.0] && z.b.data == [0.25]
+    assert z.a.data == [1.0]
+    assert z.b.data == [0.25]
     let big = scalar(-1.0, 1e12, 1.0, 0.0, 0.0)?.c2d(0.1, .ZeroOrderHold)?
     let decay = (-0.1f64).exp()
-    assert (big.a.at(0, 0) - decay).abs() < 1e-15 && (big.b.at(0, 0) / 1e12 - (1.0 - decay)).abs() < 1e-15
+    assert (big.a.at(0, 0) - decay).abs() < 1e-15
+    assert (big.b.at(0, 0) / 1e12 - (1.0 - decay)).abs() < 1e-15
     assert (try { let _ = z.c2d(0.1, .Tustin)?; false } catch { e => e == Error.WrongDomain })
     assert (try { let _ = integrator()?.c2d(0.0, .Tustin)?; false } catch { e => e == Error.InvalidSampleTime })
     assert (try { let _ = scalar(20.0, 1.0, 1.0, 0.0, 0.0)?.c2d(0.1, .Tustin)?; false } catch { e => e == Error.Singular })
@@ -156,13 +173,13 @@ test "Lyapunov solutions satisfy their equations, and singular ones are refused"
     for t in plant_fixtures() {
         let a = matrix(t.n, t.n, t.a).scale(0.3)
         let q = matrix(t.n, t.m, t.b).mul(matrix(t.n, t.m, t.b).transpose())
-        for discrete in [false, true] {
-            let x = try { if discrete { dlyap(a, q)? } else { lyap(a, q)? } } catch { e => {
+        for time in [Time.Continuous, Time.Discrete] {
+            let x = try { if time is .Discrete { dlyap(a, q)? } else { lyap(a, q)? } } catch { e => {
                 assert e == Error.Singular
                 continue
             } }
-            let l = Lyapunov.of(a, discrete)?
-            assert l.apply(x).add(1.0, q).total() <= 1e-13 * (l.rounding(x).total() / EPS + q.total())
+            let l = factor(a, time)?
+            assert total(apply(l, x).add(1.0, q)) <= 1e-13 * (total(rounding(l, x)) / EPS + total(q))
         }
     }
     let one = Matrix.identity(2)
@@ -175,11 +192,11 @@ test "Lyapunov solutions satisfy their equations, and singular ones are refused"
 
 test "the Stein solver and its adjoint handle every block pattern" {
     for t in plant_fixtures() {
-        let l = Lyapunov.of(matrix(t.n, t.n, t.a).scale(0.17), true)?
+        let l = factor(matrix(t.n, t.n, t.a).scale(0.17), .Discrete)?
         let c = matrix(t.n, t.n, t.a)
-        for adjoint in [false, true] {
-            let a = if adjoint { l.a.transpose() } else { l.a.scale(1.0) }
-            match l.solve(c, adjoint) {
+        for trans in [blas.Transpose.NoTrans, blas.Transpose.Trans] {
+            let a = if trans is .Trans { l.a.transpose() } else { l.a.scale(1.0) }
+            match unapply(l, c, trans) {
                 .Some(x) => { assert off(a.mul(x).mul(a.transpose()).add(-1.0, x), t.a) <= 1e-9 },
                 .None => { assert false },
             }
@@ -208,7 +225,8 @@ test "a returned Lyapunov solution is as accurate as promised, and a doubtful on
             refused += 1
         } }
     }
-    assert kept >= 4 && refused >= 4
+    assert kept >= 4
+    assert refused >= 4
 }
 
 test "LQR is exact on scalar problems over a wide range, or says it is not" {
@@ -222,7 +240,8 @@ test "LQR is exact on scalar problems over a wide range, or says it is not" {
                     let want = if a >= 0.0 { r / (b * b) * (a + root) } else { q / (root - a) }
                     try {
                         let found = care(matrix(1, 1, [a]), matrix(1, 1, [b]), matrix(1, 1, [q]), matrix(1, 1, [r]))?
-                        assert (found.x.at(0, 0) / want - 1.0).abs() <= std.num.max(found.error, 4.0 * EPS) && found.error <= ACCURACY
+                        assert (found.x.at(0, 0) / want - 1.0).abs() <= std.num.max(found.error, 4.0 * EPS)
+                        assert found.error <= ACCURACY
                         solved += 1
                     } catch { e => { assert e is .Inaccurate { .. } || e == Error.NoStabilizingSolution } }
                 }
@@ -236,7 +255,8 @@ test "LQR refuses problems with no stabilizing solution and bad weights" {
     let one = matrix(1, 1, [1.0])
     let (zero, eye) = (matrix(1, 1, [0.0]), Matrix.identity(2))
     let answer = integrator()?.lqr(one, one)?
-    assert (answer.x.at(0, 0) - 1.0).abs() < 1e-14 && (answer.gain.at(0, 0) - 1.0).abs() < 1e-14
+    assert (answer.x.at(0, 0) - 1.0).abs() < 1e-14
+    assert (answer.gain.at(0, 0) - 1.0).abs() < 1e-14
     assert (try { let _ = integrator()?.lqr(zero, one)?; false } catch { e => e == Error.NoStabilizingSolution })
     // An unstable mode the input cannot reach.
     assert (try { let _ = care(matrix(2, 2, [1.0, 0.0, 0.0, -1.0]), matrix(2, 1, [0.0, 1.0]), eye, one)?; false } catch { e => e == Error.NoStabilizingSolution })
@@ -254,18 +274,18 @@ test "LQR refuses problems with no stabilizing solution and bad weights" {
 
 test "the estimated magnification is near the true one for non-normal operators" {
     let a = matrix(3, 3, [-1.0, 50.0, 0.0, 0.0, -0.3, 0.7, 0.2, -0.7, -0.4])
-    for discrete in [false, true] {
-        let l = Lyapunov.of(a, discrete)?
+    for time in [Time.Continuous, Time.Discrete] {
+        let l = factor(a, time)?
         let worst: f64 = 0.0
         for k in 0..9u64 {
             let unit = Matrix.zeros(3, 3)
             unit.data[k] = 1.0
-            match l.solve(unit, false) {
-                .Some(x) => { worst = std.num.max(worst, x.total()) },
+            match unapply(l, unit, .NoTrans) {
+                .Some(x) => { worst = std.num.max(worst, total(x)) },
                 .None => { assert false },
             }
         }
-        match l.magnification() {
+        match magnification(l) {
             .Some(found) => { assert found <= worst * (1.0 + 1e-10) && found >= worst / 3.0 },
             .None => { assert false },
         }
@@ -277,7 +297,8 @@ test "LQR does not depend on the units of the inputs" {
     let found = care(eye, matrix(2, 2, [1e-4, 0.0, 0.0, 1e5]), eye, matrix(2, 2, [1e-8, 0.0, 0.0, 1e10]))?
     let want = 1.0 + 2.0f64.sqrt()
     assert off(found.x, [want, 0.0, 0.0, want]) < 1e-13
-    assert (found.gain.at(0, 0) / (want * 1e4) - 1.0).abs() < 1e-13 && (found.gain.at(1, 1) / (want * 1e-5) - 1.0).abs() < 1e-13
+    assert (found.gain.at(0, 0) / (want * 1e4) - 1.0).abs() < 1e-13
+    assert (found.gain.at(1, 1) / (want * 1e-5) - 1.0).abs() < 1e-13
 }
 
 test "LQR refuses an answer it cannot vouch for as an unstable mode slips out of reach" {
@@ -299,5 +320,6 @@ test "LQR refuses an answer it cannot vouch for as an unstable mode slips out of
             if e is .Inaccurate { .. } { inaccurate += 1 } else { assert e == Error.NoStabilizingSolution }
         } }
     }
-    assert kept >= 2 && inaccurate >= 1
+    assert kept >= 2
+    assert inaccurate >= 1
 }

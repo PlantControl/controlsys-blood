@@ -4,54 +4,57 @@ namespace controlsys
 /// The largest estimated relative error an equation solver returns a solution with.
 pub const ACCURACY: f64 = 1e-8
 
-/// A Lyapunov operator held by the Schur form `A = U * T * U^T`, so that equations with one `A`
-/// share the work: `X -> A X + X A^T`, or `X -> A X A^T - X` when `discrete`.
-struct Lyapunov { discrete: bool, a: Matrix, t: Matrix, u: Matrix }
+@derive(Copy, Eq)
+priv enum Time { Continuous, Discrete }
 
-fn Lyapunov.of(a: Matrix, discrete: bool) -> Lyapunov fails { Error } {
+/// A Lyapunov operator held by the Schur form `A = U * T * U^T`, so that equations with one `A`
+/// share the work: `X -> A X + X A^T`, or `X -> A X A^T - X` in discrete time.
+priv struct Lyapunov { time: Time, a: Matrix, t: Matrix, u: Matrix }
+
+priv fn factor(a: Matrix, time: Time) -> Lyapunov fails { Error } {
     let n = a.rows
     let (t, u) = (a.clone(), Matrix.zeros(n, n))
     let (wr, wi) = (Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64))
-    let r = dlapack.dgees(true, n, mut t.data, a.ld(), mut wr, mut wi, mut u.data, a.ld(), |_x: f64, _y: f64| -> bool { false })
-    if r.outcome != .Done { fail Error.NotConverged }
-    Lyapunov { discrete, a: a.clone(), t, u }
+    let r = dlapack.dgees(.Compute, n, mut t.data, ld(a), mut wr, mut wi, mut u.data, ld(a), { (_x: f64, _y: f64) -> bool => false })
+    if r.outcome != .Done { fail .NotConverged }
+    Lyapunov { time, a: a.clone(), t, u }
 }
 
-fn Lyapunov.apply(l: Lyapunov, x: Matrix) -> Matrix {
+priv fn apply(l: Lyapunov, x: Matrix) -> Matrix {
     let ax = l.a.mul(x)
     let at = l.a.transpose()
-    if l.discrete { ax.mul(at).add(-1.0, x) } else { ax.add(1.0, x.mul(at)) }
+    if l.time is .Discrete { ax.mul(at).add(-1.0, x) } else { ax.add(1.0, x.mul(at)) }
 }
 
 /// Solves `L(X) = C`, or `L^T(X) = C` for the adjoint operator. Nothing if `L` is singular to
 /// working precision.
-fn Lyapunov.solve(l: Lyapunov, c: Matrix, adjoint: bool) -> Option<Matrix> {
+priv fn unapply(l: Lyapunov, c: Matrix, trans: blas.Transpose) -> Option<Matrix> {
     let n = c.rows
     let ut = l.u.transpose()
     let y = ut.mul(c).mul(l.u)
-    let (scale, ok) = if l.discrete {
-        (1.0f64, stein(l.t, adjoint, mut y))
-    } else if adjoint {
-        dlapack.dtrsyl(.Trans, .NoTrans, 1.0, n, n, l.t.data, y.ld(), l.t.data, y.ld(), mut y.data, c.ld())
+    let (scale, ok) = if l.time is .Discrete {
+        (1.0f64, stein(l.t, trans, mut y))
+    } else if trans is .Trans {
+        dlapack.dtrsyl(.Trans, .NoTrans, 1.0, n, n, l.t.data, ld(y), l.t.data, ld(y), mut y.data, ld(c))
     } else {
-        dlapack.dtrsyl(.NoTrans, .Trans, 1.0, n, n, l.t.data, y.ld(), l.t.data, y.ld(), mut y.data, c.ld())
+        dlapack.dtrsyl(.NoTrans, .Trans, 1.0, n, n, l.t.data, ld(y), l.t.data, ld(y), mut y.data, ld(c))
     }
     if !ok || scale == 0.0 { return .None }
     .Some(l.u.mul(y.scale(1.0 / scale)).mul(ut))
 }
 
-/// Solves `T Y T^T - Y = C` in place for quasi-triangular `T`, or `T^T Y T - Y = C` when `adjoint`.
+/// Solves `T Y T^T - Y = C` in place for quasi-triangular `T`, or `T^T Y T - Y = C` for the transpose.
 /// False if some pair of eigenvalues has a product of 1 to working precision.
-fn stein(t: Matrix, adjoint: bool, mut y: Matrix) -> bool {
+priv fn stein(t: Matrix, trans: blas.Transpose, mut y: Matrix) -> bool {
     // Reversing rows and columns of T^T makes it upper triangular again.
-    if adjoint {
+    if trans is .Trans {
         let turned = turn(y)
-        let ok = stein(turn(t.transpose()), false, mut turned)
+        let ok = stein(turn(t.transpose()), .NoTrans, mut turned)
         y = turn(turned)
         return ok
     }
     let n = t.rows
-    let size = t.norm1()
+    let size = norm1(t)
     let least = EPS * std.num.max(1.0, size * size)
     // ty holds T * Y for the columns of Y already found.
     let ty = Matrix.zeros(n, n)
@@ -99,12 +102,12 @@ fn stein(t: Matrix, adjoint: bool, mut y: Matrix) -> bool {
 }
 
 /// The start and size of the diagonal block whose last row is `end - 1`.
-fn block_ending(t: Matrix, end: u64) -> (u64, u64) {
+priv fn block_ending(t: Matrix, end: u64) -> (u64, u64) {
     if end > 1 && t.at(end - 1, end - 2) != 0.0 { (end - 2, 2) } else { (end - 1, 1) }
 }
 
 /// Reverses the order of the rows and of the columns.
-fn turn(m: Matrix) -> Matrix {
+priv fn turn(m: Matrix) -> Matrix {
     let out = m.clone()
     let len = m.data.len()
     for i in 0..len { out.data[i] = m.data[len - 1 - i] }
@@ -112,7 +115,7 @@ fn turn(m: Matrix) -> Matrix {
 }
 
 /// Solves `m * x = b` in place by elimination with complete pivoting. False if a pivot is below `least`.
-fn eliminate(least: f64, mut m: Matrix, mut b: Matrix) -> bool {
+priv fn eliminate(least: f64, mut m: Matrix, mut b: Matrix) -> bool {
     let n = m.rows
     let order = Vec.filled(n, 0u64)
     for i in 0..n {
@@ -147,85 +150,81 @@ fn eliminate(least: f64, mut m: Matrix, mut b: Matrix) -> bool {
 }
 
 /// An estimate of how much `L^-1` can magnify the summed size of a matrix.
-fn Lyapunov.magnification(l: Lyapunov) -> Option<f64> {
+priv fn magnification(l: Lyapunov) -> Option<f64> {
     let n = l.a.rows
     let x = Matrix.zeros(n, n)
     let signs = Vec.filled(n * n, 0.0f64)
-    let e = dlapack.new_estimate()
+    let e = dlapack.Estimate.new()
     loop {
         let request = dlapack.dlacn2(mut x.data, mut signs, mut e)
-        if request == .Done { return .Some(e.value) }
-        match l.solve(x, request == .MultiplyTrans) {
-            .Some(next) => { x = next },
-            .None => return .None,
+        match request {
+            .Done => return .Some(e.value),
+            .Multiply => { x = unapply(l, x, .NoTrans)? },
+            .MultiplyTrans => { x = unapply(l, x, .Trans)? },
         }
     }
 }
 
 /// A bound on the rounding in evaluating `L(x)`.
-fn Lyapunov.rounding(l: Lyapunov, x: Matrix) -> Matrix {
-    let (a, size) = (l.a.abs(), x.abs())
+priv fn rounding(l: Lyapunov, x: Matrix) -> Matrix {
+    let (a, size) = (abs(l.a), abs(x))
     let at = a.transpose()
-    let sum = if l.discrete { a.mul(size).mul(at).add(1.0, size) } else { a.mul(size).add(1.0, size.mul(at)) }
+    let sum = if l.time is .Discrete { a.mul(size).mul(at).add(1.0, size) } else { a.mul(size).add(1.0, size.mul(at)) }
     sum.scale((2 * l.a.rows + 4).to_f64() * EPS)
 }
 
 /// `part / whole`, taking `0 / 0` as no error.
-fn relative(part: f64, whole: f64) -> f64 { if part == 0.0 { 0.0 } else { part / whole } }
+priv fn relative(part: f64, whole: f64) -> f64 { if part == 0.0 { 0.0 } else { part / whole } }
 
-fn lyapunov(a: Matrix, q: Matrix, discrete: bool) -> Matrix fails { Error } {
+priv fn lyapunov(a: Matrix, q: Matrix, time: Time) -> Matrix fails { Error } {
     let n = a.rows
-    if a.cols != n || q.rows != n || q.cols != n { fail Error.DimensionMismatch }
-    if n == 0 { fail Error.NoStates }
-    if !is_symmetric(q) { fail Error.NotSymmetric }
-    let l = Lyapunov.of(a, discrete)?
-    let x = match l.solve(q.scale(-1.0), false) {
-        .Some(found) => found.symmetric_part(),
-        .None => fail Error.Singular,
-    }
-    if !x.is_finite() { fail Error.Overflow }
-    match l.solve(l.apply(x).add(1.0, q), false) {
-        .Some(step) => { x = x.add(-1.0, step).symmetric_part() },
-        .None => fail Error.Singular,
-    }
-    let magnification = match l.magnification() {
-        .Some(found) => found,
-        .None => fail Error.Singular,
-    }
-    if !x.is_finite() { fail Error.Overflow }
-    let residual = l.apply(x).add(1.0, q).total() + l.rounding(x).total()
-    accept(relative(magnification * residual, x.total()))?
+    if a.cols != n || q.rows != n || q.cols != n { fail .DimensionMismatch }
+    if n == 0 { fail .NoStates }
+    if !is_symmetric(q) { fail .NotSymmetric }
+    let l = factor(a, time)?
+    let .Some(first) = unapply(l, q.scale(-1.0), .NoTrans) else { fail .Singular }
+    let x = symmetric_part(first)
+    if !x.is_finite() { fail .Overflow }
+    let .Some(step) = unapply(l, apply(l, x).add(1.0, q), .NoTrans) else { fail .Singular }
+    x = symmetric_part(x.add(-1.0, step))
+    let .Some(growth) = magnification(l) else { fail .Singular }
+    if !x.is_finite() { fail .Overflow }
+    let residual = total(apply(l, x).add(1.0, q)) + total(rounding(l, x))
+    accept(relative(growth * residual, total(x)))?
     x
 }
 
 /// Fails if the estimated relative error of a solution is above `ACCURACY`.
-fn accept(estimate: f64) fails { Error } {
-    if !(estimate < 1.0) { fail Error.Singular }
-    if estimate > ACCURACY { fail Error.Inaccurate { estimate } }
+priv fn accept(estimate: f64) fails { Error } {
+    if !(estimate < 1.0) { fail .Singular }
+    if estimate > ACCURACY { fail .Inaccurate { estimate } }
 }
 
 /// Symmetric but for rounding.
-fn is_symmetric(m: Matrix) -> bool {
-    let room = 1e-12 * dlapack.dlange(.MaxAbs, m.rows, m.cols, m.data, m.ld())
+priv fn is_symmetric(m: Matrix) -> bool {
+    let room = 1e-12 * dlapack.dlange(.MaxAbs, m.rows, m.cols, m.data, ld(m))
     for i in 0..m.rows { for j in 0..i { if !((m.at(i, j) - m.at(j, i)).abs() <= room) { return false } } }
     true
 }
 
 /// Solves `A X + X A^T + Q = 0` for symmetric `Q`. The equation is singular when two eigenvalues of
 /// `A` add up to 0. Solutions whose estimated error is above `ACCURACY` are refused.
-pub fn lyap(a: Matrix, q: Matrix) -> Matrix fails { Error } { lyapunov(a, q, false)? }
+pub fn lyap(a: Matrix, q: Matrix) -> Matrix fails { Error } { lyapunov(a, q, .Continuous)? }
 
 /// Solves `A X A^T - X + Q = 0` for symmetric `Q`. The equation is singular when two eigenvalues of
 /// `A` multiply to 1. Solutions whose estimated error is above `ACCURACY` are refused.
-pub fn dlyap(a: Matrix, q: Matrix) -> Matrix fails { Error } { lyapunov(a, q, true)? }
+pub fn dlyap(a: Matrix, q: Matrix) -> Matrix fails { Error } { lyapunov(a, q, .Discrete)? }
 
 @derive(Copy, Eq)
-pub enum Gramian { Controllability, Observability }
+pub enum System.Gramian { Controllability, Observability }
 
 /// The Gramian of a stable model.
-pub fn System.gramian(s: System, kind: Gramian) -> Matrix fails { Error } {
-    if s.states() == 0 { fail Error.NoStates }
-    if !s.is_stable()? { fail Error.Unstable }
-    let (a, f) = if kind == .Controllability { (s.a.clone(), s.b.clone()) } else { (s.a.transpose(), s.c.transpose()) }
-    lyapunov(a, f.mul(f.transpose()).symmetric_part(), !s.is_continuous())?
+pub fn System.gramian(s: System, kind: System.Gramian) -> Matrix fails { Error } {
+    if s.states() == 0 { fail .NoStates }
+    if !s.is_stable()? { fail .Unstable }
+    let time: Time = if s.is_continuous() { .Continuous } else { .Discrete }
+    match kind {
+        .Controllability => lyapunov(s.a, symmetric_part(s.b.mul(s.b.transpose())), time)?,
+        .Observability => lyapunov(s.a.transpose(), symmetric_part(s.c.transpose().mul(s.c)), time)?,
+    }
 }

@@ -2,7 +2,7 @@ namespace dblas
 
 /// Whole numbers in `-50..=50`, so every product and sum below is exact in `f64` and results must
 /// match bit for bit, whatever the summation order.
-fn whole(len: u64, seed: u64) -> Vec<f64> {
+priv fn whole(len: u64, seed: u64) -> Vec<f64> {
     let v = Vec.with_capacity<f64>(len)
     let x = (seed * 2654435761 + 12345) % 2147483648
     for _ in 0..len {
@@ -12,7 +12,7 @@ fn whole(len: u64, seed: u64) -> Vec<f64> {
     v
 }
 
-fn all_same(xs: [f64], ys: [f64]) -> bool {
+priv fn all_same(xs: [f64], ys: [f64]) -> bool {
     for i in 0..xs.len() {
         if xs[i] != ys[i] && !(xs[i].is_nan() && ys[i].is_nan()) { return false }
     }
@@ -20,7 +20,7 @@ fn all_same(xs: [f64], ys: [f64]) -> bool {
 }
 
 /// Serial and threaded results equal `blas.Ref` exactly, over all of `c` including its padding.
-fn exact(ta: blas.Transpose, tb: blas.Transpose, m: u64, n: u64, k: u64, pad: u64, alpha: f64, beta: f64) -> bool needs { blas.Blas, std.tasks.Tasks } fails { blas.Error } {
+priv fn exact(ta: blas.Transpose, tb: blas.Transpose, m: u64, n: u64, k: u64, pad: u64, alpha: f64, beta: f64) -> bool needs { blas.Blas, std.tasks.Tasks } fails { blas.Error } {
     let (ar, ac) = if ta is .NoTrans { (m, k) } else { (k, m) }
     let (br, bc) = if tb is .NoTrans { (k, n) } else { (n, k) }
     let (lda, ldb, ldc) = (ac + pad, bc + pad, n + pad)
@@ -35,11 +35,8 @@ fn exact(ta: blas.Transpose, tb: blas.Transpose, m: u64, n: u64, k: u64, pad: u6
     all_same(want, serial) && all_same(want, par)
 }
 
-fn exact_all_transposes(m: u64, n: u64, k: u64, pad: u64, alpha: f64, beta: f64) -> bool needs { blas.Blas, std.tasks.Tasks } fails { blas.Error } {
-    exact(.NoTrans, .NoTrans, m, n, k, pad, alpha, beta)?
-        && exact(.NoTrans, .Trans, m, n, k, pad, alpha, beta)?
-        && exact(.Trans, .NoTrans, m, n, k, pad, alpha, beta)?
-        && exact(.Trans, .Trans, m, n, k, pad, alpha, beta)?
+priv fn exact_all_transposes(m: u64, n: u64, k: u64, pad: u64, alpha: f64, beta: f64) -> bool needs { blas.Blas, std.tasks.Tasks } fails { blas.Error } {
+    exact(.NoTrans, .NoTrans, m, n, k, pad, alpha, beta)? && exact(.NoTrans, .Trans, m, n, k, pad, alpha, beta)? && exact(.Trans, .NoTrans, m, n, k, pad, alpha, beta)? && exact(.Trans, .Trans, m, n, k, pad, alpha, beta)?
 }
 
 test "exhaustive: every shape up to MC + 1 by 2 NR + 1 is exact in all transpose pairs" {
@@ -80,7 +77,7 @@ test "random threaded shapes and scalars are exact" {
     }
 }
 
-fn special(m: u64, alpha: f64, beta: f64, poison: f64, c0: f64) -> (Vec<f64>, Vec<f64>, Vec<f64>) needs { blas.Blas, std.tasks.Tasks } fails { blas.Error } {
+priv fn special(m: u64, alpha: f64, beta: f64, poison: f64, c0: f64) -> (Vec<f64>, Vec<f64>, Vec<f64>) needs { blas.Blas, std.tasks.Tasks } fails { blas.Error } {
     let a = Vec.filled(m * m, 1.0f64)
     let b = Vec.filled(m * m, 1.0f64)
     a[m + 1] = poison
@@ -97,13 +94,22 @@ test "NaN and infinity follow the blas contract" {
     provide { blas.Ref, std.tasks.PoolTasks } {
         for m in [7u64, 101] {
             let (r, s, p) = special(m, 1.0, 0.0, 1.0, std.f64.NAN)?
-            assert s[0] == m.to_f64() && all_same(r, s) && all_same(r, p)
+            assert s[0] == m.to_f64()
+            assert all_same(r, s)
+            assert all_same(r, p)
             let (r, s, p) = special(m, 0.0, 2.0, std.f64.NAN, 3.0)?
-            assert s[0] == 6.0 && all_same(r, s) && all_same(r, p)
+            assert s[0] == 6.0
+            assert all_same(r, s)
+            assert all_same(r, p)
             let (r, s, p) = special(m, 1.0, 1.0, std.f64.INFINITY, 3.0)?
-            assert s[m] == std.f64.INFINITY && all_same(r, s) && all_same(r, p)
+            assert s[m] == std.f64.INFINITY
+            assert all_same(r, s)
+            assert all_same(r, p)
             let (r, s, p) = special(m, 1.0, 1.0, std.f64.NAN, 3.0)?
-            assert s[m].is_nan() && !s[0].is_nan() && all_same(r, s) && all_same(r, p)
+            assert s[m].is_nan()
+            assert !s[0].is_nan()
+            assert all_same(r, s)
+            assert all_same(r, p)
         }
     }
 }

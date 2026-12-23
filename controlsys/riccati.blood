@@ -3,7 +3,7 @@ namespace controlsys
 
 /// A Riccati solution `x`, the gain `R^-1 B^T X`, the poles of `A - B * gain`, and the estimated
 /// relative error of `x` and `gain`, whichever is larger.
-pub struct Riccati { x: Matrix, gain: Matrix, poles: Vec<Complex>, error: f64 }
+pub struct Riccati { pub x: Matrix, pub gain: Matrix, pub poles: Vec<Complex>, pub error: f64 }
 
 /// The input weight scaled to a unit diagonal, `R = D^-1 S D^-1`, with `S = U^T U`.
 priv struct Weight { d: Vec<f64>, u: Matrix, condition: f64 }
@@ -12,15 +12,15 @@ fn Weight.of(r: Matrix) -> Weight fails { Error } {
     let n = r.rows
     let d = Vec.filled(n, 0.0f64)
     for i in 0..n {
-        if !(r.at(i, i) > 0.0) { fail Error.NotPositiveDefinite }
+        if !(r.at(i, i) > 0.0) { fail .NotPositiveDefinite }
         d[i] = 1.0 / r.at(i, i).sqrt()
     }
-    let u = r.symmetric_part()
+    let u = symmetric_part(r)
     for i in 0..n { for j in 0..n { u.data[i * n + j] = d[i] * u.at(i, j) * d[j] } }
-    let size = u.norm1()
-    if !dlapack.dpotrf(.Upper, n, mut u.data, r.ld()) { fail Error.NotPositiveDefinite }
-    let rcond = dlapack.dpocon(.Upper, n, u.data, r.ld(), size)
-    if !(rcond > n.to_f64() * EPS) { fail Error.NotPositiveDefinite }
+    let size = norm1(u)
+    if !dlapack.dpotrf(.Upper, n, mut u.data, ld(r)) { fail .NotPositiveDefinite }
+    let rcond = dlapack.dpocon(.Upper, n, u.data, ld(r), size)
+    if !(rcond > n.to_f64() * EPS) { fail .NotPositiveDefinite }
     Weight { d, u, condition: 1.0 / rcond }
 }
 
@@ -28,7 +28,7 @@ fn Weight.of(r: Matrix) -> Weight fails { Error } {
 fn Weight.solve(w: Weight, m: Matrix) -> Matrix {
     let x = m.clone()
     for i in 0..m.rows { for j in 0..m.cols { x.data[i * m.cols + j] *= w.d[i] } }
-    dlapack.dpotrs(.Upper, m.rows, m.cols, w.u.data, w.u.ld(), mut x.data, m.ld())
+    dlapack.dpotrs(.Upper, m.rows, m.cols, w.u.data, ld(w.u), mut x.data, ld(m))
     for i in 0..m.rows { for j in 0..m.cols { x.data[i * m.cols + j] *= w.d[i] } }
     x
 }
@@ -42,38 +42,32 @@ fn Weight.solve(w: Weight, m: Matrix) -> Matrix {
 pub fn care(a: Matrix, b: Matrix, q: Matrix, r: Matrix) -> Riccati fails { Error } {
     let n = a.rows
     if a.cols != n || b.rows != n || q.rows != n || q.cols != n || r.rows != b.cols || r.cols != b.cols {
-        fail Error.DimensionMismatch
+        fail .DimensionMismatch
     }
-    if n == 0 { fail Error.NoStates }
-    if !is_symmetric(q) || !is_symmetric(r) { fail Error.NotSymmetric }
+    if n == 0 { fail .NoStates }
+    if !is_symmetric(q) || !is_symmetric(r) { fail .NotSymmetric }
     let weight = Weight.of(r)?
     let to_gain = weight.solve(b.transpose())
-    let g = b.mul(to_gain).symmetric_part()
+    let g = symmetric_part(b.mul(to_gain))
     let at = a.transpose()
-    if !g.is_finite() { fail Error.Overflow }
+    if !g.is_finite() { fail .Overflow }
 
-    let x = if q.total() == 0.0 && spectrum_edge(a)? < 0.0 { Matrix.zeros(n, n) } else { stable_subspace(a, g, q)? }
+    let x = if total(q) == 0.0 && rightmost(eigenvalues(a)?) < 0.0 { Matrix.zeros(n, n) } else { stable_subspace(a, g, q)? }
     let estimate = std.f64.INFINITY
     let gain = to_gain.mul(x)
     for _ in 0..NEWTON_STEPS {
         // The Newton step solves a Lyapunov equation in the closed loop, which also says how far a
         // residual can move the solution.
-        let l = Lyapunov.of(at.add(-1.0, x.mul(g)), false)?
-        let magnification = match l.magnification() {
-            .Some(found) => found,
-            .None => fail Error.NoStabilizingSolution,
-        }
-        let step = match l.solve(riccati_residual(at, g, q, x), false) {
-            .Some(found) => found,
-            .None => fail Error.NoStabilizingSolution,
-        }
-        let next = x.add(-1.0, step).symmetric_part()
-        if !next.is_finite() { fail Error.NoStabilizingSolution }
-        let residual = riccati_residual(at, g, q, next).total() + riccati_rounding(at, b, to_gain, weight.condition, q, next)
-        let error = magnification * residual
+        let l = factor(at.add(-1.0, x.mul(g)), .Continuous)?
+        let .Some(growth) = magnification(l) else { fail .NoStabilizingSolution }
+        let .Some(step) = unapply(l, riccati_residual(at, g, q, x), .NoTrans) else { fail .NoStabilizingSolution }
+        let next = symmetric_part(x.add(-1.0, step))
+        if !next.is_finite() { fail .NoStabilizingSolution }
+        let residual = total(riccati_residual(at, g, q, next)) + riccati_rounding(at, b, to_gain, weight.condition, q, next)
+        let error = growth * residual
         let next_gain = to_gain.mul(next)
-        let gain_rounding = to_gain.abs().mul(next.abs()).total() * weight.condition * (n + 2 * b.cols + 4).to_f64() * EPS
-        let found = std.num.max(relative(error, next.total()), relative(to_gain.norm1() * error + gain_rounding, next_gain.total()))
+        let gain_rounding = total(abs(to_gain).mul(abs(next))) * weight.condition * (n + 2 * b.cols + 4).to_f64() * EPS
+        let found = std.num.max(relative(error, total(next)), relative(norm1(to_gain) * error + gain_rounding, total(next_gain)))
         if !(found < estimate) { break }
         estimate = found
         x = next
@@ -81,53 +75,51 @@ pub fn care(a: Matrix, b: Matrix, q: Matrix, r: Matrix) -> Riccati fails { Error
     }
     let closed = a.add(-1.0, b.mul(gain))
     let poles = eigenvalues(closed)?
-    let edge = -std.f64.INFINITY
-    for p in poles { edge = std.num.max(edge, p.re) }
     // Rounding splits a double eigenvalue on the axis by about the square root of EPS.
-    let doubt = if estimate <= ACCURACY { 0.0 } else { 10.0 * EPS.sqrt() * (a.norm1() + (g.norm1() * q.norm1()).sqrt()) }
-    if !(edge < -doubt) { fail Error.NoStabilizingSolution }
-    if !(estimate <= ACCURACY) { fail Error.Inaccurate { estimate } }
+    let doubt = if estimate <= ACCURACY { 0.0 } else { 10.0 * EPS.sqrt() * (norm1(a) + (norm1(g) * norm1(q)).sqrt()) }
+    if !(rightmost(poles) < -doubt) { fail .NoStabilizingSolution }
+    if !(estimate <= ACCURACY) { fail .Inaccurate { estimate } }
     Riccati { x, gain, poles, error: estimate }
 }
 
-const NEWTON_STEPS: u64 = 4
+priv const NEWTON_STEPS: u64 = 4
 
-/// The largest real part of any eigenvalue.
-fn spectrum_edge(a: Matrix) -> f64 fails { Error } {
+/// The largest real part.
+priv fn rightmost(poles: [Complex]) -> f64 {
     let edge = -std.f64.INFINITY
-    for p in eigenvalues(a)? { edge = std.num.max(edge, p.re) }
+    for p in poles { edge = std.num.max(edge, p.re) }
     edge
 }
 
-fn riccati_residual(at: Matrix, g: Matrix, q: Matrix, x: Matrix) -> Matrix {
+priv fn riccati_residual(at: Matrix, g: Matrix, q: Matrix, x: Matrix) -> Matrix {
     let half = at.mul(x)
     half.add(1.0, half.transpose()).add(-1.0, x.mul(g).mul(x)).add(1.0, q)
 }
 
 /// A bound on the summed rounding in the residual, with that of forming `G`.
-fn riccati_rounding(at: Matrix, b: Matrix, to_gain: Matrix, condition: f64, q: Matrix, x: Matrix) -> f64 {
-    let size = x.abs()
-    let linear = 2.0 * at.abs().mul(size).total() + q.total()
-    let quadratic = size.mul(b.abs()).mul(to_gain.abs()).mul(size).total()
+priv fn riccati_rounding(at: Matrix, b: Matrix, to_gain: Matrix, condition: f64, q: Matrix, x: Matrix) -> f64 {
+    let size = abs(x)
+    let linear = 2.0 * total(abs(at).mul(size)) + total(q)
+    let quadratic = total(size.mul(abs(b)).mul(abs(to_gain)).mul(size))
     let steps = (2 * x.rows + 2 * b.cols + 6).to_f64()
     steps * EPS * (linear + condition * quadratic)
 }
 
 /// Reads `X = U2 * U1^-1` from a basis `[U1; U2]` of the stable subspace of `[A -G; -Q -A^T]`.
-fn stable_subspace(a: Matrix, g: Matrix, q: Matrix) -> Matrix fails { Error } {
+priv fn stable_subspace(a: Matrix, g: Matrix, q: Matrix) -> Matrix fails { Error } {
     let n = a.rows
     // Solving for X / size with this size makes the two off-diagonal blocks equally large.
-    let (gn, qn) = (g.norm1(), q.norm1())
+    let (gn, qn) = (norm1(g), norm1(q))
     let size: f64 = 1.0
     if gn > 0.0 && qn > 0.0 { size = qn.sqrt() / gn.sqrt() }
     let h = blocks(a, g.scale(-size), q.scale(-1.0 / size), a.transpose().scale(-1.0))
-    if !h.is_finite() { fail Error.Overflow }
+    if !h.is_finite() { fail .Overflow }
     let z = Matrix.zeros(2 * n, 2 * n)
     let (wr, wi) = (Vec.filled(2 * n, 0.0f64), Vec.filled(2 * n, 0.0f64))
     // An imperfect ordering is left to the error estimate, which judges the result.
-    let split = dlapack.dgees(true, 2 * n, mut h.data, 2 * n, mut wr, mut wi, mut z.data, 2 * n, |re: f64, _im: f64| -> bool { re < 0.0 })
-    if split.outcome == .NotConverged { fail Error.NotConverged }
-    if split.selected != n { fail Error.NoStabilizingSolution }
+    let split = dlapack.dgees(.Compute, 2 * n, mut h.data, 2 * n, mut wr, mut wi, mut z.data, 2 * n, { (re: f64, _im: f64) -> bool => re < 0.0 })
+    if split.outcome == .NotConverged { fail .NotConverged }
+    if split.selected != n { fail .NoStabilizingSolution }
     let (u1, u2) = (Matrix.zeros(n, n), Matrix.zeros(n, n))
     for i in 0..n {
         for j in 0..n {
@@ -135,15 +127,13 @@ fn stable_subspace(a: Matrix, g: Matrix, q: Matrix) -> Matrix fails { Error } {
             u2.data[i * n + j] = z.at(n + j, i)
         }
     }
-    match solve(u1, u2) {
-        .Some(x) => x.scale(size).symmetric_part(),
-        .None => fail Error.NoStabilizingSolution,
-    }
+    let .Some(x) = solve(u1, u2) else { fail .NoStabilizingSolution }
+    symmetric_part(x.scale(size))
 }
 
 /// Designs the state feedback `u = -gain * x` that minimizes the integral of `x^T Q x + u^T R u`
 /// for a continuous model. `Q` must be positive semidefinite, which is not checked.
 pub fn System.lqr(s: System, q: Matrix, r: Matrix) -> Riccati fails { Error } {
-    if !s.is_continuous() { fail Error.WrongDomain }
+    if !s.is_continuous() { fail .WrongDomain }
     care(s.a, s.b, q, r)?
 }

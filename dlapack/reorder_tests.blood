@@ -1,14 +1,15 @@
 namespace dlapack
 
-fn random_schur(n: u64, seed: u64, mut z: [f64], mut wr: [f64], mut wi: [f64]) -> Vec<f64> {
+priv fn random_schur(n: u64, seed: u64, mut z: [f64], mut wr: [f64], mut wi: [f64]) -> Vec<f64> {
     let a = random(n * n, seed)
-    let r = dgees(true, n, mut a, n, mut wr, mut wi, mut z, n, |_x: f64, _y: f64| -> bool { false })
-    assert r.outcome == .Done && r.selected == 0
+    let r = dgees(.Compute, n, mut a, n, mut wr, mut wi, mut z, n, { (_x: f64, _y: f64) -> bool => false })
+    assert r.outcome == .Done
+    assert r.selected == 0
     a
 }
 
 /// `|op(A) * X + sign * X * op(B) - scale * C|` over the size of its terms.
-fn sylvester_error(
+priv fn sylvester_error(
     ta: blas.Transpose, tb: blas.Transpose, sign: f64, m: u64, n: u64, a: [f64], b: [f64], c: [f64], x: [f64], scale: f64,
 ) -> f64 needs { blas.Blas } fails { blas.Error } {
     let r = c.to_vec()
@@ -27,7 +28,8 @@ test "dtrsyl matches gonum for every option, with its perturbed flag" {
                     for sign in [1.0f64, -1.0] {
                         let x = t.c.clone()
                         let (scale, ok) = dtrsyl(ta, tb, sign, t.m, t.n, t.a, t.m, t.b, t.n, mut x, t.n)
-                        assert ok == t.exact[k] && scale == 1.0
+                        assert ok == t.exact[k]
+                        assert scale == 1.0
                         let size = t.m * t.n
                         if ok {
                             assert close(x, t.x[k * size..(k + 1) * size], 1e-12)
@@ -44,14 +46,18 @@ test "dtrsyl matches gonum for every option, with its perturbed flag" {
 test "dtrsyl scales instead of overflowing when eigenvalues nearly meet" {
     let c: [f64; 1] = [1e300]
     let (scale, ok) = dtrsyl(.NoTrans, .NoTrans, -1.0, 1, 1, [1e-5], 1, [1e-5], 1, mut c, 1)
-    assert !ok && scale > 0.0 && scale < 1.0 && c[0].abs() < std.f64.INFINITY
+    assert !ok
+    assert scale > 0.0
+    assert scale < 1.0
+    assert c[0].abs() < std.f64.INFINITY
     provide { blas.Ref } {
         let a: [f64; 9] = [1e-150, 1.0, 1.0, 0.0, 2e-150, 1.0, 0.0, 0.0, 3e-150]
         let b: [f64; 1] = [0.0]
         let rhs: [f64; 3] = [1.0, 1.0, 1e200]
         let x = rhs
         let (s, _) = dtrsyl(.NoTrans, .NoTrans, 1.0, 3, 1, a, 3, b, 1, mut x, 1)
-        assert s >= 0.0 && s <= 1.0
+        assert s >= 0.0
+        assert s <= 1.0
         for v in x { assert v.abs() < std.f64.INFINITY }
     }
 }
@@ -66,7 +72,8 @@ test "dlasy2 solves every shape and reports a singular equation" {
             for r in 0..n2 { for c in 0..n2 { tr[r * 2 + c] = v[12 * i + 4 + r * 2 + c] } }
             for r in 0..n1 { for c in 0..n2 { b[r * 2 + c] = v[12 * i + 8 + r * 2 + c] } }
             let s = dlasy2(-1.0, n1, n2, tl, tr, b, SAFE_MIN / EPS)
-            assert s.ok && s.scale == 1.0
+            assert s.ok
+            assert s.scale == 1.0
             let r = b
             blas.Blas.dgemm(.NoTrans, .NoTrans, 2, 2, 2, 1.0, tl, 2, s.x, 2, -1.0, mut r, 2)?
             blas.Blas.dgemm(.NoTrans, .NoTrans, 2, 2, 2, -1.0, s.x, 2, tr, 2, 1.0, mut r, 2)?
@@ -90,7 +97,7 @@ test "dtrexc moves blocks of every size both ways, keeping spectrum and similari
                 for to in 0..n {
                     let (s, q) = (t.clone(), z.clone())
                     let start = block_at(from, n, t, n).0
-                    let r = dtrexc(true, n, mut s, n, mut q, n, from, to)
+                    let r = dtrexc(.Compute, n, mut s, n, mut q, n, from, to)
                     if !r.ok { continue }
                     if r.at > start { downs += 1 }
                     if r.at < start { ups += 1 }
@@ -98,13 +105,15 @@ test "dtrexc moves blocks of every size both ways, keeping spectrum and similari
                     read_eigenvalues(n, s, n, mut vr, mut vi)
                     assert is_schur(n, s, vr, vi)
                     assert same_spectrum(vr, vi, wr, wi, 1e-11)
-                    assert (vr[r.at] - wr[start]).abs() <= 1e-11 && (vi[r.at] - wi[start]).abs() <= 1e-11
+                    assert (vr[r.at] - wr[start]).abs() <= 1e-11
+                    assert (vi[r.at] - wi[start]).abs() <= 1e-11
                     assert similarity_error(n, a, q, s)? <= 100.0 * n.to_f64() * EPS * dlange(.One, n, n, a, n)
                     assert orthogonality_error(n, q)? <= 100.0 * n.to_f64() * EPS
                 }
             }
         }
-        assert ups > 300 && downs > 300
+        assert ups > 300
+        assert downs > 300
     }
 }
 
@@ -118,12 +127,13 @@ test "a swap too ill-conditioned to make is refused and changes nothing" {
     ]
     let before = t
     let none: [f64; 0] = []
-    assert !dlaexc(false, 4, mut t, 4, mut none, 1, 0, 2, 2)
+    assert !dlaexc(.Omit, 4, mut t, 4, mut none, 1, 0, 2, 2)
     assert t == before
-    let r = dtrexc(false, 4, mut t, 4, mut none, 1, 0, 2)
-    assert !r.ok && r.at == 0
+    let r = dtrexc(.Omit, 4, mut t, 4, mut none, 1, 0, 2)
+    assert !r.ok
+    assert r.at == 0
     let (wr, wi): ([f64; 4], [f64; 4]) = ([0.0; 4], [0.0; 4])
-    assert dtrsen(false, [false, false, true, true], 4, mut t, 4, mut none, 1, mut wr, mut wi) == (2, false)
+    assert dtrsen(.Omit, [false, false, true, true], 4, mut t, 4, mut none, 1, mut wr, mut wi) == (2, false)
 }
 
 test "dgees puts selected eigenvalues first and never splits a pair" {
@@ -133,7 +143,7 @@ test "dgees puts selected eigenvalues first and never splits a pair" {
             let (t, z) = (a.clone(), a.clone())
             let (wr, wi) = (Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64))
             let ld = std.num.max(n, 1)
-            let r = dgees(true, n, mut t, ld, mut wr, mut wi, mut z, ld, |x: f64, _y: f64| -> bool { x < 0.0 })
+            let r = dgees(.Compute, n, mut t, ld, mut wr, mut wi, mut z, ld, { (x: f64, _y: f64) -> bool => x < 0.0 })
             assert r.outcome == .Done
             for i in 0..n { assert (wr[i] < 0.0) == (i < r.selected) }
             if n == 0 { continue }
@@ -144,8 +154,9 @@ test "dgees puts selected eigenvalues first and never splits a pair" {
 
             let only = a.clone()
             let none: [f64; 0] = []
-            let half = dgees(false, n, mut only, n, mut wr, mut wi, mut none, 1, |_x: f64, y: f64| -> bool { y > 0.0 })
-            assert half.outcome == .Done && half.selected % 2 == 0
+            let half = dgees(.Omit, n, mut only, n, mut wr, mut wi, mut none, 1, { (_x: f64, y: f64) -> bool => y > 0.0 })
+            assert half.outcome == .Done
+            assert half.selected % 2 == 0
             for i in 0..n { assert (wi[i] != 0.0) == (i < half.selected) }
         }
     }
@@ -170,8 +181,9 @@ test "a Hamiltonian matrix splits into stable and unstable halves that solve its
         }
         let z = h.clone()
         let (wr, wi) = (Vec.filled(2 * n, 0.0f64), Vec.filled(2 * n, 0.0f64))
-        let r = dgees(true, 2 * n, mut h, 2 * n, mut wr, mut wi, mut z, 2 * n, |x: f64, _y: f64| -> bool { x < 0.0 })
-        assert r.outcome == .Done && r.selected == n
+        let r = dgees(.Compute, 2 * n, mut h, 2 * n, mut wr, mut wi, mut z, 2 * n, { (x: f64, _y: f64) -> bool => x < 0.0 })
+        assert r.outcome == .Done
+        assert r.selected == n
 
         let (u, x) = (Vec.filled(n * n, 0.0f64), Vec.filled(n * n, 0.0f64))
         for i in 0..n {
@@ -198,7 +210,7 @@ test "a block whose upper element underflows is flipped to triangular form" {
     let a: [f64; 9] = [1.0, 2.0, 3.0, 0.0, 5.0, 0.0, 0.0, 7.0, 5.0]
     let z = identity(3)
     let before = a
-    flip(true, 1, 3, mut a, 3, mut z, 3)
+    flip(.Compute, 1, 3, mut a, 3, mut z, 3)
     assert a == [1.0, 3.0, 2.0, 0.0, 5.0, 7.0, 0.0, 0.0, 5.0]
     provide { blas.Ref } { assert similarity_error(3, before, z, a)? == 0.0 }
 }
@@ -208,12 +220,12 @@ test "dgees handles entries near the ends of the range and reports NaN" {
     let (wr, wi) = (Vec.filled(5, 0.0f64), Vec.filled(5, 0.0f64))
     let none: [f64; 0] = []
     let first = base.clone()
-    assert dgees(false, 5, mut first, 5, mut wr, mut wi, mut none, 1, |x: f64, _y: f64| -> bool { x < 0.0 }).outcome == .Done
+    assert dgees(.Omit, 5, mut first, 5, mut wr, mut wi, mut none, 1, { (x: f64, _y: f64) -> bool => x < 0.0 }).outcome == .Done
     for scale in [1e-250f64, 1e-290, 1e250, 1e300] {
         let a = base.clone()
         for v in mut a { v *= scale }
         let (vr, vi) = (wr.clone(), wi.clone())
-        let r = dgees(false, 5, mut a, 5, mut vr, mut vi, mut none, 1, |x: f64, _y: f64| -> bool { x < 0.0 })
+        let r = dgees(.Omit, 5, mut a, 5, mut vr, mut vi, mut none, 1, { (x: f64, _y: f64) -> bool => x < 0.0 })
         assert r.outcome == .Done
         for v in mut vr { v /= scale }
         for v in mut vi { v /= scale }
@@ -221,12 +233,13 @@ test "dgees handles entries near the ends of the range and reports NaN" {
     }
     let bad = base.clone()
     bad[7] = std.f64.NAN
-    assert dgees(false, 5, mut bad, 5, mut wr, mut wi, mut none, 1, |x: f64, _y: f64| -> bool { x < 0.0 }).outcome == .NotConverged
+    assert dgees(.Omit, 5, mut bad, 5, mut wr, mut wi, mut none, 1, { (x: f64, _y: f64) -> bool => x < 0.0 }).outcome == .NotConverged
 }
 
 test "dlasy2 replaces a pivot below the floor" {
     let s = dlasy2(-1.0, 1, 1, [1.0 + 4.0 * EPS, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [2.0, 0.0, 0.0, 0.0], 1e-14)
-    assert !s.ok && s.x[0] == 2.0 / 1e-14
+    assert !s.ok
+    assert s.x[0] == 2.0 / 1e-14
 }
 
 test "dtrexc carries on when a barely complex pair splits into two real eigenvalues" {
@@ -252,7 +265,7 @@ test "dtrexc carries on when a barely complex pair splits into two real eigenval
                 let before = t.clone()
                 let q = identity(n)
                 let (from, to) = if down { (0u64, n - 1) } else { (n - 1, 0u64) }
-                let r = dtrexc(true, n, mut t, n, mut q, n, from, to)
+                let r = dtrexc(.Compute, n, mut t, n, mut q, n, from, to)
                 assert r.ok
                 if block_at(r.at, n, t, n).1 == 1 { if down { split_down += 1 } else { split_up += 1 } }
                 let (wr, wi) = (Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64))
@@ -262,10 +275,12 @@ test "dtrexc carries on when a barely complex pair splits into two real eigenval
                 assert is_schur(n, t, vr, vi)
                 assert same_spectrum(vr, vi, wr, wi, 1e-6)
                 let want = if down { 1.0 } else { -2.0 }
-                assert (vr[r.at] - want).abs() <= 1e-6 && (vr[r.at + 1] - want).abs() <= 1e-6
+                assert (vr[r.at] - want).abs() <= 1e-6
+                assert (vr[r.at + 1] - want).abs() <= 1e-6
                 assert similarity_error(n, before, q, t)? <= 1e-13 * dlange(.One, n, n, before, n)
             }
         }
-        assert split_up > 5 && split_down > 5
+        assert split_up > 5
+        assert split_down > 5
     }
 }

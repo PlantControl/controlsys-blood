@@ -6,8 +6,8 @@ pub enum Sign { Negative, Positive }
 
 /// The output of `first` drives `second`: `y = second * first * u`.
 pub fn series(first: System, second: System) -> System fails { Error } {
-    if first.dt != second.dt { fail Error.DomainMismatch }
-    if first.outputs() != second.inputs() { fail Error.DimensionMismatch }
+    if first.dt != second.dt { fail .DomainMismatch }
+    if first.outputs() != second.inputs() { fail .DimensionMismatch }
     computed(
         blocks(first.a, Matrix.zeros(first.states(), second.states()), second.b.mul(first.c), second.a),
         blocks(first.b, Matrix.zeros(first.states(), 0), second.b.mul(first.d), Matrix.zeros(second.states(), 0)),
@@ -18,8 +18,8 @@ pub fn series(first: System, second: System) -> System fails { Error } {
 
 /// Both models share an input and their outputs add: `y = (s + t) * u`.
 pub fn parallel(s: System, t: System) -> System fails { Error } {
-    if s.dt != t.dt { fail Error.DomainMismatch }
-    if s.inputs() != t.inputs() || s.outputs() != t.outputs() { fail Error.DimensionMismatch }
+    if s.dt != t.dt { fail .DomainMismatch }
+    if s.inputs() != t.inputs() || s.outputs() != t.outputs() { fail .DimensionMismatch }
     computed(
         blocks(s.a, Matrix.zeros(s.states(), t.states()), Matrix.zeros(t.states(), s.states()), t.a),
         blocks(s.b, Matrix.zeros(s.states(), 0), t.b, Matrix.zeros(t.states(), 0)),
@@ -29,22 +29,22 @@ pub fn parallel(s: System, t: System) -> System fails { Error } {
 }
 
 /// `(I - sign * a * b)^-1`. Fails when rounding in the products alone could make it singular.
-fn loop_inverse(sign: f64, a: Matrix, b: Matrix) -> Matrix fails { Error } {
+priv fn loop_inverse(sign: f64, a: Matrix, b: Matrix) -> Matrix fails { Error } {
     let n = a.rows
     let m = Matrix.identity(n).add(-sign, a.mul(b))
-    let doubt = Matrix.identity(n).add(1.0, a.abs().mul(b.abs())).norm1() * n.to_f64() * EPS
-    if !m.is_finite() { fail Error.Overflow }
+    let doubt = norm1(Matrix.identity(n).add(1.0, abs(a).mul(abs(b)))) * n.to_f64() * EPS
+    if !m.is_finite() { fail .Overflow }
     let pivots = Vec.filled(n, 0u64)
     let ok = dlapack.dgetrf(n, n, mut m.data, std.num.max(n, 1), mut pivots) && dlapack.dgetri(n, mut m.data, std.num.max(n, 1), pivots)
-    if !ok || !(m.norm1() * doubt < 1.0) { fail Error.AlgebraicLoop }
+    if !ok || !(norm1(m) * doubt < 1.0) { fail .AlgebraicLoop }
     m
 }
 
 /// Closes `controller` around `plant`: the plant is driven by `u + sign * controller * y`. The
 /// result maps `u` to `y`, with the plant's states first.
 pub fn feedback(plant: System, controller: System, sign: Sign) -> System fails { Error } {
-    if plant.dt != controller.dt { fail Error.DomainMismatch }
-    if plant.outputs() != controller.inputs() || plant.inputs() != controller.outputs() { fail Error.DimensionMismatch }
+    if plant.dt != controller.dt { fail .DomainMismatch }
+    if plant.outputs() != controller.inputs() || plant.inputs() != controller.outputs() { fail .DimensionMismatch }
     let s = if sign == .Negative { -1.0f64 } else { 1.0 }
     let at_output = loop_inverse(s, plant.d, controller.d)?
     let at_input = loop_inverse(s, controller.d, plant.d)?

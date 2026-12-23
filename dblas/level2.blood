@@ -45,7 +45,7 @@ pub fn dnrm2(n: u64, x: [f64], incx: u64) -> f64 requires fits(n, 0, incx, x.len
     top * scaled.sqrt()
 }
 
-fn scale_vector(n: u64, beta: f64, mut y: [f64], incy: u64) {
+priv fn scale_vector(n: u64, beta: f64, mut y: [f64], incy: u64) {
     if beta == 0.0 {
         for i in 0..n { y[i * incy] = 0.0 }
     } else if beta != 1.0 {

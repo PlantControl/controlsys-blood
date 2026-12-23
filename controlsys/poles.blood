@@ -1,18 +1,18 @@
 /// Poles, stability and DC gain.
 namespace controlsys
 
-const EPS: f64 = 2.220446049250313e-16
+priv const EPS: f64 = 2.220446049250313e-16
 /// How near the stability boundary a pole counts as on it, relative to its size when above 1.
-const STABILITY_MARGIN: f64 = 1e-10
+priv const STABILITY_MARGIN: f64 = 1e-10
 
 @derive(Copy, std.Eq, std.Show)
-pub struct Complex { re: f64, im: f64 }
+pub struct Complex { pub re: f64, pub im: f64 }
 
 pub fn Complex.abs(z: Complex) -> f64 { dlapack.dlapy2(z.re, z.im) }
 
 /// The eigenvalues of a square matrix, complex pairs together with the positive imaginary part first.
 pub fn eigenvalues(m: Matrix) -> Vec<Complex> fails { Error } {
-    if m.rows != m.cols { fail Error.DimensionMismatch }
+    if m.rows != m.cols { fail .DimensionMismatch }
     let n = m.rows
     if n == 0 { return [] }
     let h = m.data.clone()
@@ -22,14 +22,12 @@ pub fn eigenvalues(m: Matrix) -> Vec<Complex> fails { Error } {
     let none: [f64; 0] = []
     let (lo, hi) = dlapack.dgebal(.Both, n, mut h, n, mut scale)
     dlapack.dgehrd(n, lo, hi, mut h, n, mut tau)
-    if dlapack.dhseqr(.Eigenvalues, .None, n, lo, hi, mut h, n, mut wr, mut wi, mut none, 1) != 0 { fail Error.NotConverged }
+    if dlapack.dhseqr(.Eigenvalues, .None, n, lo, hi, mut h, n, mut wr, mut wi, mut none, 1) != 0 { fail .NotConverged }
     pairs(wr, wi)
 }
 
-fn pairs(wr: [f64], wi: [f64]) -> Vec<Complex> {
-    let out = Vec.with_capacity<Complex>(wr.len())
-    for i in 0..wr.len() { out.push(Complex { re: wr[i], im: wi[i] }) }
-    out
+priv fn pairs(wr: [f64], wi: [f64]) -> Vec<Complex> {
+    [Complex { re: wr[i], im: wi[i] } for i in 0..wr.len()]
 }
 
 pub fn System.poles(s: System) -> Vec<Complex> fails { Error } { eigenvalues(s.a)? }
@@ -54,27 +52,23 @@ pub fn System.dc_gain(s: System) -> Matrix fails { Error } {
     for i in 0..n {
         let size: f64 = 0.0
         for j in 0..n { size = std.num.max(size, m.at(i, j).abs()) }
-        if size == 0.0 { fail Error.PoleAtDc }
+        if size == 0.0 { fail .PoleAtDc }
         for j in 0..n { m.data[i * n + j] /= size }
         for j in 0..x.cols { x.data[i * x.cols + j] /= size }
     }
-    match solve(m, x) {
-        .Some(found) => {
-            let gain = s.d.add(1.0, s.c.mul(found))
-            if !gain.is_finite() { fail Error.Overflow }
-            gain
-        },
-        .None => fail Error.PoleAtDc,
-    }
+    let .Some(steady) = solve(m, x) else { fail .PoleAtDc }
+    let gain = s.d.add(1.0, s.c.mul(steady))
+    if !gain.is_finite() { fail .Overflow }
+    gain
 }
 
 /// `a^-1 * b`, or nothing if `a` is singular to working precision.
-fn solve(a: Matrix, b: Matrix) -> Option<Matrix> requires a.rows == a.cols && b.rows == a.rows {
+priv fn solve(a: Matrix, b: Matrix) -> Option<Matrix> requires a.rows == a.cols && b.rows == a.rows {
     let n = a.rows
     let (lu, x) = (a.clone(), b.clone())
     let pivots = Vec.filled(n, 0u64)
-    if !dlapack.dgetrf(n, n, mut lu.data, a.ld(), mut pivots) { return .None }
-    if !(dlapack.dgecon(.One, n, lu.data, a.ld(), a.norm1()) > n.to_f64() * EPS) { return .None }
-    dlapack.dgetrs(.NoTrans, n, x.cols, lu.data, a.ld(), pivots, mut x.data, b.ld())
+    if !dlapack.dgetrf(n, n, mut lu.data, ld(a), mut pivots) { return .None }
+    if !(dlapack.dgecon(.One, n, lu.data, ld(a), norm1(a)) > n.to_f64() * EPS) { return .None }
+    dlapack.dgetrs(.NoTrans, n, x.cols, lu.data, ld(a), pivots, mut x.data, ld(b))
     .Some(x)
 }

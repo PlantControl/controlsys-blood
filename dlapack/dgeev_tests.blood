@@ -1,0 +1,149 @@
+namespace dlapack
+
+/// The largest column of `op(A) * V - V * D`, with each eigenvalue pair in `D` as a 2x2 block. The
+/// left vectors of `A` satisfy this for `A^T` with the conjugate eigenvalues.
+priv fn vector_error(trans: blas.Transpose, n: u64, a: [f64], wr: [f64], wi: [f64], v: [f64], ldv: u64) -> f64 needs { blas.Blas } fails { blas.Error } {
+    let sign = if trans is .Trans { -1.0f64 } else { 1.0 }
+    let (d, r) = (Vec.filled(n * n, 0.0f64), Vec.filled(n * n, 0.0f64))
+    for i in 0..n {
+        d[i * (n + 1)] = wr[i]
+        if wi[i] > 0.0 {
+            d[i * n + i + 1] = sign * wi[i]
+            d[(i + 1) * n + i] = -sign * wi[i]
+        }
+    }
+    blas.Blas.dgemm(trans, .NoTrans, n, n, n, 1.0, a, n, v, ldv, 0.0, mut r, n)?
+    blas.Blas.dgemm(.NoTrans, .NoTrans, n, n, n, -1.0, v, ldv, d, n, 1.0, mut r, n)?
+    dlange(.One, n, n, r, n)
+}
+
+priv fn is_normalized(n: u64, wi: [f64], v: [f64], ldv: u64) -> bool {
+    let len = v.len()
+    for j in 0..n {
+        if wi[j] < 0.0 { continue }
+        let norm = dblas.dnrm2(n, v[j..len], ldv)
+        if wi[j] > 0.0 {
+            norm = dlapy2(norm, dblas.dnrm2(n, v[j + 1..len], ldv))
+            let (at, top) = (0u64, 0.0f64)
+            for i in 0..n {
+                let element = dlapy2(v[i * ldv + j], v[i * ldv + j + 1])
+                if element > top * (1.0 + 1e-14) {
+                    at = i
+                    top = element
+                }
+            }
+            let real = for i in 0..n { if v[i * ldv + j + 1] == 0.0 && v[i * ldv + j].abs() >= top * (1.0 - 1e-13) { break true } } else { false }
+            if !real { return false }
+        }
+        if !((norm - 1.0).abs() <= 1e-14) { return false }
+    }
+    true
+}
+
+priv fn checks(n: u64, a: [f64]) -> bool needs { blas.Blas } fails { blas.Error } {
+    let (lda, ld) = (n + 1, n + 3)
+    let (wr, wi) = (Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64))
+    let (work, vl, vr) = (Vec.filled(n * lda, std.f64.NAN), Vec.filled(n * ld, std.f64.NAN), Vec.filled(n * ld, std.f64.NAN))
+    dblas.dlacpy(n, n, a, n, mut work, lda)
+    if dgeev(.Compute, .Compute, n, mut work, lda, mut wr, mut wi, mut vl, ld, mut vr, ld) != 0 { return false }
+    let room = 20.0 * n.to_f64() * EPS * (dlange(.One, n, n, a, n) + dlange(.Inf, n, n, a, n))
+    if !(vector_error(.NoTrans, n, a, wr, wi, vr, ld)? <= room) { return false }
+    if !(vector_error(.Trans, n, a, wr, wi, vl, ld)? <= room) { return false }
+    if !is_normalized(n, wi, vl, ld) || !is_normalized(n, wi, vr, ld) { return false }
+
+    // One side alone gives the same vectors.
+    let none: [f64; 0] = []
+    let (again, alone) = (Vec.filled(n * lda, 0.0f64), Vec.filled(n * ld, std.f64.NAN))
+    dblas.dlacpy(n, n, a, n, mut again, lda)
+    if dgeev(.Omit, .Compute, n, mut again, lda, mut wr, mut wi, mut none, 1, mut alone, ld) != 0 { return false }
+    worst_difference(n, n, alone, ld, vr, ld) == 0.0 && vr[n].is_nan()
+}
+
+test "dgeev solves both eigenvector equations in gonum's packed layout" {
+    provide { blas.Ref } {
+        for t in spectrum_fixtures() { assert checks(t.n, t.a)? }
+        for n in [3u64, 12, 30, 50] { assert checks(n, random(n * n, n + 70))? }
+    }
+}
+
+test "dgeev gives known eigenvalues and vectors" {
+    let (wr, wi): ([f64; 2], [f64; 2]) = ([0.0; 2], [0.0; 2])
+    let (vl, vr): ([f64; 4], [f64; 4]) = ([0.0; 4], [0.0; 4])
+    let a: [f64; 4] = [0.0, 1.0, -4.0, 0.0]
+    assert dgeev(.Compute, .Compute, 2, mut a, 2, mut wr, mut wi, mut vl, 2, mut vr, 2) == 0
+    assert near(wi[0], 2.0, 1e-15)
+    assert wi[1] == -wi[0]
+    // A * (1, 2i) = 2i * (1, 2i), turned so that the larger element is real.
+    assert near(vr[2].abs(), 2.0 / 5.0f64.sqrt(), 1e-15)
+    assert near(vr[1] * vr[2], -2.0 / 5.0, 1e-15)
+    assert vr[3] == 0.0
+    let none: [f64; 0] = []
+    let triangle: [f64; 4] = [1.0, 1.0, 0.0, 2.0]
+    assert dgeev(.Omit, .Compute, 2, mut triangle, 2, mut wr, mut wi, mut none, 1, mut vr, 2) == 0
+    assert wr == [1.0, 2.0]
+    assert near(vr[1], vr[3], 1e-15)
+}
+
+test "dgeev finishes without overflow on defective and extreme matrices" {
+    for scale in [1.0f64, 1e-300, 1e300, 1e-160, 1e150] {
+        // A Jordan block, whose vectors all fall on one line, and one with a coupling that would overflow.
+        for coupling in [1.0f64, 1e8] {
+            let n: u64 = 8
+            let a = Vec.filled(n * n, 0.0f64)
+            for i in 0..n {
+                a[i * (n + 1)] = scale
+                if i + 1 < n { a[i * n + i + 1] = scale * coupling }
+            }
+            let (wr, wi) = (Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64))
+            let (vl, vr) = (Vec.filled(n * n, 0.0f64), Vec.filled(n * n, 0.0f64))
+            assert dgeev(.Compute, .Compute, n, mut a, n, mut wr, mut wi, mut vl, n, mut vr, n) == 0
+            for v in vr { assert v.abs() <= 1.0 + 1e-14 }
+            for v in vl { assert v.abs() <= 1.0 + 1e-14 }
+            for v in wr { assert near(v, scale, 1e-14) }
+            assert is_normalized(n, wi, vr, n)
+        }
+    }
+}
+
+test "dtrevc3 rescales as it goes instead of overflowing" {
+    let n: u64 = 6
+    for coupling in [1e90f64, 1e120] {
+        let t = Vec.filled(n * n, 0.0f64)
+        let (wr, wi) = (Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64))
+        for i in 0..n {
+            wr[i] = 1.0 + i.to_f64() * 1e-10
+            t[i * (n + 1)] = wr[i]
+            for j in i + 1..n { t[i * n + j] = coupling }
+        }
+        for side in [dblas.Side.Left, dblas.Side.Right] {
+            let x = Vec.filled(n * n, 0.0f64)
+            dtrevc3(side, n, t, n, wr, wi, mut x, n)
+            for j in 0..n {
+                let top: f64 = 0.0
+                for i in 0..n { top = worse(top, x[i * n + j].abs()) }
+                assert near(top, 1.0, 1e-14)
+            }
+        }
+    }
+}
+
+test "dgeev scales complex eigenvalues back at the ends of the range" {
+    for scale in [1e-300f64, 1e300] {
+        let a: [f64; 4] = [scale, 2.0 * scale, -2.0 * scale, scale]
+        let (wr, wi): ([f64; 2], [f64; 2]) = ([0.0; 2], [0.0; 2])
+        let none: [f64; 0] = []
+        let also: [f64; 0] = []
+        assert dgeev(.Omit, .Omit, 2, mut a, 2, mut wr, mut wi, mut none, 1, mut also, 1) == 0
+        assert near(wr[0], scale, 1e-14)
+        assert near(wi[0], 2.0 * scale, 1e-14)
+    }
+}
+
+test "dgeev reports a matrix with NaN as unconverged" {
+    let a = random(16, 3)
+    a[6] = std.f64.NAN
+    let (wr, wi) = (Vec.filled(4, 0.0f64), Vec.filled(4, 0.0f64))
+    let none: [f64; 0] = []
+    let v = Vec.filled(16, 0.0f64)
+    assert dgeev(.Omit, .Compute, 4, mut a, 4, mut wr, mut wi, mut none, 1, mut v, 4) != 0
+}

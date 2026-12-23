@@ -1,16 +1,16 @@
 /// Matrix norms that neither overflow nor underflow early.
 namespace dlapack
 
-const SMALL_SQUARE: f64 = 1.4916681462400413e-154
-const BIG_SQUARE: f64 = 1.997919072202235e146
-const SCALE_UP: f64 = 4.4989137945431964e161
-const SCALE_DOWN: f64 = 1.1113793747425387e-162
+priv const SMALL_SQUARE: f64 = 1.4916681462400413e-154
+priv const BIG_SQUARE: f64 = 1.997919072202235e146
+priv const SCALE_UP: f64 = 4.4989137945431964e161
+priv const SCALE_DOWN: f64 = 1.1113793747425387e-162
 
 @derive(Copy, Eq, Show)
 pub enum Norm { MaxAbs, One, Inf, Frobenius }
 
 /// The larger of a running maximum and a new value, letting NaN through.
-fn worse(top: f64, v: f64) -> f64 { if top < v || v.is_nan() { v } else { top } }
+priv fn worse(top: f64, v: f64) -> f64 { if top < v || v.is_nan() { v } else { top } }
 
 /// Adds the squares of `x` to a sum held as `scale^2 * sumsq`, and returns the new pair.
 pub fn dlassq(n: u64, x: [f64], incx: u64, scale: f64, sumsq: f64) -> (f64, f64)

@@ -1,13 +1,13 @@
 namespace dlapack
 
 /// Fills the triangle opposite `uplo` with a marker that must survive.
-fn mark(uplo: dblas.Uplo, n: u64, lda: u64, move a: Vec<f64>) -> Vec<f64> {
+priv fn mark(uplo: dblas.Uplo, n: u64, lda: u64, move a: Vec<f64>) -> Vec<f64> {
     for i in 0..n { for j in 0..n { if i != j && (uplo == .Upper) != (j > i) { a[i * lda + j] = std.f64.NAN } } }
     a
 }
 
 /// Whether two matrices agree in one triangle and `a` still has the marker in the other.
-fn same_triangle(uplo: dblas.Uplo, n: u64, lda: u64, a: [f64], want: [f64], tol: f64) -> bool {
+priv fn same_triangle(uplo: dblas.Uplo, n: u64, lda: u64, a: [f64], want: [f64], tol: f64) -> bool {
     for i in 0..n {
         for j in 0..n {
             if i != j && (uplo == .Upper) != (j > i) {

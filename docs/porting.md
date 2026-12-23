@@ -32,6 +32,18 @@ Put NaN in every triangle or diagonal a routine promises not to read.
 
 **Fixtures.** `cd oracle && go run .` rewrites the `*_fixtures_tests.blood` files. Never edit them.
 
+## Blood style
+
+Follow Blood's own `docs/blood-style.md`. The points that come up most here:
+
+- Mark every item `pub` or `priv`. A bare item is public. Helpers shared by files are free `priv fn`s, because a
+  private method is only visible in its own file.
+- Name a mode with an enum such as `Vectors`, never a `bool` parameter.
+- Unwrap with `?` or `let .Some(x) = ... else { fail ... }`, and fail with the short form `.Singular`.
+- A constructor that keeps its argument takes it by `move`.
+- Write one `assert` per fact.
+- LAPACK routine names stay as they are; other names follow the Blood Lexicon, which `blood lint` checks.
+
 ## Conventions that differ from gonum
 
 - Index ranges are half-open: the active block of a Hessenberg matrix is `lo..hi`, where `hi` is gonum's `ihi + 1`.

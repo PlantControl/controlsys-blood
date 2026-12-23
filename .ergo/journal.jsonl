@@ -78,3 +78,10 @@
 {"version":1,"task_id":"4BMYBX","kind":"done","at":"2026-12-23T07:40:07.983787Z","agent":"claude-opus-5-6@macbook","text":"care and lqr in the compact form, not Go's certified solver: subspace, Newton steps, error estimate, 1e-8 limit. Match Go to 1e-9 on 6 plants. Refuses some hard problems Go solves. dsyev was not needed, so that dependency was dropped."}
 {"version":1,"task_id":"AF4LEE","kind":"claim","at":"2026-12-23T07:40:08.001244Z","agent":"claude-opus-5-6@macbook"}
 {"version":1,"task_id":"AF4LEE","kind":"block","at":"2026-12-23T07:40:08.016131Z","agent":"claude-opus-5-6@macbook","text":"Example done: agrees with Go controlsys to 1.4e-14 relative. Waiting for the maintainer to review the public API names in controlsys/."}
+{"version":1,"task_id":"AF4LEE","kind":"open","at":"2026-12-23T07:48:16.804537Z","text":"Maintainer approved the API names."}
+{"version":1,"task_id":"AF4LEE","kind":"claim","at":"2026-12-23T07:48:16.822934Z","agent":"claude-opus-5-6@macbook"}
+{"version":1,"task_id":"AF4LEE","kind":"done","at":"2026-12-23T07:48:16.841557Z","agent":"claude-opus-5-6@macbook","text":"Example agrees with Go controlsys to 1.4e-14 relative. Public API names approved by the maintainer."}
+{"version":1,"task_id":"DP6HPA","kind":"claim","at":"2026-12-23T07:51:38.154746Z","agent":"claude-opus-5-6@macbook"}
+{"version":1,"task_id":"4AMLSD","kind":"claim","at":"2026-12-23T07:51:38.197118Z","agent":"claude-opus-5-6@macbook"}
+{"version":1,"task_id":"DP6HPA","kind":"done","at":"2026-12-23T07:55:45.01537Z","agent":"claude-opus-5-6@macbook","text":"dsytrd (blocked, lower only; replaces dsytd2/dlatrd), dlaev2, dsteqr (QL only; also replaces dsterf), dsyev. Eigenvalues match gonum incl. clusters; vectors by residual to n=100. dorghr serves as dorgtr."}
+{"version":1,"task_id":"4AMLSD","kind":"done","at":"2026-12-23T07:55:45.04505Z","agent":"claude-opus-5-6@macbook","text":"dtrevc3 (all vectors, unblocked) and dgeev, both sides, gonum's packed layout. dlasy2 replaces dlaln2. Defective and 1e-300..1e300 matrices finish without overflow."}

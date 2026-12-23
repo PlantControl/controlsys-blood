@@ -1,0 +1,224 @@
+/// Eigenvalues and eigenvectors of symmetric matrices.
+namespace dlapack
+
+priv const TRIDIAGONAL_BLOCK: u64 = 32
+priv const QL_STEPS_PER_VALUE: u64 = 30
+
+/// Reduces the symmetric matrix in the lower triangle of `a` to tridiagonal form `Q^T * A * Q`, with
+/// diagonal `d` and subdiagonal `e`. The reflectors that make up `Q` stay below the subdiagonal,
+/// where `dorghr` with the range `0..n` turns them into `Q`. The upper triangle is not read.
+///
+/// Handles only the lower triangle, and does the work of gonum's `Dlatrd` and `Dsytd2` as well.
+pub fn dsytrd(n: u64, mut a: [f64], lda: u64, mut d: [f64], mut e: [f64], mut tau: [f64])
+    requires dblas.fits_matrix(n, n, lda, a.len()) && d.len() == n && e.len() == reflectors(n) && tau.len() == reflectors(n) {
+    let len = a.len()
+    let start: u64 = 0
+    while start < n {
+        let m = n - start
+        let nb = smaller(TRIDIAGONAL_BLOCK, m)
+        // The trailing matrix still owes the update A - V * W^T - W * V^T, made at the end of the block.
+        let (v, w) = (Vec.filled(m * nb, 0.0f64), Vec.filled(m * nb, 0.0f64))
+        for j in 0..nb {
+            let k = start + j
+            let x = Vec.filled(m - j, 0.0f64)
+            dblas.dcopy(m - j, a[k * lda + k..len], lda, mut x, 1)
+            dblas.dgemv(.NoTrans, m - j, j, -1.0, v[j * nb..m * nb], nb, w[j * nb..j * nb + j], 1, 1.0, mut x, 1)
+            dblas.dgemv(.NoTrans, m - j, j, -1.0, w[j * nb..m * nb], nb, v[j * nb..j * nb + j], 1, 1.0, mut x, 1)
+            d[k] = x[0]
+            if j + 1 == m { break }
+
+            let r = m - j - 1
+            let below = (k + 1) * lda + k
+            let (beta, t) = dlarfg(r, x[1], mut x[2..m - j], 1)
+            e[k] = beta
+            tau[k] = t
+            x[1] = 1.0
+            dblas.dcopy(r, x[1..m - j], 1, mut v[(j + 1) * nb + j..m * nb], nb)
+            dblas.dcopy(r, x[1..m - j], 1, mut a[below..len], lda)
+            a[below] = beta
+
+            let u = x[1..m - j]
+            let y = Vec.filled(r, 0.0f64)
+            let s = Vec.filled(j, 0.0f64)
+            dblas.dsymv(.Lower, r, 1.0, a[below + 1..len], lda, u, 1, 0.0, mut y, 1)
+            dblas.dgemv(.Trans, r, j, 1.0, w[(j + 1) * nb..m * nb], nb, u, 1, 0.0, mut s, 1)
+            dblas.dgemv(.NoTrans, r, j, -1.0, v[(j + 1) * nb..m * nb], nb, s, 1, 1.0, mut y, 1)
+            dblas.dgemv(.Trans, r, j, 1.0, v[(j + 1) * nb..m * nb], nb, u, 1, 0.0, mut s, 1)
+            dblas.dgemv(.NoTrans, r, j, -1.0, w[(j + 1) * nb..m * nb], nb, s, 1, 1.0, mut y, 1)
+            dblas.dscal(r, t, mut y, 1)
+            dblas.axpy(-0.5 * t * dblas.dot(y, u), u, mut y)
+            dblas.dcopy(r, y, 1, mut w[(j + 1) * nb + j..m * nb], nb)
+        }
+        let next = start + nb
+        if next < n {
+            dblas.dsyr2k(.Lower, .NoTrans, m - nb, nb, -1.0, v[nb * nb..m * nb], nb, w[nb * nb..m * nb], nb, 1.0, mut a[next * lda + next..len], lda)
+        }
+        start = next
+    }
+}
+
+/// The eigenvalues of `[a b; b c]`, the larger in size first, and its unit eigenvector `(cs, sn)`.
+@derive(Copy)
+pub struct Symmetric2 { pub large: f64, pub small: f64, pub cs: f64, pub sn: f64 }
+
+pub fn dlaev2(a: f64, b: f64, c: f64) -> Symmetric2 {
+    let (sum, gap, twice) = (a + c, a - c, 2.0 * b)
+    let (top, bottom) = if a.abs() > c.abs() { (a, c) } else { (c, a) }
+    let root = dlapy2(gap, twice)
+    let sign = if sum < 0.0 { -1.0f64 } else { 1.0 }
+    let large = 0.5 * (sum + sign * root)
+    let small = if sum == 0.0 { -0.5 * root } else { top / large * bottom - b / large * b }
+    let side = if gap >= 0.0 { 1.0f64 } else { -1.0 }
+    let t = gap + side * root
+    let (cs, sn) = (1.0f64, 0.0f64)
+    if t.abs() > twice.abs() {
+        let ct = -twice / t
+        sn = 1.0 / (1.0 + ct * ct).sqrt()
+        cs = ct * sn
+    } else if twice != 0.0 {
+        let tn = -t / twice
+        cs = 1.0 / (1.0 + tn * tn).sqrt()
+        sn = tn * cs
+    }
+    if sign == side { Symmetric2 { large, small, cs: -sn, sn: cs } } else { Symmetric2 { large, small, cs, sn } }
+}
+
+/// Finds the eigenvalues of the symmetric tridiagonal matrix with diagonal `d` and subdiagonal `e`,
+/// and leaves them in `d` in ascending order. When `vectors` is `.Compute`, `z` is multiplied by the
+/// eigenvectors. Returns false if the iteration did not converge.
+///
+/// Always iterates by QL, reversing a block first where gonum would use QR, and also stands in for
+/// gonum's `Dsterf`.
+pub fn dsteqr(vectors: Vectors, n: u64, mut d: [f64], mut e: [f64], mut z: [f64], ldz: u64) -> bool
+    requires d.len() == n && e.len() == reflectors(n) && (vectors is .Omit || dblas.fits_matrix(n, n, ldz, z.len())) {
+    let steps = QL_STEPS_PER_VALUE * n
+    let first: u64 = 0
+    while first < n {
+        let last = first
+        while last + 1 < n && !(e[last].abs() <= d[last].abs().sqrt() * d[last + 1].abs().sqrt() * (0.5 * EPS)) { last += 1 }
+        if last + 1 < n { e[last] = 0.0 }
+        if last > first && !ql(vectors, first, last, n, mut steps, mut d, mut e, mut z, ldz) { return false }
+        first = last + 1
+    }
+    for i in 0..n {
+        let least = i
+        for j in i + 1..n { if d[j] < d[least] { least = j } }
+        if least != i {
+            swap(mut d, i, least)
+            if vectors is .Compute { dblas.dswap_in(n, mut z, i, ldz, least, ldz) }
+        }
+    }
+    true
+}
+
+/// Diagonalizes the block `first..=last`, which has no zero on its subdiagonal, using up `steps`.
+priv fn ql(
+    vectors: Vectors, first: u64, last: u64, n: u64, mut steps: u64, mut d: [f64], mut e: [f64], mut z: [f64], ldz: u64,
+) -> bool {
+    let unit = 0.5 * EPS
+    let size: f64 = 0.0
+    for i in first..=last { size = worse(size, d[i].abs()) }
+    for i in first..last { size = worse(size, e[i].abs()) }
+    if !size.is_finite() { return false }
+    // Squares of the scaled entries neither overflow nor vanish.
+    let (low, high) = (SAFE_MIN.sqrt() / (unit * unit), (1.0 / SAFE_MIN).sqrt() / 3.0)
+    let target = if size > high { high } else if size < low { low } else { size }
+    if target != size {
+        dblas.dscal(last - first + 1, target / size, mut d[first..last + 1], 1)
+        dblas.dscal(last - first, target / size, mut e[first..last], 1)
+    }
+    // QL converges fastest with the small entries at the top.
+    if d[last].abs() < d[first].abs() {
+        for k in 0..(last - first + 1) / 2 {
+            swap(mut d, first + k, last - k)
+            if vectors is .Compute { dblas.dswap_in(n, mut z, first + k, ldz, last - k, ldz) }
+        }
+        for k in 0..(last - first) / 2 { swap(mut e, first + k, last - 1 - k) }
+    }
+    let (cs, sn) = (Vec.filled(last - first, 0.0f64), Vec.filled(last - first, 0.0f64))
+    let l = first
+    while l <= last {
+        let m = l
+        while m < last && !(e[m] * e[m] <= unit * unit * d[m].abs() * d[m + 1].abs() + SAFE_MIN) { m += 1 }
+        if m < last { e[m] = 0.0 }
+        if m == l {
+            l += 1
+            continue
+        }
+        if m == l + 1 {
+            let s = dlaev2(d[l], e[l], d[l + 1])
+            d[l] = s.large
+            d[l + 1] = s.small
+            e[l] = 0.0
+            cs[0] = s.cs
+            sn[0] = s.sn
+            if vectors is .Compute { rotate_columns(n, 1, cs, sn, mut z, l, ldz) }
+            l += 2
+            continue
+        }
+        if steps == 0 { return false }
+        steps -= 1
+
+        let p = d[l]
+        let g = (d[l + 1] - p) / (2.0 * e[l])
+        g = d[m] - p + e[l] / (g + dlapy2(g, 1.0).copysign(g))
+        let (s, c) = (1.0f64, 1.0f64)
+        p = 0.0
+        for step in 0..m - l {
+            let i = m - 1 - step
+            let (f, b) = (s * e[i], c * e[i])
+            let r = dlartg(g, f)
+            c = r.cs
+            s = r.sn
+            if i + 1 != m { e[i + 1] = r.r }
+            g = d[i + 1] - p
+            let q = (d[i] - g) * s + 2.0 * c * b
+            p = s * q
+            d[i + 1] = g + p
+            g = c * q - b
+            cs[i - l] = c
+            sn[i - l] = -s
+        }
+        if vectors is .Compute { rotate_columns(n, m - l, cs, sn, mut z, l, ldz) }
+        d[l] -= p
+        e[l] = g
+    }
+    if target != size { dblas.dscal(last - first + 1, size / target, mut d[first..last + 1], 1) }
+    true
+}
+
+/// Applies `count` rotations to the columns of `z` from column `at` on, the last pair first.
+priv fn rotate_columns(n: u64, count: u64, cs: [f64], sn: [f64], mut z: [f64], at: u64, ldz: u64) {
+    for i in 0..n {
+        let row = i * ldz + at
+        for step in 0..count {
+            let j = count - 1 - step
+            let (x, y) = (z[row + j], z[row + j + 1])
+            z[row + j + 1] = cs[j] * y - sn[j] * x
+            z[row + j] = sn[j] * y + cs[j] * x
+        }
+    }
+}
+
+/// Finds the eigenvalues of a symmetric matrix, ascending, in `w`. When `vectors` is `.Compute`, `a`
+/// is replaced by the orthonormal eigenvectors, one per column; otherwise it is left alone, where
+/// gonum destroys the triangle. Only the `uplo` triangle is read. Returns false if the iteration did
+/// not converge or the matrix holds NaN or infinity.
+pub fn dsyev(vectors: Vectors, uplo: dblas.Uplo, n: u64, mut a: [f64], lda: u64, mut w: [f64]) -> bool
+    requires dblas.fits_matrix(n, n, lda, a.len()) && w.len() == n {
+    if n == 0 { return true }
+    let size = dlantr(.MaxAbs, uplo, .NonUnit, n, n, a, lda)
+    if !size.is_finite() { return false }
+    let low = (SAFE_MIN / EPS).sqrt()
+    let target = if size > 0.0 && size < low { low } else if size > 1.0 / low { 1.0 / low } else { size }
+    let grow = if target == size { 1.0 } else { target / size }
+    let z = Vec.filled(n * n, 0.0f64)
+    for i in 0..n { for j in 0..=i { z[i * n + j] = grow * (if uplo is .Lower { a[i * lda + j] } else { a[j * lda + i] }) } }
+    let (e, tau) = (Vec.filled(reflectors(n), 0.0f64), Vec.filled(reflectors(n), 0.0f64))
+    dsytrd(n, mut z, n, mut w, mut e, mut tau)
+    if vectors is .Compute { dorghr(n, 0, n, mut z, n, tau) }
+    let ok = dsteqr(vectors, n, mut w, mut e, mut z, n)
+    if target != size { dblas.dscal(n, size / target, mut w, 1) }
+    if vectors is .Compute { dblas.dlacpy(n, n, z, n, mut a, lda) }
+    ok
+}

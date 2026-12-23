@@ -1,0 +1,176 @@
+/// Eigenvectors of general matrices.
+namespace dlapack
+
+/// Finds the eigenvectors of the quasi-triangular matrix `t`, whose eigenvalues are `wr + i * wi`.
+/// Column `j` of `x` holds a real eigenvector. For a complex pair in columns `j` and `j + 1` those
+/// hold the real and imaginary parts of the vector for the eigenvalue with positive `wi`; the other
+/// is its conjugate. `side` picks right vectors, or left ones with `u^H * T = lambda * u^H`. The
+/// largest element of each is about 1.
+///
+/// Does the work of gonum's `Dtrevc3` for all vectors, without multiplying by the Schur vectors.
+pub fn dtrevc3(side: dblas.Side, n: u64, t: [f64], ldt: u64, wr: [f64], wi: [f64], mut x: [f64], ldx: u64)
+    requires dblas.fits_matrix(n, n, ldt, t.len()) && dblas.fits_matrix(n, n, ldx, x.len()) && wr.len() == n && wi.len() == n {
+    if side is .Right {
+        right_vectors(n, t, ldt, wr, wi, mut x, ldx)
+        return
+    }
+    // Reversing the rows and columns of T^T makes it upper quasi-triangular, and its right
+    // eigenvectors are the conjugates of the left ones, reversed.
+    let (turned, y) = (Vec.filled(n * n, 0.0f64), Vec.filled(n * n, 0.0f64))
+    let (vr, vi) = (Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64))
+    for i in 0..n {
+        for j in 0..n { turned[(n - 1 - j) * n + n - 1 - i] = t[i * ldt + j] }
+        vr[n - 1 - i] = wr[i]
+        vi[n - 1 - i] = -wi[i]
+    }
+    right_vectors(n, turned, n, vr, vi, mut y, n)
+    for j in 0..n {
+        let (from, sign) = if wi[j] > 0.0 { (n - 2 - j, 1.0f64) } else if wi[j] < 0.0 { (n - j, -1.0f64) } else { (n - 1 - j, 1.0f64) }
+        for i in 0..n { x[i * ldx + j] = sign * y[(n - 1 - i) * n + from] }
+    }
+}
+
+/// Finds the right eigenvectors by back substitution, a diagonal block at a time.
+priv fn right_vectors(n: u64, t: [f64], ldt: u64, wr: [f64], wi: [f64], mut x: [f64], ldx: u64) {
+    let bound = Vec.filled(n, 0.0f64)
+    for i in 0..n { for j in i..n { bound[i] += t[i * ldt + j].abs() } }
+    let (re, im) = (Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64))
+    let end = n
+    while end > 0 {
+        let (start, order) = block_at(end - 1, n, t, ldt)
+        for v in mut re { v = 0.0 }
+        for v in mut im { v = 0.0 }
+        let shift = wr[start]
+        let turn = if order == 2 { wi[start] } else { 0.0 }
+        if order == 1 {
+            re[start] = 1.0
+        } else {
+            let (upper, lower) = (t[start * ldt + start + 1], t[(start + 1) * ldt + start])
+            if upper.abs() >= lower.abs() {
+                re[start] = 1.0
+                im[start + 1] = turn / upper
+            } else {
+                re[start] = -turn / lower
+                im[start + 1] = 1.0
+            }
+        }
+        let least = std.num.max(EPS * (shift.abs() + turn.abs()), SAFE_MIN * n.to_f64() / EPS)
+        let turning: [f64; 4] = [shift, turn, -turn, shift]
+        let top: f64 = 1.0
+        let below = start
+        while below > 0 {
+            let (at, rows) = block_at(below - 1, n, t, ldt)
+            let reach = std.num.max(bound[at], bound[below - 1])
+            if top > 1.0 && reach > HUGE * 0.25 / top {
+                shrink(end, 1.0 / top, mut re, mut im)
+                top = 1.0
+            }
+            let b: [f64; 4] = [0.0; 4]
+            for i in 0..rows {
+                let row = (at + i) * ldt
+                b[i * 2] = -dblas.dot(t[row + below..row + end], re[below..end])
+                if order == 2 { b[i * 2 + 1] = -dblas.dot(t[row + below..row + end], im[below..end]) }
+            }
+            // The unknowns' real and imaginary parts are the columns of X in T * X - X * W = B.
+            let s = dlasy2(-1.0, rows, order, small_block(.NoTrans, at, rows, t, ldt), turning, b, least)
+            if s.scale != 1.0 {
+                shrink(end, s.scale, mut re, mut im)
+                top *= s.scale
+            }
+            for i in 0..rows {
+                re[at + i] = s.x[i * 2]
+                if order == 2 { im[at + i] = s.x[i * 2 + 1] }
+                top = std.num.max(top, re[at + i].abs() + im[at + i].abs())
+            }
+            below = at
+        }
+        let size: f64 = 0.0
+        for i in 0..end { size = worse(size, re[i].abs() + im[i].abs()) }
+        for i in 0..n {
+            x[i * ldx + start] = re[i] / size
+            if order == 2 { x[i * ldx + start + 1] = im[i] / size }
+        }
+        end = start
+    }
+}
+
+priv fn shrink(n: u64, by: f64, mut re: [f64], mut im: [f64]) {
+    dblas.dscal(n, by, mut re, 1)
+    dblas.dscal(n, by, mut im, 1)
+}
+
+/// Finds the eigenvalues `wr + i * wi` of a general matrix and, where `left` or `right` is
+/// `.Compute`, its unit eigenvectors, laid out in `vl` and `vr` as `dtrevc3` describes. The largest
+/// element of a complex vector is real. Destroys `a`.
+///
+/// Returns 0, or if the iteration did not converge the count of leading eigenvalues that are not to
+/// be used, as `dhseqr` does; there are no vectors then.
+pub fn dgeev(
+    left: Vectors, right: Vectors, n: u64, mut a: [f64], lda: u64, mut wr: [f64], mut wi: [f64],
+    mut vl: [f64], ldvl: u64, mut vr: [f64], ldvr: u64,
+) -> u64 requires dblas.fits_matrix(n, n, lda, a.len()) && wr.len() == n && wi.len() == n
+    && (left is .Omit || dblas.fits_matrix(n, n, ldvl, vl.len())) && (right is .Omit || dblas.fits_matrix(n, n, ldvr, vr.len())) {
+    if n == 0 { return 0 }
+    let low = SAFE_MIN.sqrt() / EPS
+    let size = dlange(.MaxAbs, n, n, a, lda)
+    let target = if size > 0.0 && size < low { low } else if size > 1.0 / low { 1.0 / low } else { size }
+    if target != size { for i in 0..n { dblas.dscal(n, target / size, mut a[i * lda..i * lda + n], 1) } }
+
+    let scale = Vec.filled(n, 0.0f64)
+    let tau = Vec.filled(reflectors(n), 0.0f64)
+    let (lo, hi) = dgebal(.Both, n, mut a, lda, mut scale)
+    dgehrd(n, lo, hi, mut a, lda, mut tau)
+    let vectors = left is .Compute || right is .Compute
+    let q = Vec.filled(if vectors { n * n } else { 0 }, 0.0f64)
+    if vectors {
+        dblas.dlacpy(n, n, a, lda, mut q, n)
+        dorghr(n, lo, hi, mut q, n, tau)
+    }
+    let first = if vectors {
+        dhseqr(.Form, .Update, n, lo, hi, mut a, lda, mut wr, mut wi, mut q, n)
+    } else {
+        dhseqr(.Eigenvalues, .None, n, lo, hi, mut a, lda, mut wr, mut wi, mut q, n)
+    }
+    if first == 0 {
+        if left is .Compute { original_vectors(.Left, n, a, lda, wr, wi, q, lo, hi, scale, mut vl, ldvl) }
+        if right is .Compute { original_vectors(.Right, n, a, lda, wr, wi, q, lo, hi, scale, mut vr, ldvr) }
+    }
+    if target != size {
+        dblas.dscal(n, size / target, mut wr, 1)
+        dblas.dscal(n, size / target, mut wi, 1)
+    }
+    first
+}
+
+/// Turns the eigenvectors of the Schur form `t` into unit eigenvectors of the matrix it came from.
+priv fn original_vectors(
+    side: dblas.Side, n: u64, t: [f64], ldt: u64, wr: [f64], wi: [f64], q: [f64],
+    lo: u64, hi: u64, scale: [f64], mut v: [f64], ldv: u64,
+) {
+    let x = Vec.filled(n * n, 0.0f64)
+    dtrevc3(side, n, t, ldt, wr, wi, mut x, n)
+    dblas.dgemm(.NoTrans, .NoTrans, n, n, n, 1.0, q, n, x, n, 0.0, mut v, ldv)
+    dgebak(.Both, side, n, lo, hi, scale, n, mut v, ldv)
+    let len = v.len()
+    for j in 0..n {
+        if wi[j] < 0.0 { continue }
+        let norm = dblas.dnrm2(n, v[j..len], ldv)
+        if wi[j] == 0.0 {
+            dblas.dscal(n, 1.0 / norm, mut v[j..len], ldv)
+            continue
+        }
+        norm = dlapy2(norm, dblas.dnrm2(n, v[j + 1..len], ldv))
+        let (at, top) = (0u64, 0.0f64)
+        for i in 0..n {
+            for k in j..=j + 1 { v[i * ldv + k] /= norm }
+            let element = dlapy2(v[i * ldv + j], v[i * ldv + j + 1])
+            if element > top {
+                at = i
+                top = element
+            }
+        }
+        let r = dlartg(v[at * ldv + j], v[at * ldv + j + 1])
+        dblas.drot_in(n, mut v, j, ldv, j + 1, ldv, r.cs, r.sn)
+        v[at * ldv + j + 1] = 0.0
+    }
+}

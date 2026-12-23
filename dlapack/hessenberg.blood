@@ -3,9 +3,9 @@
 /// The active block is `lo..hi`, half-open: `hi` is one more than gonum's `ihi`.
 namespace dlapack
 
-const HESSENBERG_BLOCK: u64 = 32
-const HESSENBERG_CROSSOVER: u64 = 128
-const BALANCE_GAIN: f64 = 0.95
+priv const HESSENBERG_BLOCK: u64 = 32
+priv const HESSENBERG_CROSSOVER: u64 = 128
+priv const BALANCE_GAIN: f64 = 0.95
 
 @derive(Copy, Eq)
 pub enum Balance { Permute, Scale, Both }
@@ -49,7 +49,7 @@ pub fn dgebal(job: Balance, n: u64, mut a: [f64], lda: u64, mut scale: [f64]) ->
 }
 
 /// The last row of `0..hi` whose elements off the diagonal are all zero, or `hi`.
-fn isolated_row(hi: u64, a: [f64], lda: u64) -> u64 {
+priv fn isolated_row(hi: u64, a: [f64], lda: u64) -> u64 {
     for step in 0..hi {
         let i = hi - 1 - step
         let alone: bool = true
@@ -60,7 +60,7 @@ fn isolated_row(hi: u64, a: [f64], lda: u64) -> u64 {
 }
 
 /// The first column of `lo..hi` whose elements off the diagonal are all zero, or `hi`.
-fn isolated_column(lo: u64, hi: u64, a: [f64], lda: u64) -> u64 {
+priv fn isolated_column(lo: u64, hi: u64, a: [f64], lda: u64) -> u64 {
     for j in lo..hi {
         let alone: bool = true
         for i in lo..hi { if i != j && a[i * lda + j] != 0.0 { alone = false } }
@@ -70,7 +70,7 @@ fn isolated_column(lo: u64, hi: u64, a: [f64], lda: u64) -> u64 {
 }
 
 /// Scales rows and columns by powers of two until their norms are close.
-fn scale_block(n: u64, lo: u64, hi: u64, mut a: [f64], lda: u64, mut scale: [f64]) {
+priv fn scale_block(n: u64, lo: u64, hi: u64, mut a: [f64], lda: u64, mut scale: [f64]) {
     let len = a.len()
     let least = SAFE_MIN / EPS
     let low = least * 2.0
@@ -131,7 +131,7 @@ pub fn dgebak(job: Balance, side: dblas.Side, n: u64, lo: u64, hi: u64, scale: [
     for i in hi..n { swap_back(i, scale, m, mut v, ldv) }
 }
 
-fn swap_back(i: u64, scale: [f64], m: u64, mut v: [f64], ldv: u64) {
+priv fn swap_back(i: u64, scale: [f64], m: u64, mut v: [f64], ldv: u64) {
     let k = scale[i].to_u64()
     if k != i { dblas.dswap_in(m, mut v, i * ldv, 1, k * ldv, 1) }
 }

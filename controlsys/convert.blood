@@ -2,14 +2,14 @@
 namespace controlsys
 
 @derive(Copy, Eq)
-pub enum Method {
+pub enum System.Discretization {
     /// Exact for inputs held constant between samples.
     ZeroOrderHold,
     /// The bilinear map `s = 2 / dt * (z - 1) / (z + 1)`.
     Tustin,
 }
 
-const PADE: [Vec<f64>; 5] = [
+priv const PADE: [Vec<f64>; 5] = [
     [120.0, 60.0, 12.0, 1.0],
     [30240.0, 15120.0, 3360.0, 420.0, 30.0, 1.0],
     [17297280.0, 8648640.0, 1995840.0, 277200.0, 25200.0, 1512.0, 56.0, 1.0],
@@ -20,14 +20,14 @@ const PADE: [Vec<f64>; 5] = [
     ],
 ]
 /// The largest 1-norm each approximant in `PADE` serves.
-const PADE_REACH: [f64; 5] = [0.015, 0.25, 0.95, 2.1, 5.4]
+priv const PADE_REACH: [f64; 5] = [0.015, 0.25, 0.95, 2.1, 5.4]
 
 /// `e^a`, by scaling and squaring with a Pade approximant.
 pub fn expm(a: Matrix) -> Matrix fails { Error } {
-    if a.rows != a.cols { fail Error.DimensionMismatch }
-    if !a.is_finite() { fail Error.NotFinite }
-    let size = a.norm1()
-    if !size.is_finite() { fail Error.Overflow }
+    if a.rows != a.cols { fail .DimensionMismatch }
+    if !a.is_finite() { fail .NotFinite }
+    let size = norm1(a)
+    if !size.is_finite() { fail .Overflow }
     let (squarings, factor) = (0u64, 1.0f64)
     while size * factor > PADE_REACH[4] {
         factor *= 0.5
@@ -46,28 +46,28 @@ pub fn expm(a: Matrix) -> Matrix fails { Error } {
         even = even.add(b[2 * k], power)
     }
     odd = x.mul(odd)
-    let e = match solve(even.add(-1.0, odd), even.add(1.0, odd)) {
-        .Some(found) => found,
-        .None => fail Error.Overflow,
-    }
+    let .Some(e) = solve(even.add(-1.0, odd), even.add(1.0, odd)) else { fail .Overflow }
     for _ in 0..squarings { e = e.mul(e) }
-    if !e.is_finite() { fail Error.Overflow }
+    if !e.is_finite() { fail .Overflow }
     e
 }
 
 /// Converts a continuous model to sample time `dt`.
-pub fn System.c2d(s: System, dt: f64, method: Method) -> System fails { Error } {
-    if !s.is_continuous() { fail Error.WrongDomain }
-    if !dt.is_finite() || dt <= 0.0 { fail Error.InvalidSampleTime }
-    if method == .Tustin { tustin(s, dt)? } else { hold(s, dt)? }
+pub fn System.c2d(s: System, dt: f64, method: System.Discretization) -> System fails { Error } {
+    if !s.is_continuous() { fail .WrongDomain }
+    if !dt.is_finite() || dt <= 0.0 { fail .InvalidSampleTime }
+    match method {
+        .ZeroOrderHold => hold(s, dt)?,
+        .Tustin => tustin(s, dt)?,
+    }
 }
 
 /// Reads the discrete `A` and `B` from the exponential of `dt * [A B; 0 0]`.
-fn hold(s: System, dt: f64) -> System fails { Error } {
+priv fn hold(s: System, dt: f64) -> System fails { Error } {
     let (n, m) = (s.states(), s.inputs())
-    let reach = std.num.max(s.a.norm1() * dt, 1.0)
-    let size = s.b.norm1()
-    if !(reach.is_finite() && size.is_finite()) { fail Error.Overflow }
+    let reach = std.num.max(norm1(s.a) * dt, 1.0)
+    let size = norm1(s.b)
+    if !(reach.is_finite() && size.is_finite()) { fail .Overflow }
     // The result is linear in B. Shrinking a large B avoids squarings that would cost A accuracy.
     let shrink: f64 = 1.0
     while size * shrink * dt > reach { shrink *= 0.5 }
@@ -77,18 +77,15 @@ fn hold(s: System, dt: f64) -> System fails { Error } {
         for j in 0..n { a.data[i * n + j] = e.at(i, j) }
         for j in 0..m { b.data[i * m + j] = e.at(i, n + j) / shrink }
     }
-    computed(a, b, s.c, s.d, dt)?
+    computed(move a, move b, s.c.clone(), s.d.clone(), dt)?
 }
 
 /// Splits the scaling between B and C as Go controlsys does. Fails with `Singular` for a pole at `2 / dt`.
-fn tustin(s: System, dt: f64) -> System fails { Error } {
+priv fn tustin(s: System, dt: f64) -> System fails { Error } {
     let beta = 2.0 / dt
-    if !(2.0 * beta).is_finite() { fail Error.Overflow }
+    if !(2.0 * beta).is_finite() { fail .Overflow }
     let n = s.states()
-    let inverse = match solve(s.a.add(-beta, Matrix.identity(n)), Matrix.identity(n)) {
-        .Some(found) => found,
-        .None => fail Error.Singular,
-    }
+    let .Some(inverse) = solve(s.a.add(-beta, Matrix.identity(n)), Matrix.identity(n)) else { fail .Singular }
     let wb = inverse.mul(s.b)
     computed(
         Matrix.identity(n).add(2.0 * beta, inverse).scale(-1.0), wb.scale(-2.0),

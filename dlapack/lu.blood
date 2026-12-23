@@ -1,7 +1,7 @@
 /// LU factorization with partial pivoting, and solves with the factors.
 namespace dlapack
 
-const LU_BLOCK: u64 = 64
+priv const LU_BLOCK: u64 = 64
 
 /// Smallest magnitude whose reciprocal does not overflow.
 pub const SAFE_MIN: f64 = 2.2250738585072014e-308
@@ -81,7 +81,7 @@ pub fn dgetrf(m: u64, n: u64, mut a: [f64], lda: u64, mut ipiv: [u64]) -> bool
 }
 
 /// Applies the swaps for rows `k1..k2` to the columns right of `k2`.
-fn swap_right(n: u64, mut a: [f64], lda: u64, k1: u64, k2: u64, ipiv: [u64]) {
+priv fn swap_right(n: u64, mut a: [f64], lda: u64, k1: u64, k2: u64, ipiv: [u64]) {
     let len = a.len()
     dlaswp(n - k2, mut a[k2..len], lda, k1, k2, ipiv, .Forward)
 }

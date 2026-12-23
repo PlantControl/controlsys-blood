@@ -1,11 +1,11 @@
 namespace dlapack
 
-fn close(xs: [f64], ys: [f64], tol: f64) -> bool {
+priv fn close(xs: [f64], ys: [f64], tol: f64) -> bool {
     for i in 0..xs.len() { if !((xs[i] - ys[i]).abs() <= tol * std.num.max(1.0, ys[i].abs())) { return false } }
     xs.len() == ys.len()
 }
 
-fn random(len: u64, seed: u64) -> Vec<f64> {
+priv fn random(len: u64, seed: u64) -> Vec<f64> {
     let v = Vec.with_capacity<f64>(len)
     let x = (seed * 2654435761 + 12345) % 2147483648
     for _ in 0..len {
@@ -34,7 +34,7 @@ test "factors, pivots and solves match gonum" {
 }
 
 /// Largest entry of `P * A - L * U`, for `|A| <= 1`.
-fn lu_residual(m: u64, n: u64, move a: Vec<f64>, lu: [f64], lda: u64, ipiv: [u64]) -> f64 needs { blas.Blas } fails { blas.Error } {
+priv fn lu_residual(m: u64, n: u64, move a: Vec<f64>, lu: [f64], lda: u64, ipiv: [u64]) -> f64 needs { blas.Blas } fails { blas.Error } {
     let k = smaller(m, n)
     let l = Vec.filled(m * k, 0.0f64)
     let u = Vec.filled(k * n, 0.0f64)

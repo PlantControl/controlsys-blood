@@ -1,22 +1,22 @@
 /// Condition estimates from triangular factors.
 namespace dlapack
 
-const EPS: f64 = 2.220446049250313e-16
-const HUGE: f64 = 1.7976931348623157e308
-const ESTIMATE_LIMIT: u64 = 5
+priv const EPS: f64 = 2.220446049250313e-16
+priv const HUGE: f64 = 1.7976931348623157e308
+priv const ESTIMATE_LIMIT: u64 = 5
 
 @derive(Copy, Eq)
 pub enum Request { Done, Multiply, MultiplyTrans }
 
 /// What `dlacn2` keeps between calls: the estimate so far, and where it is in the search.
 @derive(Copy)
-pub struct Estimate { value: f64, stage: u64, column: u64, tries: u64 }
+pub struct Estimate { pub value: f64, pub stage: u64, pub column: u64, pub tries: u64 }
 
-pub fn new_estimate() -> Estimate { Estimate { value: 0.0, stage: 0, column: 0, tries: 0 } }
+pub fn Estimate.new() -> Estimate { Estimate { value: 0.0, stage: 0, column: 0, tries: 0 } }
 
 priv fn sign_of(x: f64) -> f64 { if x >= 0.0 { 1.0 } else { -1.0 } }
 
-fn unit_vector(at: u64, mut x: [f64]) {
+priv fn unit_vector(at: u64, mut x: [f64]) {
     for v in mut x { v = 0.0 }
     x[at] = 1.0
 }
@@ -169,14 +169,17 @@ priv fn growth_bound(plain: bool, forward: bool, diag: dblas.Diag, n: u64, a: [f
     if diag == .Unit { grow } else if plain { bound } else { std.num.min(grow, bound) }
 }
 
+@derive(Copy, Eq)
+pub enum ColumnNorms { Compute, Given }
+
 /// Solves `op(A) * x = s * b` for a triangular `A`, with `b` given in `x`, and returns the `s <= 1`
 /// that keeps `x` from overflowing. A singular `A` gives `s = 0` and a solution of `op(A) * x = 0`.
 ///
 /// `cnorm` holds the 1-norm of each off-diagonal column: computed here, or taken as given when
-/// `have_norms`. Differs from gonum v0.20.27, whose lower-triangular path takes its running
+/// `norms` is `.Given`. Differs from gonum v0.20.27, whose lower-triangular path takes its running
 /// maximum from the element before the largest one.
 pub fn dlatrs(
-    uplo: dblas.Uplo, trans: blas.Transpose, diag: dblas.Diag, have_norms: bool, n: u64,
+    uplo: dblas.Uplo, trans: blas.Transpose, diag: dblas.Diag, norms: ColumnNorms, n: u64,
     a: [f64], lda: u64, mut x: [f64], mut cnorm: [f64],
 ) -> f64 requires dblas.fits_matrix(n, n, lda, a.len()) && x.len() == n && cnorm.len() == n {
     if n == 0 { return 1.0 }
@@ -184,7 +187,7 @@ pub fn dlatrs(
     let big = 1.0 / small
     let plain: bool = trans is .NoTrans
     let forward = (uplo == .Lower) == plain
-    if !have_norms { column_norms(uplo, n, a, lda, mut cnorm) }
+    if norms is .Compute { column_norms(uplo, n, a, lda, mut cnorm) }
     let t = shrink_columns(uplo, n, a, lda, small, mut cnorm)
     let xmax = x[dblas.idamax(n, x, 1)].abs()
     if t == 0.0 || (t == 1.0 && growth_bound(plain, forward, diag, n, a, lda, cnorm, xmax, small) > small) {
@@ -267,7 +270,7 @@ pub fn dlatrs(
 }
 
 @derive(Copy)
-struct Solve { uplo: dblas.Uplo, trans: blas.Transpose, diag: dblas.Diag }
+priv struct Solve { uplo: dblas.Uplo, trans: blas.Transpose, diag: dblas.Diag }
 
 priv fn uses(solves: [Solve], uplo: dblas.Uplo) -> bool {
     for s in solves { if s.uplo == uplo { return true } }
@@ -283,16 +286,16 @@ priv fn reciprocal(n: u64, a: [f64], lda: u64, anorm: f64, direct: [Solve], tran
     let lower = Vec.filled(n, 0.0f64)
     if uses(direct, .Upper) { column_norms(.Upper, n, a, lda, mut upper) }
     if uses(direct, .Lower) { column_norms(.Lower, n, a, lda, mut lower) }
-    let e = new_estimate()
+    let e = Estimate.new()
     loop {
         let request = dlacn2(mut x, mut signs, mut e)
         if request == .Done { return if e.value == 0.0 { 0.0 } else { (1.0 / e.value) / anorm } }
         let scale: f64 = 1.0
         for s in if request == .Multiply { direct } else { transposed } {
             scale *= if s.uplo == .Upper {
-                dlatrs(s.uplo, s.trans, s.diag, true, n, a, lda, mut x, mut upper)
+                dlatrs(s.uplo, s.trans, s.diag, .Given, n, a, lda, mut x, mut upper)
             } else {
-                dlatrs(s.uplo, s.trans, s.diag, true, n, a, lda, mut x, mut lower)
+                dlatrs(s.uplo, s.trans, s.diag, .Given, n, a, lda, mut x, mut lower)
             }
         }
         if scale != 1.0 {

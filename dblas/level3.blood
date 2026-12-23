@@ -1,7 +1,7 @@
 /// Triangular products and symmetric rank updates.
 namespace dblas
 
-const SYRK_BLOCK: u64 = 32
+priv const SYRK_BLOCK: u64 = 32
 
 /// `b := alpha * op(a) * b` (`Left`) or `b := alpha * b * op(a)` (`Right`) for a triangular `a`.
 /// The other triangle of `a` is not read, nor its diagonal for `Unit`.
@@ -28,7 +28,7 @@ pub fn dtrmm(
 }
 
 /// `x := x * op(a)` for one row, using whichever of `a`'s rows are contiguous.
-fn multiply_row(t: View, upper: bool, diag: Diag, mut x: [f64]) {
+priv fn multiply_row(t: View, upper: bool, diag: Diag, mut x: [f64]) {
     let n = x.len()
     let ld = t.row + t.col
     for step in 0..n {
@@ -70,7 +70,7 @@ pub fn dsyr2k(
     add_product(uplo, trans, n, k, alpha, b, ldb, a, lda, mut c, ldc)
 }
 
-fn scale_triangle(uplo: Uplo, n: u64, beta: f64, mut c: [f64], ldc: u64) {
+priv fn scale_triangle(uplo: Uplo, n: u64, beta: f64, mut c: [f64], ldc: u64) {
     if beta == 1.0 { return }
     for i in 0..n {
         let (lo, hi) = if uplo == .Upper { (i, n) } else { (0u64, i + 1) }
@@ -80,7 +80,7 @@ fn scale_triangle(uplo: Uplo, n: u64, beta: f64, mut c: [f64], ldc: u64) {
 
 /// Adds `alpha * op(a) * op(b)^T` to one triangle: whole blocks go straight to `dgemm`, and
 /// diagonal blocks through a small square so the other triangle is never written.
-fn add_product(
+priv fn add_product(
     uplo: Uplo, trans: blas.Transpose, n: u64, k: u64, alpha: f64, a: [f64], lda: u64,
     b: [f64], ldb: u64, mut c: [f64], ldc: u64,
 ) {

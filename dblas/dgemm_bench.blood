@@ -1,14 +1,14 @@
 /// Compares `dgemm` with `blas.Ref` at the sizes of small control models: `blood bench -k gemm`.
 namespace dblas
 
-fn ours(mut b: std.perf.Bencher, n: u64) -> u64 {
+priv fn ours(mut b: std.perf.Bencher, n: u64) -> u64 {
     let x = Vec.filled(n * n, 1.5f64)
     let c = Vec.filled(n * n, 0.0f64)
     while b.step() { dgemm(.NoTrans, .NoTrans, n, n, n, 1.0, x, n, x, n, 0.0, mut c, n) }
     c[n * n - 1].to_bits()
 }
 
-fn reference(mut b: std.perf.Bencher, n: u64) -> u64 {
+priv fn reference(mut b: std.perf.Bencher, n: u64) -> u64 {
     let x = Vec.filled(n * n, 1.5f64)
     let c = Vec.filled(n * n, 0.0f64)
     provide { blas.Ref } {

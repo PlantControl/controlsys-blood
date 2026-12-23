@@ -1,12 +1,12 @@
 namespace example
 
-fn show(name: str, m: controlsys.Matrix) needs { std.sys.Stdio } fails { std.sys.IoError } {
+priv fn show(name: str, m: controlsys.Matrix) needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("${name}:")?
     for i in 0..m.rows { for j in 0..m.cols { std.sys.Stdio.write_out(" ${m.at(i, j)}")? } }
     std.sys.Stdio.write_out("\n")?
 }
 
-fn show_poles(name: str, poles: [controlsys.Complex]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+priv fn show_poles(name: str, poles: [controlsys.Complex]) needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("${name}:")?
     for p in poles { std.sys.Stdio.write_out(" ${p.re} ${p.im}")? }
     std.sys.Stdio.write_out("\n")?
@@ -27,7 +27,7 @@ pub fn main() needs { std.sys.Stdio } fails { controlsys.Error, std.sys.IoError 
     let plant = controlsys.System.of(a, b, states, controlsys.Matrix.zeros(4, 1), 0.0)?
     let q = controlsys.Matrix.identity(4).scale(10.0)
     let design = plant.lqr(q, controlsys.Matrix.identity(1))?
-    let closed = controlsys.feedback(plant, controlsys.System.gain(design.gain, 0.0)?, .Negative)?
+    let closed = controlsys.feedback(plant, controlsys.System.gain(design.gain.clone(), 0.0)?, .Negative)?
     let sampled = closed.c2d(0.02, .ZeroOrderHold)?
 
     show_poles("plant poles", plant.poles()?)?

@@ -1,34 +1,37 @@
+// Kernel: dgemm packs both inputs into panels and multiplies them with a 6x8 SIMD kernel, optionally on several threads.
+// Reference: blas.Ref.dgemm in Blood's own blas package
+// Test: dblas/dgemm_tests.blood#exhaustive: every shape up to MC + 1 by 2 NR + 1 is exact in all transpose pairs
 /// Pure-Blood `dgemm`: packed panels, a 6x8 SIMD kernel and optional threads. No FFI, no `Unsafe`.
 ///
 /// Like `blas.Blas.dgemm`, except that wrong dimensions trap: row-major, `beta == 0.0` overwrites, and `alpha == 0.0`
 /// reads neither input. Sums are fused and reordered, so results match `blas.Ref` to rounding.
 namespace dblas
 
-const MR: u64 = 6
-const NR: u64 = 8
-const KC: u64 = 512
-const MC: u64 = 12
-const NC: u64 = 2048
-const PAR_MIN_WORK: u64 = 1000000
-const PACK_MIN_WORK: u64 = 1000
+priv const MR: u64 = 6
+priv const NR: u64 = 8
+priv const KC: u64 = 512
+priv const MC: u64 = 12
+priv const NC: u64 = 2048
+priv const PAR_MIN_WORK: u64 = 1000000
+priv const PACK_MIN_WORK: u64 = 1000
 
 @derive(Copy)
-struct View { data: [f64], row: u64, col: u64 }
+priv struct View { data: [f64], row: u64, col: u64 }
 
 @derive(Copy)
-struct Block { jc: u64, nc: u64, pc: u64, kc: u64 }
+priv struct Block { jc: u64, nc: u64, pc: u64, kc: u64 }
 
-fn view(trans: blas.Transpose, data: [f64], ld: u64) -> View {
+priv fn view(trans: blas.Transpose, data: [f64], ld: u64) -> View {
     match trans {
         .NoTrans => View { data, row: ld, col: 1 },
         .Trans => View { data, row: 1, col: ld },
     }
 }
 
-fn round_up(x: u64, step: u64) -> u64 { (x + step - 1) / step * step }
+priv fn round_up(x: u64, step: u64) -> u64 { (x + step - 1) / step * step }
 
 @overflow(wrap)
-fn pack_a(a: View, i0: u64, mb: u64, bl: Block, mut dst: [f64]) {
+priv fn pack_a(a: View, i0: u64, mb: u64, bl: Block, mut dst: [f64]) {
     for i in 0..mb {
         let panel = i / MR * MR * bl.kc
         let r = i % MR
@@ -38,7 +41,7 @@ fn pack_a(a: View, i0: u64, mb: u64, bl: Block, mut dst: [f64]) {
 }
 
 @overflow(wrap)
-fn pack_b_sliver(b: View, j0: u64, nb: u64, bl: Block, mut dst: [f64]) {
+priv fn pack_b_sliver(b: View, j0: u64, nb: u64, bl: Block, mut dst: [f64]) {
     if b.col == 1 && nb == NR {
         for p in 0..bl.kc {
             let from = (bl.pc + p) * b.row + j0
@@ -55,7 +58,7 @@ fn pack_b_sliver(b: View, j0: u64, nb: u64, bl: Block, mut dst: [f64]) {
 
 /// `c[r * ldc + j] += alpha * sum_p ap[p * MR + r] * bp[p * NR + j]` for a full `MR x NR` tile.
 @inline(never) @overflow(wrap)
-fn kernel(kc: u64, alpha: f64, ap: [f64], bp: [f64], mut c: [f64], ldc: u64) {
+priv fn kernel(kc: u64, alpha: f64, ap: [f64], bp: [f64], mut c: [f64], ldc: u64) {
     let zero = std.simd.f64x4.splat(0.0)
     let s00 = zero
     let s01 = zero
@@ -104,14 +107,14 @@ fn kernel(kc: u64, alpha: f64, ap: [f64], bp: [f64], mut c: [f64], ldc: u64) {
 }
 
 @inline(always) @overflow(wrap)
-fn add_row(al: simd<f64, 4>, lo: simd<f64, 4>, hi: simd<f64, 4>, mut c: [f64], at: u64) {
+priv fn add_row(al: simd<f64, 4>, lo: simd<f64, 4>, hi: simd<f64, 4>, mut c: [f64], at: u64) {
     std.simd.f64x4.store_slice(std.simd.f64x4.fma(al, lo, std.simd.f64x4.load_slice(c, at)), mut c, at)
     std.simd.f64x4.store_slice(std.simd.f64x4.fma(al, hi, std.simd.f64x4.load_slice(c, at + 4)), mut c, at + 4)
 }
 
 /// Adds one packed block's product into `c`, whose first row is row `i0` of the full matrix.
 @overflow(wrap)
-fn update_rows(a: View, i0: u64, mb: u64, bl: Block, alpha: f64, pb: [f64], mut c: [f64], ldc: u64) {
+priv fn update_rows(a: View, i0: u64, mb: u64, bl: Block, alpha: f64, pb: [f64], mut c: [f64], ldc: u64) {
     let pa = Vec.filled(round_up(mb, MR) * bl.kc, 0.0f64)
     pack_a(a, i0, mb, bl, mut pa)
     let j: u64 = 0
@@ -138,12 +141,12 @@ fn update_rows(a: View, i0: u64, mb: u64, bl: Block, alpha: f64, pb: [f64], mut 
     }
 }
 
-fn scale_rows(rows: u64, n: u64, beta: f64, mut c: [f64], ldc: u64) {
+priv fn scale_rows(rows: u64, n: u64, beta: f64, mut c: [f64], ldc: u64) {
     if beta == 1.0 { return }
     for i in 0..rows { scale_row(beta, mut c[i * ldc..i * ldc + n]) }
 }
 
-fn scale_row(beta: f64, mut row: [f64]) {
+priv fn scale_row(beta: f64, mut row: [f64]) {
     if beta == 0.0 {
         for x in mut row { x = 0.0 }
     } else {
@@ -152,7 +155,7 @@ fn scale_row(beta: f64, mut row: [f64]) {
 }
 
 /// Whether every matrix of a product fits its buffer.
-fn gemm_fits(
+priv fn gemm_fits(
     trans_a: blas.Transpose, trans_b: blas.Transpose, m: u64, n: u64, k: u64,
     a_len: u64, lda: u64, b_len: u64, ldb: u64, c_len: u64, ldc: u64,
 ) -> bool {
@@ -163,7 +166,7 @@ fn gemm_fits(
 
 /// Unpacked `c += alpha * op(a) * op(b)`, for products too small to repay packing.
 @overflow(wrap)
-fn small(a: View, b: View, m: u64, n: u64, k: u64, alpha: f64, mut c: [f64], ldc: u64) {
+priv fn small(a: View, b: View, m: u64, n: u64, k: u64, alpha: f64, mut c: [f64], ldc: u64) {
     let al = std.simd.f64x4.splat(alpha)
     for i in 0..m {
         let j: u64 = 0

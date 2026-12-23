@@ -1,7 +1,7 @@
 /// QR factorization, and forming and applying its orthogonal factor.
 namespace dlapack
 
-const QR_BLOCK: u64 = 32
+priv const QR_BLOCK: u64 = 32
 
 /// Unblocked `A = Q * R` in place. `R` is left on and above the diagonal, and the reflectors that
 /// make up `Q` below it and in `tau`.
@@ -57,7 +57,7 @@ pub fn dorg2r(m: u64, n: u64, k: u64, mut a: [f64], lda: u64, tau: [f64])
 pub fn dorgqr(m: u64, n: u64, k: u64, mut a: [f64], lda: u64, tau: [f64])
     requires m >= n && n >= k && dblas.fits_matrix(m, n, lda, a.len()) && tau.len() == k { form_q(m, n, k, mut a, lda, tau, QR_BLOCK) }
 
-fn form_q(m: u64, n: u64, k: u64, mut a: [f64], lda: u64, tau: [f64], nb: u64) {
+priv fn form_q(m: u64, n: u64, k: u64, mut a: [f64], lda: u64, tau: [f64], nb: u64) {
     let len = a.len()
     let v = Vec.filled(m * k, 0.0f64)
     unpack_columns(m, k, a, lda, mut v, k)
@@ -88,7 +88,7 @@ pub fn dormqr(side: dblas.Side, trans: blas.Transpose, m: u64, n: u64, k: u64, a
     apply_q(side, trans, m, n, k, a, lda, tau, mut c, ldc, QR_BLOCK)
 }
 
-fn apply_q(
+priv fn apply_q(
     side: dblas.Side, trans: blas.Transpose, m: u64, n: u64, k: u64, a: [f64], lda: u64,
     tau: [f64], mut c: [f64], ldc: u64, nb: u64,
 ) {

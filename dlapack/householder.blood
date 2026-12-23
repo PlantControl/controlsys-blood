@@ -40,7 +40,7 @@ pub fn dlarfg(n: u64, alpha: f64, mut x: [f64], incx: u64) -> (f64, f64)
 }
 
 /// `size` with the sign opposite to that of `x`.
-fn opposite(x: f64, size: f64) -> f64 { -size.copysign(x) }
+priv fn opposite(x: f64, size: f64) -> f64 { -size.copysign(x) }
 
 /// Applies one reflector to the `m x n` matrix `c`: `H * c` for `Left`, `c * H` for `Right`.
 /// `work` needs `n` elements for `Left` and `m` for `Right`.
@@ -94,7 +94,7 @@ pub fn dlarfb(
 
 /// Copies the reflectors a QR factorization left below the diagonal of the `m x k` matrix `a` into
 /// `v`, writing out their ones and zeros.
-fn unpack_columns(m: u64, k: u64, a: [f64], lda: u64, mut v: [f64], ldv: u64) {
+priv fn unpack_columns(m: u64, k: u64, a: [f64], lda: u64, mut v: [f64], ldv: u64) {
     for i in 0..m {
         for j in 0..k { v[i * ldv + j] = if i > j { a[i * lda + j] } else if i == j { 1.0 } else { 0.0 } }
     }
