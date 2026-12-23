@@ -1,0 +1,70 @@
+/// Matrices held to twice the usual precision, for residuals that nearly cancel.
+namespace controlsys
+
+/// The unevaluated sum `hi + lo`.
+priv struct Wide { hi: Matrix, lo: Matrix }
+
+priv fn wide(m: Matrix) -> Wide { Wide { hi: m.clone(), lo: Matrix.zeros(m.rows, m.cols) } }
+
+/// The sum of two numbers and its rounding error.
+@inline
+priv fn exact_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b
+    let v = s - a
+    (s, (a - (s - v)) + (b - v))
+}
+
+/// Splits a number into two of half the digits.
+@inline
+priv fn halves(a: f64) -> (f64, f64) {
+    let c = 134217729.0 * a
+    let top = c - (c - a)
+    (top, a - top)
+}
+
+/// `a * b`, with an error of about the square of `EPS`.
+priv fn wide_mul(a: Wide, b: Wide) -> Wide requires a.hi.cols == b.hi.rows {
+    let (n, m, inner) = (a.hi.rows, b.hi.cols, a.hi.cols)
+    let out = wide(Matrix.zeros(n, m))
+    for i in 0..n {
+        for k in 0..inner {
+            let (x, small) = (a.hi.data[i * inner + k], a.lo.data[i * inner + k])
+            if x == 0.0 && small == 0.0 { continue }
+            let (x1, x2) = halves(x)
+            for j in 0..m {
+                let y = b.hi.data[k * m + j]
+                let (y1, y2) = halves(y)
+                let p = x * y
+                let lost = ((x1 * y1 - p) + x1 * y2 + x2 * y1) + x2 * y2
+                let (s, e) = exact_sum(out.hi.data[i * m + j], p)
+                out.hi.data[i * m + j] = s
+                out.lo.data[i * m + j] += e + (lost + (x * b.lo.data[k * m + j] + small * y))
+            }
+        }
+    }
+    regroup(mut out)
+    out
+}
+
+/// Moves what `hi` can hold out of `lo`.
+priv fn regroup(mut w: Wide) {
+    for i in 0..w.hi.data.len() {
+        let (s, e) = exact_sum(w.hi.data[i], w.lo.data[i])
+        w.hi.data[i] = s
+        w.lo.data[i] = e
+    }
+}
+
+/// `a + by * b`, for `by` a power of two or its negative.
+priv fn wide_add(a: Wide, by: f64, b: Wide) -> Wide {
+    let out = Wide { hi: a.hi.clone(), lo: a.lo.clone() }
+    for i in 0..a.hi.data.len() {
+        let (s, e) = exact_sum(a.hi.data[i], by * b.hi.data[i])
+        out.hi.data[i] = s
+        out.lo.data[i] += e + by * b.lo.data[i]
+    }
+    regroup(mut out)
+    out
+}
+
+priv fn wide_transpose(a: Wide) -> Wide { Wide { hi: a.hi.transpose(), lo: a.lo.transpose() } }

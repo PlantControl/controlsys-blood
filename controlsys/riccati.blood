@@ -1,14 +1,18 @@
-/// The continuous Riccati equation and LQR design.
+/// Riccati equations and LQR design.
 namespace controlsys
 
-/// A Riccati solution `x`, the gain `R^-1 B^T X`, the poles of `A - B * gain`, and the estimated
-/// relative error of `x` and `gain`, whichever is larger.
+/// A Riccati solution `x`, the gain of `u = -gain * x` that goes with it, the poles of `A - B * gain`, and the
+/// estimated relative error of `x` and `gain`, whichever is larger. The error is judged with
+/// states and inputs scaled to alike sizes, so that small entries of a badly scaled problem count too.
 pub struct Riccati { pub x: Matrix, pub gain: Matrix, pub poles: Vec<dblas.Complex>, pub error: f64 }
 
-/// The input weight scaled to a unit diagonal, `R = D^-1 S D^-1`, with `S = U^T U`.
+/// The equation to solve. The cost of a state and input is `x^T Q x + 2 x^T S u + u^T R u`.
+priv struct Regulator { time: Time, a: Matrix, b: Matrix, q: Matrix, r: Matrix, s: Matrix }
+
+/// A positive definite weight scaled to a unit diagonal, `R = D^-1 S D^-1`, with `S = U^T U`.
 priv struct Weight { d: Vec<f64>, u: Matrix, condition: f64 }
 
-fn Weight.of(r: Matrix) -> Weight fails { Error } {
+priv fn Weight.of(r: Matrix) -> Weight fails { Error } {
     let n = r.rows
     let d = Vec.filled(n, 0.0f64)
     for i in 0..n {
@@ -25,7 +29,7 @@ fn Weight.of(r: Matrix) -> Weight fails { Error } {
 }
 
 /// `R^-1 * m`.
-fn Weight.solve(w: Weight, m: Matrix) -> Matrix {
+priv fn Weight.solve(w: Weight, m: Matrix) -> Matrix {
     let x = m.clone()
     for i in 0..m.rows { for j in 0..m.cols { x.data[i * m.cols + j] *= w.d[i] } }
     dlapack.dpotrs(.Upper, m.rows, m.cols, w.u.data, ld(w.u), mut x.data, ld(m))
@@ -33,56 +37,196 @@ fn Weight.solve(w: Weight, m: Matrix) -> Matrix {
     x
 }
 
-/// Finds the stabilizing solution of `A^T X + X A - X B R^-1 B^T X + Q = 0`, for symmetric `Q` and
-/// symmetric positive definite `R`.
+/// Finds the stabilizing solution of `A^T X + X A - (X B + S) R^-1 (B^T X + S^T) + Q = 0`, for symmetric `Q`,
+/// symmetric positive definite `R`, and `S` the cross weight, zero if left out.
 ///
-/// Far shorter than Go controlsys: it takes the stable subspace of the Hamiltonian matrix, corrects
-/// it by Newton steps, and estimates the error from the residual. It refuses with `Inaccurate` some
-/// hard problems the Go version solves.
-pub fn care(a: Matrix, b: Matrix, q: Matrix, r: Matrix) -> Riccati fails { Error } {
-    let n = a.rows
-    if a.cols != n || b.rows != n || q.rows != n || q.cols != n || r.rows != b.cols || r.cols != b.cols {
+/// Takes the stable subspace of a pencil that needs no inverse of `R`, corrects it by Newton steps, and
+/// estimates the error from the residual. Answers above `ACCURACY` are refused with `Inaccurate`.
+pub fn care(a: Matrix, b: Matrix, q: Matrix, r: Matrix, cross: Option<Matrix> = .None) -> Riccati fails { Error } {
+    riccati(a, b, q, r, cross, .Continuous)?
+}
+
+/// The same for `A^T X A - X - (A^T X B + S) (R + B^T X B)^-1 (B^T X A + S^T) + Q = 0`. `A` may be singular.
+pub fn dare(a: Matrix, b: Matrix, q: Matrix, r: Matrix, cross: Option<Matrix> = .None) -> Riccati fails { Error } {
+    riccati(a, b, q, r, cross, .Discrete)?
+}
+
+priv fn riccati(a: Matrix, b: Matrix, q: Matrix, r: Matrix, cross: Option<Matrix>, time: Time) -> Riccati fails { Error } {
+    let (n, m) = (a.rows, b.cols)
+    let s = match cross {
+        .Some(v) => v.clone(),
+        .None => Matrix.zeros(n, m),
+    }
+    if a.cols != n || b.rows != n || q.rows != n || q.cols != n || r.rows != m || r.cols != m || s.rows != n || s.cols != m {
         fail .DimensionMismatch
     }
     if n == 0 { fail .NoStates }
+    if !(a.is_finite() && b.is_finite() && q.is_finite() && r.is_finite() && s.is_finite()) { fail .NotFinite }
     if !is_symmetric(q) || !is_symmetric(r) { fail .NotSymmetric }
-    let weight = Weight.of(r)?
-    let to_gain = weight.solve(b.transpose())
-    let g = symmetric_part(b.mul(to_gain))
-    let at = a.transpose()
-    if !g.is_finite() { fail .Overflow }
-
-    let x = if total(q) == 0.0 && rightmost(eigenvalues(a)?) < 0.0 { Matrix.zeros(n, n) } else { stable_subspace(a, g, q)? }
-    let estimate = std.f64.INFINITY
-    let gain = to_gain.mul(x)
-    for _ in 0..NEWTON_STEPS {
-        // The Newton step solves a Lyapunov equation in the closed loop, which also says how far a
-        // residual can move the solution.
-        let l = factor(at.add(-1.0, x.mul(g)), .Continuous)?
-        let .Some(growth) = magnification(l) else { fail .NoStabilizingSolution }
-        let .Some(step) = unapply(l, riccati_residual(at, g, q, x), .NoTrans) else { fail .NoStabilizingSolution }
-        let next = symmetric_part(x.add(-1.0, step))
-        if !next.is_finite() { fail .NoStabilizingSolution }
-        let residual = total(riccati_residual(at, g, q, next)) + riccati_rounding(at, b, to_gain, weight.condition, q, next)
-        let error = growth * residual
-        let next_gain = to_gain.mul(next)
-        let gain_rounding = total(abs(to_gain).mul(abs(next))) * weight.condition * (n + 2 * b.cols + 4).to_f64() * EPS
-        let found = std.num.max(relative(error, total(next)), relative(norm1(to_gain) * error + gain_rounding, total(next_gain)))
-        if !(found < estimate) { break }
-        estimate = found
-        x = next
-        gain = next_gain
+    let _ = Weight.of(r)?
+    let given = Regulator { time, a: a.clone(), b: b.clone(), q: symmetric_part(q), r: symmetric_part(r), s }
+    // Balancing helps badly scaled problems, but can hide the small numbers of others.
+    try { given.solved(balance(given))? } catch {
+        Error.Inaccurate { .. } => given.solved(Vec.filled(n, 1.0f64))?,
+        Error.NoStabilizingSolution => given.solved(Vec.filled(n, 1.0f64))?,
+        e => fail e,
     }
-    let closed = a.add(-1.0, b.mul(gain))
-    let poles = eigenvalues(closed)?
-    // Rounding splits a double eigenvalue on the axis by about the square root of EPS.
-    let doubt = if estimate <= ACCURACY { 0.0 } else { 10.0 * EPS.sqrt() * (norm1(a) + (norm1(g) * norm1(q)).sqrt()) }
-    if !(rightmost(poles) < -doubt) { fail .NoStabilizingSolution }
-    if !(estimate <= ACCURACY) { fail .Inaccurate { estimate } }
-    Riccati { x, gain, poles, error: estimate }
 }
 
-priv const NEWTON_STEPS: u64 = 4
+/// The nearest power of two, by which scaling is exact.
+priv fn power(v: f64) -> f64 { if v > 0.0 && v.is_finite() { v.log2().round().exp2() } else { 1.0 } }
+
+priv fn sided(left: [f64], m: Matrix, right: [f64]) -> Matrix {
+    let out = m.clone()
+    for i in 0..m.rows { for j in 0..m.cols { out.data[i * m.cols + j] *= left[i] * right[j] } }
+    out
+}
+
+/// Scales for the states that make each one's row and column of the Hamiltonian matrix alike in size.
+priv fn balance(p: Regulator) -> Vec<f64> {
+    let n = p.a.rows
+    let t = Vec.filled(n, 1.0f64)
+    let input = [1.0 / p.r.at(j, j).sqrt() for j in 0..p.r.rows]
+    let g = sided(Vec.filled(n, 1.0f64), p.b, input)
+    let g = abs(g).mul(abs(g).transpose())
+    // The cost may be scaled as a whole, which trades G for Q.
+    let (gn, qn) = (norm1(g), norm1(p.q))
+    let cost = if gn > 0.0 && qn > 0.0 { qn.sqrt() / gn.sqrt() } else { 1.0 }
+    for _ in 0..BALANCE_ROUNDS {
+        let changed = false
+        for i in 0..n {
+            let (column, row) = (0.0f64, 0.0f64)
+            for j in 0..n {
+                if j == i { continue }
+                column += (p.a.at(j, i).abs() / t[j] + p.q.at(j, i).abs() * t[j] / cost) * t[i]
+                row += (p.a.at(i, j).abs() * t[j] + g.at(i, j) / t[j] * cost) / t[i]
+            }
+            column += p.q.at(i, i).abs() * t[i] * t[i] / cost
+            row += g.at(i, i) / (t[i] * t[i]) * cost
+            let by = power((row / column).sqrt())
+            if column > 0.0 && row > 0.0 && by != 1.0 && (t[i] * by).is_finite() && t[i] * by > 0.0 {
+                t[i] *= by
+                changed = true
+            }
+        }
+        if !changed { break }
+    }
+    t
+}
+
+priv const BALANCE_ROUNDS: u64 = 20
+
+/// Solves with states `x = t * x'`, and the inputs and the cost scaled to go with them, all by powers of two.
+priv fn Regulator.solved(p: Regulator, t: [f64]) -> Riccati fails { Error } {
+    let (n, m) = (p.a.rows, p.b.cols)
+    let back = [1.0 / v for v in t]
+    let input = [power(1.0 / p.r.at(j, j).sqrt()) for j in 0..m]
+    let (b, q) = (sided(back, p.b, input), sided(t, p.q, t))
+    let (bn, qn) = (norm1(b), norm1(q))
+    // X is cost * X' with this cost, which makes the terms of the equation alike in size.
+    let half = if bn > 0.0 && qn > 0.0 { power((qn.sqrt() / bn).sqrt()) } else { 1.0 }
+    let (cost, drive) = (half * half, [v * half for v in input])
+    let scaled = Regulator {
+        time: p.time, a: sided(back, p.a, t), b: b.scale(half), q: q.scale(1.0 / cost),
+        r: sided(input, p.r, input), s: sided(t, p.s, input).scale(1.0 / half),
+    }
+    if !(scaled.a.is_finite() && scaled.b.is_finite() && scaled.q.is_finite() && scaled.r.is_finite() && scaled.s.is_finite()) { fail .Overflow }
+    let found = scaled.answer()?
+    let (x, gain) = (sided(back, found.x, back).scale(cost), sided(drive, found.gain, back))
+    if !x.is_finite() || !gain.is_finite() { fail .Overflow }
+    Riccati { x, gain, poles: found.poles.clone(), error: found.error }
+}
+
+/// What the solution `x` gives: the gain with a bound on its rounding, the closed loop, the residual of the equation
+/// with a bound on its rounding, and how far a change of `x` can move the gain.
+priv struct Judged { gain: Matrix, gain_rounding: f64, closed: Matrix, residual: Matrix, rounding: f64, to_gain: f64 }
+
+/// Writes the residual with the closed loop. It is then least at the exact gain, so that errors in the gain
+/// count only by their square. All of it nearly cancels, so it is worked out in twice the precision.
+priv fn Regulator.judge(p: Regulator, x: Matrix) -> Judged fails { Error } {
+    let (bt, n, m, discrete) = (p.b.transpose(), p.a.rows, p.b.cols, p.time is .Discrete)
+    let xb = x.mul(p.b)
+    let (whole, reach) = if discrete { (p.r.add(1.0, symmetric_part(bt.mul(xb))), xb.transpose().mul(p.a)) } else { (p.r.clone(), xb.transpose()) }
+    if !whole.is_finite() || !reach.is_finite() { fail .NoStabilizingSolution }
+    let weight = try { Weight.of(whole)? } catch { Error.NotPositiveDefinite => fail Error.NoStabilizingSolution, e => fail e }
+    let gain = weight.solve(reach.add(1.0, p.s.transpose()))
+    let wa = wide(p.a)
+    let wb = wide(p.b)
+    let wx = wide(x)
+    let ws = wide(p.s)
+    let wr = wide(p.r)
+    let xb_wide = wide_transpose(wide_mul(wx, wb))
+    let closed = wide_add(wa, -1.0, wide_mul(wb, wide(gain)))
+    let gain_rounding: f64 = 0.0
+    for _ in 0..2 {
+        // The gain is right when S^T + B^T X (A - B K) = R K, or without the closed loop in continuous time.
+        let pulled = wide_add(wide_transpose(ws), 1.0, if discrete { wide_mul(xb_wide, closed) } else { wide_transpose(wide_mul(wx, wb)) })
+        let step = weight.solve(wide_add(pulled, -1.0, wide_mul(wr, wide(gain))).hi)
+        gain = gain.add(1.0, step)
+        closed = wide_add(wa, -1.0, wide_mul(wb, wide(gain)))
+        gain_rounding = EPS * total(gain) + m.to_f64() * EPS * weight.condition * total(step)
+    }
+    let k = wide(gain)
+    let crossed = wide_mul(ws, k)
+    let paid = wide_add(wide(p.q), 1.0, wide_mul(wide_mul(wide_transpose(k), wr), k))
+    paid = wide_add(wide_add(paid, -1.0, crossed), -1.0, wide_transpose(crossed))
+    let part = wide_mul(wide_transpose(closed), wx)
+    let left = if discrete { wide_add(wide_mul(part, closed), -1.0, wx) } else { wide_add(part, 1.0, wide_transpose(part)) }
+    let residual = wide_add(left, 1.0, paid)
+
+    let (size, ka) = (abs(x), abs(gain))
+    let loose = abs(p.a).add(1.0, abs(p.b).mul(ka))
+    let carried = loose.transpose().mul(size)
+    let moved = if discrete { total(carried.mul(loose)) + total(size) } else { 2.0 * total(carried) }
+    let terms = moved + total(p.q) + total(ka.transpose().mul(abs(p.r)).mul(ka)) + 2.0 * total(abs(p.s).mul(ka))
+    let steps = (2 * n + 2 * m + 8).to_f64() * EPS
+    Judged {
+        gain, gain_rounding, closed: closed.hi.clone(), residual: residual.hi.clone(),
+        rounding: steps * steps * terms + norm1(whole) * gain_rounding * gain_rounding,
+        to_gain: norm1(weight.solve(bt)) * (if discrete { norm1(closed.hi) } else { 1.0 }),
+    }
+}
+
+priv const NEWTON_STEPS: u64 = 6
+
+priv fn Regulator.answer(p: Regulator) -> Riccati fails { Error } {
+    let n = p.a.rows
+    let idle = total(p.q) == 0.0 && total(p.s) == 0.0 && p.edge(eigenvalues(p.a)?) < 0.0
+    let x = if idle { Matrix.zeros(n, n) } else { p.stable_subspace()? }
+    let (now, best, estimate) = (p.judge(x)?, x.clone(), std.f64.INFINITY)
+    let next = x.clone()
+    for step_number in 0..NEWTON_STEPS {
+        let then = p.judge(next)?
+        // The Newton step solves a Lyapunov equation in the closed loop, which also says how far a
+        // residual can move the solution. The step itself is the error of `next`, but for its square.
+        let l = factor(then.closed.transpose(), p.time)?
+        let .Some(step) = unapply(l, then.residual, .NoTrans) else { fail .NoStabilizingSolution }
+        let .Some(growth) = magnification(l) else { fail .NoStabilizingSolution }
+        let error = 2.0 * total(step) + growth * then.rounding
+        let found = std.num.max(relative(error, total(next)), relative(then.to_gain * error + then.gain_rounding, total(then.gain)))
+        if step_number > 0 && !(found < estimate) { break }
+        let enough = found < 4.0 * EPS || found > 0.5 * estimate
+        best = next.clone()
+        estimate = found
+        now = move then
+        next = symmetric_part(next.add(-1.0, step))
+        if enough || !next.is_finite() { break }
+    }
+    let poles = eigenvalues(now.closed)?
+    // Rounding splits a double eigenvalue on the boundary by about the square root of EPS.
+    let size = if p.time is .Discrete { std.num.max(1.0, norm1(now.closed)) } else { norm1(p.a) + norm1(p.b) * norm1(p.q).sqrt() }
+    let doubt = if estimate <= ACCURACY { 0.0 } else { 10.0 * EPS.sqrt() * size }
+    if !(p.edge(poles) < -doubt) { fail .NoStabilizingSolution }
+    if !(estimate <= ACCURACY) { fail .Inaccurate { estimate } }
+    Riccati { x: best, gain: now.gain.clone(), poles, error: estimate }
+}
+
+/// How far the worst of the poles is beyond the stability boundary, or below zero if all are inside.
+priv fn Regulator.edge(p: Regulator, poles: [dblas.Complex]) -> f64 {
+    let edge = -std.f64.INFINITY
+    for v in poles { edge = std.num.max(edge, if p.time is .Discrete { v.abs() - 1.0 } else { v.re }) }
+    edge
+}
 
 /// The largest real part.
 priv fn rightmost(poles: [dblas.Complex]) -> f64 {
@@ -91,50 +235,104 @@ priv fn rightmost(poles: [dblas.Complex]) -> f64 {
     edge
 }
 
-priv fn riccati_residual(at: Matrix, g: Matrix, q: Matrix, x: Matrix) -> Matrix {
-    let half = at.mul(x)
-    half.add(1.0, half.transpose()).add(-1.0, x.mul(g).mul(x)).add(1.0, q)
-}
-
-/// A bound on the summed rounding in the residual, with that of forming `G`.
-priv fn riccati_rounding(at: Matrix, b: Matrix, to_gain: Matrix, condition: f64, q: Matrix, x: Matrix) -> f64 {
-    let size = abs(x)
-    let linear = 2.0 * total(abs(at).mul(size)) + total(q)
-    let quadratic = total(size.mul(abs(b)).mul(abs(to_gain)).mul(size))
-    let steps = (2 * x.rows + 2 * b.cols + 6).to_f64()
-    steps * EPS * (linear + condition * quadratic)
-}
-
-/// Reads `X = U2 * U1^-1` from a basis `[U1; U2]` of the stable subspace of `[A -G; -Q -A^T]`.
-priv fn stable_subspace(a: Matrix, g: Matrix, q: Matrix) -> Matrix fails { Error } {
-    let n = a.rows
-    // Solving for X / size with this size makes the two off-diagonal blocks equally large.
-    let (gn, qn) = (norm1(g), norm1(q))
-    let size: f64 = 1.0
-    if gn > 0.0 && qn > 0.0 { size = qn.sqrt() / gn.sqrt() }
-    let h = blocks(a, g.scale(-size), q.scale(-1.0 / size), a.transpose().scale(-1.0))
-    if !h.is_finite() { fail .Overflow }
-    let z = Matrix.zeros(2 * n, 2 * n)
-    let (wr, wi) = (Vec.filled(2 * n, 0.0f64), Vec.filled(2 * n, 0.0f64))
+/// Reads `X = U2 * U1^-1` from a basis `[U1; U2]` of the states and costates that die out. They obey a pencil
+/// with a row for the inputs, which an orthogonal matrix takes away without inverting `R`.
+priv fn Regulator.stable_subspace(p: Regulator) -> Matrix fails { Error } {
+    let (n, m) = (p.a.rows, p.b.cols)
+    let (one, none) = (Matrix.identity(n), Matrix.zeros(n, n))
+    let (at, st, bt) = (p.a.transpose(), p.s.transpose(), p.b.transpose())
+    let discrete = p.time is .Discrete
+    let top = if discrete { blocks(p.a, none, p.q.scale(-1.0), one) } else { blocks(p.a, none, p.q.scale(-1.0), at.scale(-1.0)) }
+    let left = stacked(top, if discrete { beside(st, Matrix.zeros(m, n)) } else { beside(st, bt) })
+    let right = if discrete { stacked(diagonal(one, at), beside(Matrix.zeros(m, n), bt.scale(-1.0))) } else { stacked(Matrix.identity(2 * n), Matrix.zeros(m, 2 * n)) }
+    let rows = 2 * n + m
+    let (w, tau) = (Matrix.zeros(rows, rows), Vec.filled(m, 0.0f64))
+    put(mut w, 0, 0, stacked(stacked(p.b, p.s.scale(-1.0)), p.r))
+    if m > 0 {
+        dlapack.dgeqrf(rows, m, mut w.data, rows, mut tau)
+        dlapack.dorgqr(rows, rows, m, mut w.data, rows, tau)
+    } else { w = Matrix.identity(rows) }
+    let free = part(w, 0, m, rows, 2 * n).transpose()
+    let (h, e, k) = (free.mul(left), free.mul(right), 2 * n)
+    if !h.is_finite() || !e.is_finite() { fail .Overflow }
+    let (ar, ai, beta) = (Vec.filled(k, 0.0f64), Vec.filled(k, 0.0f64), Vec.filled(k, 0.0f64))
     // An imperfect ordering is left to the error estimate, which judges the result.
-    let split = dlapack.dgees(.Compute, 2 * n, mut h.data, 2 * n, mut wr, mut wi, mut z.data, 2 * n, { (re: f64, _im: f64) -> bool => re < 0.0 })
+    let (f, split) = if discrete {
+        dlapack.dgges(.Omit, .Compute, k, h.data, k, e.data, k, mut ar, mut ai, mut beta, { (x: f64, y: f64, d: f64) -> bool => std.f64.hypot(x, y) < d.abs() })
+    } else {
+        dlapack.dgges(.Omit, .Compute, k, h.data, k, e.data, k, mut ar, mut ai, mut beta, { (x: f64, _y: f64, d: f64) -> bool => x < 0.0 && d > 0.0 })
+    }
     if split.outcome == .NotConverged { fail .NotConverged }
     if split.selected != n { fail .NoStabilizingSolution }
     let (u1, u2) = (Matrix.zeros(n, n), Matrix.zeros(n, n))
     for i in 0..n {
         for j in 0..n {
-            u1.data[i * n + j] = z.at(j, i)
-            u2.data[i * n + j] = z.at(n + j, i)
+            u1.data[i * n + j] = f.z[j * k + i]
+            u2.data[i * n + j] = f.z[(n + j) * k + i]
         }
     }
     let .Some(x) = solve(u1, u2) else { fail .NoStabilizingSolution }
-    symmetric_part(x.scale(size))
+    symmetric_part(x)
 }
 
-/// Designs the state feedback `u = -gain * x` that minimizes the integral of `x^T Q x + u^T R u`
-/// for a continuous model without delays. `Q` must be positive semidefinite, which is not checked.
-pub fn System.lqr(s: System, q: Matrix, r: Matrix) -> Riccati fails { Error } {
-    if !s.is_continuous() { fail .WrongDomain }
+/// Designs the state feedback `u = -gain * x` that minimizes the integral of `x^T Q x + 2 x^T S u + u^T R u`,
+/// or for a discrete model the sum, where `S` is `cross`. For models without delays. `Q` must be positive
+/// semidefinite, which is not checked. Go controlsys `Lqr` and `Dlqr`.
+pub fn System.lqr(s: System, q: Matrix, r: Matrix, cross: Option<Matrix> = .None) -> Riccati fails { Error } {
     if s.has_delay() { fail .DelayUnsupported }
-    care(s.a, s.b, q, r)?
+    riccati(s.a, s.b, q, r, cross, if s.is_continuous() { .Continuous } else { .Discrete })?
+}
+
+/// `lqr` with an integrator of `r - y` for each output `y`, whose states follow those of the model, so that a
+/// constant `r` is tracked without error. `Q` weighs all of them. Go controlsys `Lqi`.
+pub fn System.lqi(s: System, q: Matrix, r: Matrix, cross: Option<Matrix> = .None) -> Riccati fails { Error } {
+    if s.has_delay() { fail .DelayUnsupported }
+    if s.states() == 0 { fail .NoStates }
+    let (n, p) = (s.states(), s.outputs())
+    let rate = if s.is_continuous() { 1.0f64 } else { s.dt }
+    let kept = if s.is_continuous() { Matrix.zeros(p, p) } else { Matrix.identity(p) }
+    let a = blocks(s.a, Matrix.zeros(n, p), s.c.scale(-rate), kept)
+    riccati(a, stacked(s.b, s.d.scale(-rate)), q, r, cross, if s.is_continuous() { .Continuous } else { .Discrete })?
+}
+
+/// Designs a controller for sample time `dt` that minimizes the cost `lqr` gives the continuous model `s`, between
+/// the samples too, with the input held. The gain is for the model `c2d` gives with a zero-order hold. Go
+/// controlsys `Lqrd`.
+pub fn System.lqrd(s: System, dt: f64, q: Matrix, r: Matrix, cross: Option<Matrix> = .None) -> Riccati fails { Error } {
+    let (n, m) = (s.states(), s.inputs())
+    if s.has_delay() { fail .DelayUnsupported }
+    check_continuous(s, dt)?
+    let c = match cross {
+        .Some(v) => v.clone(),
+        .None => Matrix.zeros(n, m),
+    }
+    if q.rows != n || q.cols != n || r.rows != m || r.cols != m || c.rows != n || c.cols != m { fail .DimensionMismatch }
+    if !is_symmetric(q) || !is_symmetric(r) { fail .NotSymmetric }
+    let all = blocks(s.a, s.b, Matrix.zeros(m, n), Matrix.zeros(m, m)).scale(dt)
+    let (move_all, w) = sampled_cost(all, blocks(q, c, c.transpose(), r).scale(dt))?
+    riccati(
+        part(move_all, 0, 0, n, n), part(move_all, 0, n, n, m), part(w, 0, 0, n, n), part(w, n, n, m, m),
+        .Some(part(w, 0, n, n, m)), .Discrete,
+    )?
+}
+
+/// `e^M`, and the integral of `e^(M^T t) W e^(M t)` from 0 to 1. Van Loan's method over a short step, which is then
+/// doubled, so that nothing grows only to cancel.
+priv fn sampled_cost(m: Matrix, w: Matrix) -> (Matrix, Matrix) fails { Error } {
+    let (n, size) = (m.rows, norm1(m))
+    if !size.is_finite() || !w.is_finite() { fail .Overflow }
+    let (doublings, step) = (0u64, 1.0f64)
+    while size * step > 0.5 {
+        step *= 0.5
+        doublings += 1
+    }
+    let e = expm(blocks(m.transpose().scale(-step), w.scale(step), Matrix.zeros(n, n), m.scale(step)))?
+    let over = part(e, n, n, n, n)
+    let sum = symmetric_part(over.transpose().mul(part(e, 0, n, n, n)))
+    for _ in 0..doublings {
+        sum = symmetric_part(sum.add(1.0, over.transpose().mul(sum).mul(over)))
+        over = over.mul(over)
+    }
+    if !sum.is_finite() || !over.is_finite() { fail .Overflow }
+    (over, sum)
 }

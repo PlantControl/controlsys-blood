@@ -7,7 +7,7 @@ with the BLAS and LAPACK routines it needs written in pure Blood.
 |---|---|
 | `dblas` | BLAS routines missing from Blood's `blas` package, and a fast `dgemm` |
 | `dlapack` | LAPACK routines ported from gonum |
-| `controlsys` | State-space models with named signals, connections, block diagrams, exact delays and their Pade and Thiran approximations, poles, DC gain, frequency and time response, step metrics, conversion between continuous and discrete time, minimal and balanced reduction, transmission zeros, damping, H2 and H-infinity norms, gain, phase and disk margins, bandwidth, output covariance, Lyapunov equations, Gramians, LQR and pole placement |
+| `controlsys` | State-space models with named signals, connections, block diagrams, exact delays and their Pade and Thiran approximations, poles, DC gain, frequency and time response, step metrics, conversion between continuous and discrete time, minimal and balanced reduction, transmission zeros, damping, H2 and H-infinity norms, gain, phase and disk margins, bandwidth, output covariance, Lyapunov equations, Gramians, Riccati equations, LQR in both time domains with integral action, and pole placement |
 | `example` | LQR for a cart with an inverted pendulum |
 
 ```sh
@@ -20,8 +20,8 @@ Check the example against Go controlsys (needs access to that repository):
 blood run example | (cd oracle && go run ./example)
 ```
 
-LQR here is much shorter than in Go. It checks each answer and fails with a typed error rather than return one it
-cannot vouch for, so it refuses some badly scaled or nearly unstabilizable problems that the Go version solves.
+The Riccati solvers are much shorter than in Go. They check each answer in twice the usual precision and fail with a
+typed error rather than return one they cannot vouch for.
 
 The goal is parity with Go controlsys. `System` holds exact delays at its inputs, at its outputs, between them and
 inside it, and every connection keeps them exact. Stability, LQR, Gramians, `c2d` and `d2c` refuse

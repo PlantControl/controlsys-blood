@@ -281,7 +281,6 @@ test "LQR refuses problems with no stabilizing solution and bad weights" {
     assert (try { let _ = integrator()?.lqr(one, matrix(1, 1, [-1.0]))?; false } catch { e => e == Error.NotPositiveDefinite })
     assert (try { let _ = care(swing, eye, eye, matrix(2, 2, [1.0, 1.0, 1.0, 1.0]))?; false } catch { e => e == Error.NotPositiveDefinite })
     assert (try { let _ = care(swing, eye, matrix(2, 2, [1.0, 1.0, 0.0, 1.0]), eye)?; false } catch { e => e == Error.NotSymmetric })
-    assert (try { let _ = scalar(0.5, 1.0, 1.0, 0.0, 0.1)?.lqr(one, one)?; false } catch { e => e == Error.WrongDomain })
     assert (try { let _ = integrator()?.lqr(eye, one)?; false } catch { e => e == Error.DimensionMismatch })
 }
 
@@ -314,9 +313,9 @@ test "LQR does not depend on the units of the inputs" {
     assert (found.gain.at(1, 1) / (want * 1e-5) - 1.0).abs() < 1e-13
 }
 
-test "LQR refuses an answer it cannot vouch for as an unstable mode slips out of reach" {
+test "LQR stays right, or refuses, as an unstable mode slips out of reach" {
     let (c, s) = (0.8f64, 0.6f64)
-    let (reach, kept, inaccurate) = (1.0f64, 0u64, 0u64)
+    let (reach, kept) = (1.0f64, 0u64)
     for _ in 0..12 {
         reach *= 0.1
         // Two separate scalar problems, with a = 1 and -1, b = reach and 1, seen in rotated states.
@@ -330,9 +329,8 @@ test "LQR refuses an answer it cannot vouch for as an unstable mode slips out of
             assert (along / want - 1.0).abs() <= found.error + 10.0 * EPS / reach
             kept += 1
         } catch { e => {
-            if e is .Inaccurate { .. } { inaccurate += 1 } else { assert e == Error.NoStabilizingSolution }
+            assert e is .Inaccurate { .. } || e == Error.NoStabilizingSolution
         } }
     }
-    assert kept >= 2
-    assert inaccurate >= 1
+    assert kept >= 6
 }

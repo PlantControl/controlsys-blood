@@ -1,0 +1,91 @@
+namespace controlsys
+
+test "regulators with cross weights match Go controlsys in both time domains" {
+    for t in regulated_fixtures() {
+        let s = System.of(matrix(t.n, t.n, t.a), matrix(t.n, t.m, t.b), matrix(t.p, t.n, t.c), matrix(t.p, t.m, t.d), if t.kind == 3 { 0.0 } else { t.dt })?
+        let size = if t.kind == 2 { t.n + t.p } else { t.n }
+        let (q, r, cross) = (matrix(size, size, t.q), matrix(t.m, t.m, t.r), matrix(size, t.m, t.s))
+        let found = if t.kind == 2 { s.lqi(q, r, .Some(cross))? } else if t.kind == 3 { s.lqrd(t.dt, q, r, .Some(cross))? } else { s.lqr(q, r, .Some(cross))? }
+        assert off(found.x, t.x) <= 1e-9
+        assert off(found.gain, t.gain) <= 1e-9
+        for p in found.poles { assert if t.dt > 0.0 { p.abs() < 1.0 } else { p.re < 0.0 } }
+    }
+}
+
+test "discrete LQR is exact on scalar problems over a wide range, or says it is not" {
+    let solved: u64 = 0
+    for a in [-1e3f64, -0.9, 0.0, 1e-3, 1.0, 1.1, 1e3] {
+        for b in [1e-3f64, 1.0, 1e4] {
+            for q in [1e-6f64, 1.0, 1e8] {
+                for r in [1e-6f64, 1.0, 1e5] {
+                    // b^2 x^2 + (r - a^2 r - b^2 q) x - q r = 0, by the form of the root that does not cancel.
+                    let (g, h) = (b * b / r, 1.0 - a * a - b * b * q / r)
+                    let root = std.f64.hypot(h, 2.0 * (g * q).sqrt())
+                    let want = if h > 0.0 { 2.0 * q / (h + root) } else { (root - h) / (2.0 * g) }
+                    try {
+                        let found = dare(matrix(1, 1, [a]), matrix(1, 1, [b]), matrix(1, 1, [q]), matrix(1, 1, [r]))?
+                        assert (found.x.at(0, 0) / want - 1.0).abs() <= std.num.max(found.error, 1e-13)
+                        solved += 1
+                    } catch { e => { assert e is .Inaccurate { .. } || e == Error.NoStabilizingSolution } }
+                }
+            }
+        }
+    }
+    assert solved >= 180
+}
+
+test "a discrete model that forgets its state in two steps is solved" {
+    // A is nilpotent, so no inverse of it can be used. X = Q + A^T X A - ..., with B out of reach of the cost.
+    let (a, b) = (matrix(2, 2, [0.0, 1.0, 0.0, 0.0]), matrix(2, 1, [1.0, 0.0]))
+    let found = dare(a, b, Matrix.identity(2), matrix(1, 1, [1.0]))?
+    // x11 = 1, and x22 = 1 + x11 - x11^2 / (1 + x11).
+    assert off(found.x, [1.0, 0.0, 0.0, 1.5]) <= 1e-14
+    assert off(found.gain, [0.0, 0.5]) <= 1e-14
+}
+
+test "the cost between samples is exact for fast, slow and growing states" {
+    for a in [-1e4f64, -1.0, 1e-9, 3.0] {
+        let (over, sum) = sampled_cost(matrix(1, 1, [a]), matrix(1, 1, [1.0]))?
+        assert (over.at(0, 0) - a.exp()).abs() <= 1e-13 * std.num.max(a.exp(), 1e-300)
+        assert (sum.at(0, 0) / ((2.0 * a).expm1() / (2.0 * a)) - 1.0).abs() <= 1e-13
+    }
+}
+
+test "a sampled integrator weighs its state between samples" {
+    // With dt = 1: x+ = x + u, and cost x^2 + x u + (1/3 + 1) u^2 over each step.
+    let one = matrix(1, 1, [1.0])
+    let found = integrator()?.lqrd(1.0, one, one)?
+    let want = dare(one, one, one, matrix(1, 1, [4.0 / 3.0]), .Some(matrix(1, 1, [0.5])))?
+    assert off(found.gain, want.gain.data) <= 1e-14
+    let x = found.x.at(0, 0)
+    assert (1.0 - (x + 0.5) * (x + 0.5) / (x + 4.0 / 3.0)).abs() <= 1e-14
+}
+
+test "integral action removes the steady error, and needs a path without a zero at rest" {
+    let s = scalar(-1.0, 2.0, 1.0, 0.0, 0.0)?
+    let found = s.lqi(Matrix.identity(2), matrix(1, 1, [1.0]))?
+    // The integrator state is that of r - y, so its gain is negative: u rises while y is short of r.
+    assert found.gain.at(0, 1) < 0.0
+    assert found.gain.at(0, 1) + 1.0 <= 1e-13
+    let blocked = System.of(matrix(1, 1, [-1.0]), matrix(1, 1, [1.0]), matrix(1, 1, [1.0]), matrix(1, 1, [-1.0]), 0.0)?
+    assert (try { let _ = blocked.lqi(Matrix.identity(2), matrix(1, 1, [1.0]))?; false } catch { e => e == Error.NoStabilizingSolution })
+}
+
+test "discrete LQR refuses problems with no stabilizing solution and bad sizes" {
+    let (one, zero) = (matrix(1, 1, [1.0]), matrix(1, 1, [0.0]))
+    assert (try { let _ = dare(matrix(1, 1, [2.0]), zero, one, one)?; false } catch { e => e == Error.NoStabilizingSolution })
+    assert (try { let _ = dare(one, one, zero, one)?; false } catch { e => e == Error.NoStabilizingSolution })
+    assert (try { let _ = dare(one, one, one, one, .Some(Matrix.zeros(2, 1)))?; false } catch { e => e == Error.DimensionMismatch })
+    assert (try { let _ = scalar(0.5, 1.0, 1.0, 0.0, 0.1)?.lqrd(0.1, one, one)?; false } catch { e => e == Error.WrongDomain })
+    // The cheapest way to rest an unstable state doubles its distance from 1: 2 becomes 1/2.
+    assert (dare(matrix(1, 1, [2.0]), one, zero, one)?.poles[0].re - 0.5).abs() <= 1e-14
+}
+
+test "wide products keep what ordinary ones lose" {
+    // (1 + e)(1 - e) - 1 = -e^2, and 1e16 + 1 - 1e16 = 1.
+    let e = (-30.0f64).exp2()
+    let product = wide_mul(wide(matrix(1, 1, [1.0 + e])), wide(matrix(1, 1, [1.0 - e])))
+    assert wide_add(product, -1.0, wide(matrix(1, 1, [1.0]))).hi.at(0, 0) == -e * e
+    let row = wide_mul(wide(matrix(1, 3, [1e16, 1.0, -1e16])), wide(matrix(3, 1, [1.0, 1.0, 1.0])))
+    assert row.hi.at(0, 0) == 1.0
+}
