@@ -97,3 +97,28 @@ test "designs from measured responses are those from the model" {
     assert (held.controller.p - 10.0f64.sqrt()).abs() <= 1e-3
     assert (try { let _ = fall.tune_pid(.P, .Some(3.0))?; false } catch { e => e == Error.Unattainable })
 }
+
+test "PD and PID controllers without a filter are tuned for plants with delays inside" {
+    // A lag whose output comes back after a while, as with recycled material.
+    let back = System.gain(matrix_of(0.4), 0.0)?
+    back.set_input_delay([2.0])?
+    let first = scalar(-1.0, 1.0, 1.0, 0.0, 0.0)?
+    first.set_input_delay([0.3])?
+    let plant = series(feedback(first, back, .Positive)?, scalar(-2.0, 2.0, 1.0, 0.0, 0.0)?)?
+    for kind in [PidKind.PD, PidKind.PID] {
+        let places: Vec<Option<f64>> = [.None, .Some(2.0)]
+        for w in places {
+            let k = plant.pidtune(kind, w)?
+            assert k.filter == 0.0 && (k.d > 0.0 || w is .None)
+            let m = tuned_loop(k, plant)?
+            assert m.stable && m.phase.len() > 0
+            for c in m.phase {
+                let l = plant.frequency_response([c.frequency])?.at(0, 0, 0).mul(pid_at(k, c.frequency))
+                assert (l.abs() - 1.0).abs() <= 1e-6 && c.margin.abs() >= 40.0
+            }
+            if w is .Some(v) { assert (m.phase[0].frequency / v - 1.0).abs() <= 1e-9 }
+        }
+        let best = plant.tune_pid(kind, .Some(2.0), .Some(60.0))?
+        assert best.margins.stable && best.controller.d > 0.0
+    }
+}

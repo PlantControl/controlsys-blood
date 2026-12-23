@@ -283,3 +283,6 @@
 {"version":1,"task_id":"FCQB5D","kind":"done","at":"2026-12-23T15:27:53.315108Z","text":"Wave.sampled, System.show_delayed_signals; 364 tests pass"}
 {"version":1,"task_id":"VJU6C3","kind":"done","at":"2026-12-23T15:27:53.332833Z","text":"assemble keeps delays of parts exact; 364 tests pass"}
 {"version":1,"task_id":"XMVCWO","kind":"done","at":"2026-12-23T15:27:53.349742Z","text":"check_settled covers internal delays; 364 tests pass"}
+{"version":1,"task_id":"KG4O4C","kind":"created","at":"2026-12-23T15:45:57.486712Z"}
+{"version":1,"task_id":"KG4O4C","kind":"claim","at":"2026-12-23T15:45:57.524768Z","agent":"coordinator@main"}
+{"version":1,"task_id":"KG4O4C","kind":"done","at":"2026-12-23T15:47:37.464484Z","agent":"coordinator@main","text":"pid_loop takes unfiltered derivative with internal delays; Improper if input reaches output without a state; 366 tests pass; 3 planted bugs caught"}

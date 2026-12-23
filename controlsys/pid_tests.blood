@@ -56,3 +56,40 @@ test "a loop with a derivative without a filter is the plant's derivative" {
     let through = System.gain(matrix_of(1.0), 0.0)?
     assert (try { let _ = pid_loop(k, through)?; false } catch { e => e == Error.Improper })
 }
+
+/// The loop of an unfiltered controller against the product of the responses.
+priv fn loop_gap(plant: System) -> f64 fails { Error } {
+    let (k, worst) = (Pid { p: 2.0, i: 0.7, d: 0.4 }, 0.0f64)
+    for w in [0.3f64, 1.7, 9.0] {
+        let (got, h) = (pid_loop(k, plant)?.frequency_response([w])?.at(0, 0, 0), plant.frequency_response([w])?.at(0, 0, 0))
+        let want = h.mul(pid_at(k, w))
+        worst = std.num.max(worst, got.sub(want).abs() / (1.0 + want.abs()))
+    }
+    worst
+}
+
+test "an unfiltered derivative is exact on plants with delays inside" {
+    let lag = System.of(matrix(2, 2, [0.0, 1.0, -2.0, -3.0]), matrix(2, 1, [0.0, 1.0]), matrix(1, 2, [1.0, 0.5]), matrix_of(0.0), 0.0)?
+    let (early, late, back) = (lag.clone(), lag.clone(), System.gain(matrix_of(0.6), 0.0)?)
+    early.set_input_delay([0.8])?
+    late.set_output_delay([0.8])?
+    back.set_input_delay([0.5])?
+    // The output of the first loop is made of states, that of the second is a delayed signal, and of the third several.
+    let loops = [feedback(early, back, .Negative)?, feedback(late, back, .Negative)?, parallel(feedback(late, back, .Negative)?, early)?]
+    for plant in loops {
+        assert plant.has_internal_delay() && loop_gap(plant)? <= 1e-13
+        let outside = plant.clone()
+        outside.set_input_delay([0.3])?
+        outside.set_output_delay([0.2])?
+        assert loop_gap(outside)? <= 1e-13
+    }
+    // A signal that passes two delays in turn, and goes around the second.
+    let h = System.of(
+        matrix_of(-1.0), matrix(1, 3, [1.0, 0.2, 0.3]), matrix(3, 1, [0.5, 1.0, 0.7]),
+        matrix(3, 3, [0.0, 0.0, 0.9, 0.0, 0.0, 0.0, 0.0, 0.8, 0.4]), 0.0,
+    )?
+    assert loop_gap(System.from_delay_model(h, [0.6, 1.1])?)? <= 1e-13
+    // Its input reaches the output through both delays, so the derivative would need that of the input.
+    let through = System.of(h.a.clone(), h.b.clone(), h.c.clone(), h.d.add(1.0, matrix(3, 3, [0.0, 0.0, 0.0, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0])), 0.0)?
+    assert (try { let _ = pid_loop(Pid { p: 1.0, i: 0.0, d: 1.0 }, System.from_delay_model(through, [0.6, 1.1])?)?; false } catch { e => e == Error.Improper })
+}

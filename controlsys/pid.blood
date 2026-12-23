@@ -144,14 +144,43 @@ priv fn pid_at(k: Pid, w: f64) -> dblas.Complex {
 }
 
 /// The loop of a single-loop plant after the controller. A derivative without a filter is taken into the plant, which must
-/// then be strictly proper.
+/// then be strictly proper, whatever the delays inside it.
 priv fn pid_loop(k: Pid, plant: System) -> System fails { Error } {
     if k.dt > 0.0 || k.d == 0.0 || k.filter > 0.0 { return series(k.system()?, plant)? }
-    if plant.has_internal_delay() { fail .DelayUnsupported }
-    if norm1(plant.d) != 0.0 { fail .Improper }
-    let ideal = System.of(plant.a.clone(), plant.b.clone(), stacked(plant.c, plant.c.mul(plant.a)), stacked(plant.d, plant.c.mul(plant.b)), 0.0)?
+    let ideal = with_slope(plant)?
     let after = Pid { d: 0.0, ..k }.system()?
     let mixed = System.of(after.a.clone(), beside(after.b, Matrix.zeros(after.states(), 1)), after.c.clone(), beside(after.d, matrix_from(1, 1, [k.d])), 0.0)?
     let both = series(ideal, mixed)?
     delayed(both, Delays { input: plant.total_delay()?.data.clone(), ..no_delays(1, 1) })
+}
+
+/// The output of a continuous model without the delays outside it, and the derivative of that output. The derivative of
+/// a delayed signal is the delayed derivative, which needs a delay more for each signal that reaches the output without
+/// passing a state. `Improper` if the input itself does.
+priv fn with_slope(s: System) -> System fails { Error } {
+    let v = s.internal.clone()
+    let (n, p, q) = (s.states(), s.outputs(), v.tau.len())
+    if total(s.d) != 0.0 { fail .Improper }
+    let direct: Vec<u64> = [k for k in 0..q if total(chosen_columns(v.above, [k])) != 0.0]
+    let at: u64 = 0
+    while at < direct.len() {
+        for k in 0..q { if v.corner.at(direct[at], k) != 0.0 && !contains(direct, k) { direct.push(k) } }
+        at += 1
+    }
+    let r = direct.len()
+    if total(chosen_rows(v.left, direct)) != 0.0 { fail .Improper }
+    let (b, late) = (beside(s.b, v.b), chosen_rows(v.c, direct))
+    let h = System.of(
+        s.a.clone(),
+        beside(b, Matrix.zeros(n, r)),
+        stacked(stacked(s.c, s.c.mul(s.a)), stacked(v.c, late.mul(s.a))),
+        stacked(
+            blocks(beside(s.d, v.above), Matrix.zeros(p, r), s.c.mul(b), chosen_columns(v.above, direct)),
+            blocks(beside(v.left, v.corner), Matrix.zeros(q, r), late.mul(b), chosen_columns(chosen_rows(v.corner, direct), direct)),
+        ),
+        0.0,
+    )?
+    let tau = v.tau.clone()
+    for k in direct { tau.push(v.tau[k]) }
+    closed(Looped { h, tau })?
 }
