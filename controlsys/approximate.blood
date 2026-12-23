@@ -1,0 +1,141 @@
+/// Models of finite order in place of delays.
+namespace controlsys
+
+/// The highest order of a Pade approximation, as in MATLAB.
+pub const PADE_ORDERS: u64 = 10
+/// The order `absorb_delay` uses for a continuous model.
+pub const PADE_ORDER: u64 = 5
+/// The most states that may stand for the delays on one side of a model.
+priv const DELAY_STATES: u64 = 10000
+
+/// What passes a signal on in place of a delay.
+@derive(Copy, std.Eq)
+priv enum Line {
+    /// The delay itself.
+    Exact,
+    Pade { order: u64 },
+    /// One state for each sample of delay.
+    Shift,
+}
+
+/// The Pade approximation of a delay of `tau`: a continuous model that passes every frequency at gain 1.
+/// Go controlsys `PadeDelay`, with states that stay well scaled at every order.
+pub fn pade_delay(tau: f64, order: u64) -> System fails { Error } {
+    if !tau.is_finite() { fail .NotFinite }
+    if tau < 0.0 { fail .NegativeDelay }
+    if order == 0 || order > PADE_ORDERS { fail .InvalidOrder }
+    if tau == 0.0 { return System.gain(Matrix.identity(1), 0.0)? }
+    // The signal inside the delay as a sum of Legendre polynomials over its length. What enters differs from
+    // the sum at the entry, and what leaves differs from it by the same amount at the exit, up to sign. That
+    // keeps the energy, and gives the Pade approximation. The states are balanced.
+    let (a, b, c) = (Matrix.zeros(order, order), Matrix.zeros(order, 1), Matrix.zeros(1, order))
+    let direct = alternating(order)
+    for i in 0..order {
+        let size = std.f64.sqrt((2 * i + 1).to_f64() / tau)
+        b.data[i] = size * (alternating(i) - direct)
+        c.data[i] = size * (1.0 - direct * alternating(i))
+        for j in 0..order {
+            let slope = if i > j && (i - j) % 2 == 1 { 2.0f64 } else { 0.0 }
+            let each = std.f64.sqrt(((2 * i + 1) * (2 * j + 1)).to_f64()) / tau
+            a.data[i * order + j] = each * (slope - 1.0 + direct * alternating(j))
+        }
+    }
+    computed(move a, move b, move c, Matrix { rows: 1, cols: 1, data: [direct] }, 0.0)?
+}
+
+/// `(-1)^k`.
+priv fn alternating(k: u64) -> f64 { if k % 2 == 0 { 1.0 } else { -1.0 } }
+
+/// The Thiran filter for a delay of `tau` at sample time `dt`: a discrete model that passes every
+/// frequency at gain 1. Exact if the delay is a whole number of samples. Go controlsys `ThiranDelay`.
+pub fn thiran_delay(tau: f64, dt: f64) -> System fails { Error } {
+    if !tau.is_finite() || !dt.is_finite() { fail .NotFinite }
+    if tau < 0.0 { fail .NegativeDelay }
+    if dt <= 0.0 { fail .InvalidSampleTime }
+    let samples = tau / dt
+    if !(samples <= DELAY_STATES.to_f64()) { fail .TooManyStates }
+    if (samples - samples.round()).abs() <= SAMPLE_ROUNDING + 4.0 * EPS * samples { return shift(samples.round().to_u64(), dt)? }
+    let n = samples.ceil().to_u64()
+    let order = n.to_f64()
+    let den: Vec<f64> = [1.0]
+    for k in 1..=n {
+        let at = k.to_f64()
+        den.push(-den[k - 1] * ((order - at + 1.0) / at) * ((samples - order + at - 1.0) / (samples + at)))
+    }
+    // The numerator is the denominator backwards.
+    let (s, direct) = (shift(n, dt)?, den[n])
+    for k in 0..n {
+        s.a.data[k] = -den[k + 1]
+        s.c.data[k] = den[n - 1 - k] - direct * den[k + 1]
+    }
+    s.d.data[0] = direct
+    s
+}
+
+/// A delay of `count` samples.
+priv fn shift(count: u64, dt: f64) -> System fails { Error } {
+    if count == 0 { return System.gain(Matrix.identity(1), dt)? }
+    let (a, b, c) = (Matrix.zeros(count, count), Matrix.zeros(count, 1), Matrix.zeros(1, count))
+    for i in 1..count { a.data[i * count + i - 1] = 1.0 }
+    b.data[0] = 1.0
+    c.data[count - 1] = 1.0
+    System.of(move a, move b, move c, Matrix.zeros(1, 1), dt)?
+}
+
+/// One model for each delay, side by side.
+priv fn line_states(delays: [f64], dt: f64, line: Line) -> System fails { Error } {
+    let states: f64 = 0.0
+    for t in delays { states += t }
+    if line == .Shift && !(states <= DELAY_STATES.to_f64()) { fail .TooManyStates }
+    let all = System.gain(Matrix.zeros(0, 0), dt)?
+    for t in delays {
+        let one = match line {
+            .Pade { order } => pade_delay(t, order)?,
+            .Shift => shift(t.round().to_u64(), dt)?,
+            .Exact => fail .DelayUnsupported,
+        }
+        all = side_by_side(all, one)?
+    }
+    all
+}
+
+/// Every delay of a continuous model replaced by its Pade approximation. An approximation: gains and phases
+/// drift from the exact ones at frequencies beyond about `order` over the delay. Go controlsys `Pade`.
+pub fn System.pade(s: System, order: u64) -> System fails { Error } {
+    if order == 0 || order > PADE_ORDERS { fail .InvalidOrder }
+    if !s.is_continuous() { fail .WrongDomain }
+    without_delay(s, [.All], .Pade { order })?
+}
+
+/// Which delays `absorb_delay` takes.
+@derive(Copy, std.Eq, std.Show)
+pub enum DelayPart { Input, Output, Path, Internal, All }
+
+/// The model with some of its delays turned into states. That is exact for a discrete model, which gets one
+/// state for each sample. A continuous one gets Pade approximations of order `PADE_ORDER`; use `pade` to
+/// choose the order. The other delays stay. Go controlsys `AbsorbDelay`.
+pub fn System.absorb_delay(s: System, parts: [DelayPart]) -> System fails { Error } {
+    without_delay(s, parts, if s.is_continuous() { .Pade { order: PADE_ORDER } } else { .Shift })?
+}
+
+priv fn without_delay(s: System, parts: [DelayPart], line: Line) -> System fails { Error } {
+    let (taken, rest) = (s.clone(), s.delays.clone())
+    taken.delays = no_delays(s.outputs(), s.inputs())
+    if takes_part(parts, .Input) { std.mem.swap(mut taken.delays.input, mut rest.input) }
+    if takes_part(parts, .Output) { std.mem.swap(mut taken.delays.output, mut rest.output) }
+    if takes_part(parts, .Path) { std.mem.swap(mut taken.delays.path, mut rest.path) }
+    let l = pulled_as(taken, line)?
+    if takes_part(parts, .Internal) && !l.tau.is_empty() {
+        let (q, bank) = (l.tau.len(), line_states(l.tau, s.dt, line)?)
+        l = star(Looped { h: l.h.clone(), tau: [] }, Looped { h: move bank, tau: [] }, q, q)?
+    }
+    let out = closed(l)?
+    out.delays = move rest
+    out.names = Names { input: s.input_names(), output: s.output_names(), state: whole_states(s, out) }
+    out
+}
+
+priv fn takes_part(parts: [DelayPart], one: DelayPart) -> bool {
+    for p in parts { if p == one || p == .All { return true } }
+    false
+}

@@ -1,0 +1,74 @@
+namespace controlsys
+
+test "models with their delays absorbed match Go controlsys" {
+    for t in response_fixtures() {
+        let (s, k) = (dressed(t, false)?, dressed(t, true)?)
+        let closed_loop = feedback(s, k, .Negative)?
+        let (all, some) = (closed_loop.absorb_delay([.All])?, s.absorb_delay([.Input, .Path])?)
+        assert !all.has_delay() && some.output_delay() == s.output_delay() && some.input_delay() == [0.0, 0.0]
+        // Go splits path delays into others, and the approximation of a sum is not the product of approximations.
+        if !s.is_continuous() || total(s.path_delay()) == 0.0 {
+            assert off(flat(all.frequency_response(t.omega)?.values), t.absorbed) <= 1e-12
+            assert off(flat(some.frequency_response(t.omega)?.values), t.partly) <= 1e-12
+        }
+        if s.is_continuous() {
+            assert differ(closed_loop.pade(10)?, closed_loop, t.omega)? <= 1e-3
+        } else {
+            assert differ(all, closed_loop, t.omega)? <= 1e-12
+            assert differ(some, s, t.omega)? <= 1e-13
+        }
+    }
+    for t in thiran_fixtures() { assert off(flat(thiran_delay(t.tau, t.dt)?.frequency_response(t.omega)?.values), t.response) <= 1e-13 }
+}
+
+test "a Pade approximation passes every frequency at gain 1, and the phase of the delay at low ones" {
+    let omega: Vec<f64> = [0.0, 0.1, 1.0, 5.0, 40.0, 1000.0]
+    for order in 1..=10 {
+        let s = pade_delay(2.0, order)?
+        assert s.states() == order && s.is_stable()?
+        for z in s.frequency_response(omega)?.values { assert (std.f64.hypot(z.re, z.im) - 1.0).abs() <= 1e-13 }
+        // The error in phase is near x^(2n+1) (n!)^2 / ((2n)! (2n+1)!), at x = w tau.
+        let bound: f64 = 2.0
+        for k in 1..=order { bound *= 4.0 * k.to_f64() / ((2 * k * (2 * k + 1)).to_f64() * (2 * (2 * k - 1)).to_f64()) }
+        let z = s.frequency_response([1.0])?.values[0]
+        let (sin, cos) = std.f64.sin_cos(2.0)
+        assert std.f64.hypot(z.re - cos, z.im + sin) <= 1.2 * bound + 1e-14
+    }
+    // (12 - 6 s + s^2) / (12 + 6 s + s^2) for a delay of 1.
+    let z = pade_delay(1.0, 2)?.frequency_response([2.0])?.values[0]
+    let scale = 8.0f64 * 8.0 + 144.0
+    assert (z.re - (64.0 - 144.0) / scale).abs() <= 1e-15 && (z.im + 192.0 / scale).abs() <= 1e-15
+}
+
+test "absorbing whole samples leaves the discrete response exact" {
+    let s = delay_model(2, 0.4, [2.0, 0.0], [1.0, 3.0], [0.0, 1.0, 4.0, 0.0])?
+    let d = System.of(s.a.scale(0.1), s.b.clone(), s.c.clone(), s.d.clone(), 0.5)?
+    d.delays = s.delays.clone()
+    let looped = feedback(d, System.gain(Matrix.identity(2).scale(0.05), 0.5)?, .Negative)?
+    for m in [d.clone(), looped.clone()] {
+        let free = m.absorb_delay([.All])?
+        assert !free.has_delay()
+        let (x, y) = (m.step(.Every { dt: 0.5, count: 40 })?, free.step(.Every { dt: 0.5, count: 40 })?)
+        for k in 0..40 { for i in 0..2 { for j in 0..2 { assert (x.at(k, i, j) - y.at(k, i, j)).abs() <= 1e-13 } } }
+    }
+    looped.set_input_delay([1.0, 2.0])?
+    let outer = looped.absorb_delay([.Internal])?
+    assert outer.input_delay() == [1.0, 2.0] && !outer.has_internal_delay()
+    let inner = looped.absorb_delay([.Input])?
+    assert inner.has_internal_delay() && inner.input_delay() == [0.0, 0.0]
+    for m in [outer, inner] { assert differ(m, looped, [0.0, 0.5, 2.0, 6.0])? <= 1e-13 }
+}
+
+test "delay approximations refuse what they cannot stand for" {
+    assert (try { let _ = pade_delay(1.0, 11)?; false } catch { e => e == Error.InvalidOrder })
+    assert (try { let _ = pade_delay(1.0, 0)?; false } catch { e => e == Error.InvalidOrder })
+    assert (try { let _ = pade_delay(-1.0, 2)?; false } catch { e => e == Error.NegativeDelay })
+    assert (try { let _ = pade_delay(1e-310, 2)?; false } catch { e => e == Error.Overflow })
+    assert (try { let _ = scalar(0.5, 1.0, 1.0, 0.0, 0.1)?.pade(3)?; false } catch { e => e == Error.WrongDomain })
+    assert (try { let _ = thiran_delay(1.0, 0.0)?; false } catch { e => e == Error.InvalidSampleTime })
+    assert (try { let _ = thiran_delay(1e9, 0.1)?; false } catch { e => e == Error.TooManyStates })
+    let s = scalar(0.5, 1.0, 1.0, 0.0, 0.1)?
+    s.set_input_delay([1e6])?
+    assert (try { let _ = s.absorb_delay([.All])?; false } catch { e => e == Error.TooManyStates })
+    assert pade_delay(0.0, 3)?.states() == 0 && thiran_delay(0.3, 0.1)?.a.data == shift(3, 0.1)?.a.data
+}

@@ -138,8 +138,9 @@ priv fn skip(a: u64, gap: u64, c: u64) -> Matrix {
     m
 }
 
-/// Passes each signal on after its own delay.
-priv fn delay_line(delays: [f64], dt: f64) -> Looped fails { Error } {
+/// Passes each signal on after its own delay, or what `line` puts in place of a delay.
+priv fn delay_line(delays: [f64], dt: f64, line: Line) -> Looped fails { Error } {
+    if line != .Exact { return Looped { h: line_states(delays, dt, line)?, tau: [] } }
     let k = delays.len()
     let tau = [t for t in delays if t != 0.0]
     let d = Matrix.zeros(k + tau.len(), k + tau.len())
@@ -197,23 +198,26 @@ priv fn same_shape(path: Matrix, j: u64, k: u64) -> bool {
 
 /// `s` with every delay, inside or outside, in the loop. Path delays that no input and output delays
 /// can stand for need one copy of the model for each group of inputs, or of outputs if those are fewer.
-priv fn pulled(s: System) -> Looped fails { Error } {
+priv fn pulled(s: System) -> Looped fails { Error } { pulled_as(s, .Exact)? }
+
+/// `pulled`, but with `line` in place of the delays outside.
+priv fn pulled_as(s: System, line: Line) -> Looped fails { Error } {
     if !has_outer_delay(s) { return opened(s)? }
     let (inputs, outputs) = (path_groups(s.delays.path), path_groups(s.delays.path.transpose()))
-    if outputs.len() >= inputs.len() { return pulled_by_input(s, inputs)? }
-    let l = pulled_by_input(transposed(s)?, outputs)?
+    if outputs.len() >= inputs.len() { return pulled_by_input(s, inputs, line)? }
+    let l = pulled_by_input(transposed(s)?, outputs, line)?
     Looped { h: transposed(l.h)?, tau: l.tau.clone() }
 }
 
-priv fn pulled_by_input(s: System, groups: [Vec<u64>]) -> Looped fails { Error } {
+priv fn pulled_by_input(s: System, groups: [Vec<u64>], line: Line) -> Looped fails { Error } {
     let p = s.outputs()
     let open = opened(s)?
     let all: Option<Looped> = .None
     for g in groups {
         let (pick, before, after) = group_delays(s, g)
-        let enter = dress(Matrix.identity(g.len()), delay_line(before, s.dt)?, pick)?
+        let enter = dress(Matrix.identity(g.len()), delay_line(before, s.dt, line)?, pick)?
         let copy = dress(Matrix.identity(p), open, pick.transpose())?
-        let part = chain(chain(enter, copy)?, delay_line(after, s.dt)?)?
+        let part = chain(chain(enter, copy)?, delay_line(after, s.dt, line)?)?
         all = match all {
             .Some(rest) => .Some(sum(rest, part)?),
             .None => .Some(part),
