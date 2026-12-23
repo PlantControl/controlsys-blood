@@ -1,0 +1,89 @@
+namespace controlsys
+
+/// How far apart two sets of angles are, whatever their order and up to whole turns.
+priv fn angles_off(got: [f64], want: [f64]) -> f64 {
+    if got.len() != want.len() { return std.f64.INFINITY }
+    if got.is_empty() { return 0.0 }
+    worst_match(on_circle(got), on_circle(want), 1.0)
+}
+
+priv fn on_circle(angles: [f64]) -> Vec<dblas.Complex> { [at(std.f64.cos(x), std.f64.sin(x)) for x in angles] }
+
+test "Nyquist counts and root loci match Go controlsys" {
+    for t in curve_fixtures() {
+        let bare = System.of(matrix(t.n, t.n, t.a), matrix(t.n, 1, t.b), matrix(1, t.n, t.c), matrix_of(t.d), t.dt)?
+        let s = bare.clone()
+        s.set_input_delay([t.delay])?
+        let q = s.nyquist(t.omega)?
+        assert off(flat(q.curve.values), t.curve) <= 1e-9
+        assert (q.encirclements, q.open_unstable, q.closed_unstable) == (t.encirclements, t.open, t.closed)
+
+        let l = bare.root_locus(t.gains)?
+        for k in 0..t.gains.len() {
+            let now = [b[k] for b in l.branches]
+            let want = [at(t.poles[2 * (k * t.n + i)], t.poles[2 * (k * t.n + i) + 1]) for i in 0..t.n]
+            assert worst_match(now, want, 1.0) <= 1e-9
+        }
+        assert l.breaks.len() == t.breaks.len()
+        for i in 0..t.breaks.len() { assert (l.breaks[i] - t.breaks[i]).abs() <= 1e-7 * (1.0 + t.breaks[i].abs()) }
+        assert angles_off(l.asymptotes, t.asymptotes) <= 1e-12
+        assert angles_off(l.departures, t.departures) <= 1e-8
+        assert angles_off(l.arrivals, t.arrivals) <= 1e-8
+        if l.centroid is .Some(x) { assert (x - t.centroid).abs() <= 1e-9 }
+    }
+}
+
+test "poles on the boundary count as stable before the loop is closed, and not after" {
+    // 1 / s^2 / (s + 1) has closed-loop poles where s^3 + s^2 + 1 = 0, two of them unstable.
+    let q = loop_with([at(0.0, 0.0), at(0.0, 0.0), at(-1.0, 0.0)], 1.0)?.nyquist([])?
+    assert (q.open_unstable, q.closed_unstable, q.encirclements) == (0, 2, 2)
+    // 2 / (s - 1) is made stable by one turn the other way.
+    let turned = loop_with([at(1.0, 0.0)], 2.0)?.nyquist([1.0])?
+    assert (turned.open_unstable, turned.closed_unstable, turned.encirclements) == (1, 0, -1)
+    // s^3 + 3 s^2 + 2 s + 6 = (s + 3) (s^2 + 2).
+    let edge = loop_with([at(0.0, 0.0), at(-1.0, 0.0), at(-2.0, 0.0)], 6.0)?
+    assert (try { let _ = edge.nyquist([1.0])?; false } catch { e => e == Error.AtPole })
+    // e^-s k / s is stable up to k = pi / 2, and gets another pair for each 2 pi more.
+    for (k, poles) in [(1.5f64, 0u64), (1.6, 2), (7.8, 2), (7.9, 4)] {
+        let late = integrator()?.series_gain(k)?
+        late.set_input_delay([1.0])?
+        assert late.nyquist([1.0])?.closed_unstable == poles
+    }
+}
+
+test "branches part at a double pole and halfway between two poles" {
+    // By hand: 1 / (s (s + 2)) breaks at -1, where the asymptotes at 90 degrees meet.
+    let l = loop_with([at(0.0, 0.0), at(-2.0, 0.0)], 1.0)?.root_locus([5.0, 0.0, 1.0])?
+    assert l.gains == [0.0, 1.0, 5.0] && l.breaks.len() == 1 && (l.breaks[0] + 1.0).abs() <= 1e-12
+    let ends: Vec<dblas.Complex> = [b[2] for b in l.branches]
+    assert worst_match(ends, [at(-1.0, 2.0), at(-1.0, -2.0)], 1.0) <= 1e-12
+    assert l.centroid is .Some(x) && (x + 1.0).abs() <= 1e-12
+    // From a double pole the branches leave opposite ways.
+    let double = loop_with([at(0.0, 0.0), at(0.0, 0.0)], 1.0)?.root_locus([])?
+    assert double.gains.len() == 201 && double.breaks == [0.0]
+    assert angles_off(double.departures, [0.5 * std.f64.PI, -0.5 * std.f64.PI]) <= 1e-12
+    // Rounding must not hide the break at a double pole, whichever way it parts the two.
+    for p in [-0.1f64, -0.3, -0.7, -1.1, -1.3] {
+        let near = loop_with([at(p, 0.0), at(p, 0.0), at(-3.0, 0.0)], 1.0)?.change_states(matrix(3, 3, [1.0, 0.3, 0.1, -0.2, 1.0, 0.4, 0.3, 0.0, 1.0]))?
+        let found = near.root_locus([1.0])?.breaks
+        assert found.len() == 1 && (found[0] - p).abs() <= 1e-6
+    }
+    // With the sign turned they go along the axis instead.
+    let other = loop_with([at(0.0, 0.0), at(0.0, 0.0)], -1.0)?.root_locus([1.0])?
+    assert angles_off(other.departures, [0.0, std.f64.PI]) <= 1e-12 && angles_off(other.asymptotes, [0.0, std.f64.PI]) <= 1e-12
+
+    let late = integrator()?
+    late.set_input_delay([1.0])?
+    assert (try { let _ = late.root_locus([1.0])?; false } catch { e => e == Error.DelayUnsupported })
+    assert (try { let _ = scalar(-1.0, 1.0, 1.0, -0.5, 0.0)?.root_locus([2.0])?; false } catch { e => e == Error.AlgebraicLoop })
+    // Two samples of delay are two more poles at 0.
+    let held = scalar(0.5, 1.0, 1.0, 0.0, 1.0)?
+    held.set_input_delay([2.0])?
+    assert worst_match(held.root_locus([1.0])?.poles, [at(0.0, 0.0), at(0.0, 0.0), at(0.5, 0.0)], 1.0) <= 1e-7
+}
+
+priv fn loop_with(poles: [dblas.Complex], gain: f64) -> System fails { Error } {
+    Zpk.of(1, 1, [Roots { zeros: [], poles: poles.to_vec(), gain }], 0.0)?.system()?
+}
+
+priv fn System.series_gain(s: System, k: f64) -> System fails { Error } { series(s, System.gain(matrix_of(k), 0.0)?)? }

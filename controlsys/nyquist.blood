@@ -1,0 +1,188 @@
+/// The Nyquist criterion and the root locus of single loops.
+namespace controlsys
+
+/// What the Nyquist curve of a loop says about it once it is closed by negative feedback.
+@derive(std.Eq, std.Show)
+pub struct Nyquist {
+    /// The curve for positive frequencies. The rest mirrors it in the real axis.
+    pub curve: FrequencyResponse,
+    /// How often the whole curve goes clockwise around -1. Poles on the stability boundary are passed on the unstable
+    /// side, and so count as stable.
+    pub encirclements: i64,
+    /// Poles beyond the boundary before and after the loop is closed. The first plus `encirclements` are the second.
+    pub open_unstable: u64,
+    pub closed_unstable: u64,
+}
+
+/// The curve at the frequencies `omega`; none ask for `default_frequencies`. The counts come from the model itself,
+/// delays included, and not from the curve. They fail with `AtPole` if a closed-loop pole lies on the stability boundary,
+/// where the curve passes through -1. Go controlsys `Nyquist`.
+pub fn System.nyquist(s: System, omega: [f64]) -> Nyquist fails { Error } {
+    check_loop(s)?
+    let grid = if omega.is_empty() { s.default_frequencies(500)? } else { omega.to_vec() }
+    let closed_loop = feedback(s, System.gain(Matrix.identity(1), s.dt)?, .Negative)?
+    let after = match beyond_edge(closed_loop)? {
+        .Count { poles } => poles,
+        .OnEdge => fail .AtPole,
+        .Endless => fail .DelayUnsupported,
+    }
+    let before: u64 = 0
+    if s.has_internal_delay() && s.is_continuous() {
+        before = match beyond_edge(s)? {
+            .Count { poles } => poles,
+            .OnEdge => fail .DelayUnsupported,
+            .Endless => fail .DelayUnsupported,
+        }
+    } else {
+        let known = if s.has_internal_delay() { s.absorb_delay([.Internal])? } else { s.clone() }
+        for p in known.poles()? {
+            let past = if s.is_continuous() { p.re } else { p.abs() - 1.0 }
+            if past > STABILITY_MARGIN * std.num.max(1.0, p.abs()) { before += 1 }
+        }
+    }
+    Nyquist { curve: s.frequency_response(grid)?, encirclements: after.to_i64() - before.to_i64(), open_unstable: before, closed_unstable: after }
+}
+
+/// Where the poles of a loop go as its gain grows.
+@derive(std.Eq, std.Show)
+pub struct RootLocus {
+    pub gains: Vec<f64>,
+    /// `branches[i][k]` is where pole `i` is for `gains[k]`. Each is followed from gain to gain by distance, so gains must
+    /// be close together to tell branches that pass near each other apart.
+    pub branches: Vec<Vec<dblas.Complex>>,
+    /// Points of the real axis where branches meet or part, for gains from 0 up, in rising order.
+    pub breaks: Vec<f64>,
+    /// The angles of the lines, in radians, that the branches without a zero to go to follow, and where the lines meet.
+    pub asymptotes: Vec<f64>,
+    pub centroid: Option<f64>,
+    /// The poles and zeros of the open loop, and the angles at which branches leave the ones and reach the others. Where
+    /// several coincide, each has a branch of its own.
+    pub poles: Vec<dblas.Complex>,
+    pub departures: Vec<f64>,
+    pub zeros: Vec<dblas.Complex>,
+    pub arrivals: Vec<f64>,
+}
+
+/// The closed-loop poles for `u = -k * y`, for each gain `k` in rising order. No gains ask for 0 and 200 from 1e-6 to 1e6.
+/// Delays of a discrete model become states; continuous models with delays have poles without end and are refused, so
+/// take `pade` first. Go controlsys `RootLocus`.
+pub fn System.root_locus(s: System, gains: [f64]) -> RootLocus fails { Error } {
+    check_loop(s)?
+    if s.has_delay() {
+        if s.is_continuous() { fail .DelayUnsupported }
+        return s.absorb_delay([.All])?.root_locus(gains)?
+    }
+    let n = s.states()
+    if n == 0 { fail .NoStates }
+    if !finite(gains) { fail .NotFinite }
+    let sorted = gains.to_vec()
+    if sorted.is_empty() {
+        sorted.push(0.0)
+        for k in 0u64..200 { sorted.push(std.f64.pow(10.0, -6.0 + 12.0 * k.to_f64() / 199.0)) }
+    }
+    ascend(mut sorted)
+    let branches: Vec<Vec<dblas.Complex>> = [[] for _ in 0..n]
+    for g in sorted {
+        let through = 1.0 + g * s.d.at(0, 0)
+        if through == 0.0 { fail .AlgebraicLoop }
+        let found = eigenvalues(s.a.add(-g / through, s.b.mul(s.c)))?
+        for (i, p) in followed(branches, found) { branches[i].push(p) }
+    }
+
+    let c = s.zpk()?.channel(0, 0)
+    let (ahead, extra) = (if c.gain < 0.0 { 0.0f64 } else { std.f64.PI }, c.poles.len() - c.zeros.len())
+    let (asymptotes, sum): (Vec<f64>, f64) = ([], 0.0)
+    for k in 0..extra { asymptotes.push((2.0 * k.to_f64() * std.f64.PI + ahead) / extra.to_f64()) }
+    for p in c.poles { sum += p.re }
+    for z in c.zeros { sum -= z.re }
+    RootLocus {
+        gains: sorted, branches, breaks: meeting_points(c)?, asymptotes, centroid: if extra > 0 { .Some(sum / extra.to_f64()) } else { .None },
+        poles: c.poles.clone(), departures: angles_at(c.poles, c.zeros, ahead), zeros: c.zeros.clone(), arrivals: angles_at(c.zeros, c.poles, ahead),
+    }
+}
+
+/// Which branch each of `found` carries on, nearest pairs first.
+priv fn followed(branches: [Vec<dblas.Complex>], found: [dblas.Complex]) -> Vec<(u64, dblas.Complex)> {
+    let n = found.len()
+    let out: Vec<(u64, dblas.Complex)> = []
+    let steps = branches[0].len()
+    if steps == 0 { return [(i, found[i]) for i in 0..n] }
+    let (taken, used) = (Vec.filled(n, false), Vec.filled(n, false))
+    for _ in 0..n {
+        let (best, i, j) = (std.f64.INFINITY, n, n)
+        for a in 0..n {
+            if taken[a] { continue }
+            for b in 0..n {
+                let gap = branches[a][steps - 1].sub(found[b]).abs()
+                if !used[b] && (gap < best || i == n) {
+                    best = gap
+                    i = a
+                    j = b
+                }
+            }
+        }
+        taken[i] = true
+        used[j] = true
+        out.push((i, found[j]))
+    }
+    out
+}
+
+/// The angle at which a branch passes each of `here`, given what lies on the other side of the fraction. All angles
+/// there must add up to `ahead`, up to whole turns.
+priv fn angles_at(here: [dblas.Complex], others: [dblas.Complex], ahead: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0..here.len() {
+        let (angle, same, before) = (ahead, 1.0f64, 0.0f64)
+        for j in 0..here.len() {
+            if j == i { continue }
+            let away = here[i].sub(here[j])
+            // Rounding parts a double root by about the square root of its size.
+            if away.abs() <= 1e-7 * std.num.max(here[i].abs(), 1e-300) || away.abs() == 0.0 {
+                same += 1.0
+                if j < i { before += 1.0 }
+            } else { angle -= std.f64.atan2(away.im, away.re) }
+        }
+        for z in others {
+            let away = here[i].sub(z)
+            angle += std.f64.atan2(away.im, away.re)
+        }
+        out.push(within_turn((angle + 2.0 * std.f64.PI * before) / same))
+    }
+    out
+}
+
+/// The same angle above -pi and at most pi.
+priv fn within_turn(angle: f64) -> f64 {
+    let turn = 2.0 * std.f64.PI
+    let out = angle - turn * (angle / turn).round()
+    if out <= -std.f64.PI { out + turn } else { out }
+}
+
+/// The real points where `-den / num` has no slope and is at least 0.
+priv fn meeting_points(c: Roots) -> Vec<f64> fails { Error } {
+    let num = Poly.from_roots(c.zeros)?.scale(c.gain)
+    let den = Poly.from_roots(c.poles)?
+    let slope = num.derivative().mul(den).add(-1.0, num.mul(den.derivative()))
+    let out: Vec<f64> = []
+    if slope.is_zero() || c.gain == 0.0 { return out }
+    for r in slope.roots()? {
+        if r.im.abs() > 1e-7 * r.abs() { continue }
+        let x = dblas.Complex { re: r.re, im: 0.0 }
+        let (above, below) = (den.at(x).re, num.at(x).re)
+        // Terms that cancel to rounding leave a gain of 0, at a double pole, or none, at a double zero.
+        let (over, under) = (Poly.at(sizes_only(den), real(r.re.abs())).re, Poly.at(sizes_only(num), real(r.re.abs())).re)
+        let nothing = above.abs() <= 1e-10 * over || below.abs() <= 1e-10 * under
+        if !nothing && above * below > 0.0 { continue }
+        let new = true
+        for v in out { if (v - r.re).abs() <= 1e-6 * std.num.max(v.abs(), r.re.abs()) { new = false } }
+        if new { out.push(r.re) }
+    }
+    ascend(mut out)
+    out
+}
+
+priv fn sizes_only(p: Poly) -> Poly {
+    let out: Vec<f64> = [v.abs() for v in p.terms]
+    trimmed(out)
+}

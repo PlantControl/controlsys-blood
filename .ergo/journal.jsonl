@@ -244,3 +244,5 @@
 {"version":1,"task_id":"GYFSVU","kind":"claim","at":"2026-12-23T10:25:02.775812Z","agent":"claude-opus-5-6@macbook"}
 {"version":1,"task_id":"GYFSVU","kind":"done","at":"2026-12-23T10:28:41.967104Z","agent":"claude-opus-5-6@macbook","text":"c2d/d2c by .Matched, c2d_fit with rms and worst errors, no worse than Go's fits to 1e-5."}
 {"version":1,"task_id":"XRR3EQ","kind":"claim","at":"2026-12-23T10:28:41.995307Z","agent":"claude-opus-5-6@macbook"}
+{"version":1,"task_id":"XRR3EQ","kind":"done","at":"2026-12-23T10:31:54.321552Z","agent":"claude-opus-5-6@macbook","text":"Nyquist counts from the poles, delays included; root locus with breaks, asymptotes and angles; both match Go."}
+{"version":1,"task_id":"KPDAVQ","kind":"claim","at":"2026-12-23T10:31:54.357021Z","agent":"claude-opus-5-6@macbook"}

@@ -189,11 +189,36 @@ priv fn unwound(angle: f64, near: f64) -> f64 {
     angle + turn * ((near - angle) / turn).round()
 }
 
-/// Whether every pole of a continuous model with delays inside it is clear of the axis, by the same margin as without.
-/// The zeros of `det M` to the right of it are counted from the angle that `det M` turns through along it.
-priv fn stable_with_delays(s: System) -> bool fails { Error } {
+/// The poles of a model that are not clear of the stability boundary.
+@derive(Copy, std.Eq, std.Show)
+priv enum Beyond {
+    /// This many beyond it, and none on it.
+    Count { poles: u64 },
+    /// At least one on it, to within the margin.
+    OnEdge,
+    /// Delays alone keep some signals going, which takes poles without end.
+    Endless,
+}
+
+priv fn beyond_edge(s: System) -> Beyond fails { Error } {
+    if s.has_internal_delay() {
+        return if s.is_continuous() { counted_with_delays(s)? } else { beyond_edge(s.absorb_delay([.Internal])?)? }
+    }
+    let count: u64 = 0
+    for p in s.poles()? {
+        if is_clear(s, p) { continue }
+        let past = if s.is_continuous() { p.re } else { p.abs() - 1.0 }
+        if past <= STABILITY_MARGIN * std.num.max(1.0, p.abs()) { return .OnEdge }
+        count += 1
+    }
+    .Count { poles: count }
+}
+
+/// `beyond_edge` for a continuous model with delays inside it. The zeros of `det M` to the right of the axis are counted
+/// from the angle that it turns through along the axis.
+priv fn counted_with_delays(s: System) -> Beyond fails { Error } {
     let l = even_loop(opened(s.minimal_delays()?)?)?
-    if l.tau.is_empty() { return closed(l)?.is_stable()? }
+    if l.tau.is_empty() { return beyond_edge(closed(l)?)? }
     let (n, q) = (l.h.states(), l.tau.len())
     let (m, p, k) = (l.h.inputs() - q, l.h.outputs() - q, n + q)
     let fast = part(l.h.d, p, m, q, q)
@@ -202,7 +227,7 @@ priv fn stable_with_delays(s: System) -> bool fails { Error } {
         // Signals that pass through delays alone. If they grow, so does the model.
         if common_unit(l.tau) is .Some((_, whole)) {
             let echo = closed(Looped { h: System.gain(fast, 1.0)?, tau: whole })?
-            if !echo.is_stable()? { return false }
+            if !echo.is_stable()? { return .Endless }
         }
         fail .DelayUnsupported
     }
@@ -215,17 +240,17 @@ priv fn stable_with_delays(s: System) -> bool fails { Error } {
     }
     let least = std.num.min(0.4, 1.2 / std.f64.sqrt(k.to_f64()))
     let (w, turned) = (0.0f64, 0.0f64)
-    let .Some(here) = local(l, 0.0)? else { return false }
+    let .Some(here) = local(l, 0.0)? else { return .OnEdge }
     let start = here.angle
     let points: u64 = 0
     while w < last {
         let speed = radius_bound(here.first)
-        if speed * STABILITY_MARGIN * std.num.max(1.0, w) >= 1.0 { return false }
+        if speed * STABILITY_MARGIN * std.num.max(1.0, w) >= 1.0 { return .OnEdge }
         let step = std.num.min(least / std.num.max(speed, 1e-300), last - w)
         while radius_bound(here.first.scale(step).add(step * step, here.second)) > 1.1 * least || diagonal_sum(here.second) * step * step > 1.0 { step *= 0.7 }
-        if w + step == w { return false }
+        if w + step == w { return .OnEdge }
         let next_w = if step == last - w { last } else { w + step }
-        let .Some(next) = local(l, next_w)? else { return false }
+        let .Some(next) = local(l, next_w)? else { return .OnEdge }
         turned = unwound(next.angle - start, turned + here.turning * step)
         here = next
         w = next_w
@@ -254,7 +279,7 @@ priv fn stable_with_delays(s: System) -> bool fails { Error } {
     let beyond_axis = 0.5 * n.to_f64() - turned / std.f64.PI
     let estimate = (beyond_axis - beyond_axis.round()).abs()
     if !(estimate <= 1e-3) || beyond_axis.round() < 0.0 { fail .Inaccurate { estimate: std.num.max(estimate, 1e-3) } }
-    beyond_axis.round() == 0.0
+    .Count { poles: beyond_axis.round().to_u64() }
 }
 
 priv fn diagonal_sum(m: Matrix) -> f64 {

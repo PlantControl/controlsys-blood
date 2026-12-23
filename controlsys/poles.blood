@@ -33,12 +33,7 @@ pub fn System.poles(s: System) -> Vec<dblas.Complex> fails { Error } { eigenvalu
 /// `DelayUnsupported` if signals pass through several delays alone and keep their size, where the least change of a
 /// delay may decide.
 pub fn System.is_stable(s: System) -> bool fails { Error } {
-    if s.has_internal_delay() {
-        if s.is_continuous() { return stable_with_delays(s)? }
-        return s.absorb_delay([.Internal])?.is_stable()?
-    }
-    for p in s.poles()? { if !is_clear(s, p) { return false } }
-    true
+    beyond_edge(s)? == .Count { poles: 0 }
 }
 
 /// Whether the pole is on the stable side of the boundary by more than rounding.
