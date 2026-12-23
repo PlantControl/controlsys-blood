@@ -1,0 +1,121 @@
+/// Models of nonlinear systems near a point, and a Kalman filter that follows them.
+namespace controlsys
+
+/// The model of `x' = f(x, u)`, `y = h(x, u)` for small deviations from `x0` and `u0`, or with `dt` above 0 of `x+ = f(x, u)`. Its
+/// derivatives are central differences. Go controlsys `Linearize`, which steps by the square root of the rounding error, where the
+/// cube root is more accurate.
+pub fn linearize(
+    x0: [f64],
+    u0: [f64],
+    f: ([f64], [f64]) -> Vec<f64>,
+    h: ([f64], [f64]) -> Vec<f64>,
+    dt: f64 = 0.0,
+) -> System fails { Error } {
+    if !finite(x0) || !finite(u0) { fail .NotFinite }
+    let (n, m) = (x0.len(), u0.len())
+    if f(x0, u0).len() != n { fail .DimensionMismatch }
+    let p = h(x0, u0).len()
+    let (a, b, c, d) = (Matrix.zeros(n, n), Matrix.zeros(n, m), Matrix.zeros(p, n), Matrix.zeros(p, m))
+    for j in 0..n + m {
+        let (x, u) = (x0.to_vec(), u0.to_vec())
+        let (above, below) = either_side(if j < n { x0[j] } else { u0[j - n] })
+        if j < n { x[j] = above } else { u[j - n] = above }
+        let (f1, h1) = (f(x, u), h(x, u))
+        if j < n { x[j] = below } else { u[j - n] = below }
+        let (f0, h0) = (f(x, u), h(x, u))
+        if f1.len() != n || f0.len() != n || h1.len() != p || h0.len() != p { fail .DimensionMismatch }
+        for i in 0..n { if j < n { a.data[i * n + j] = (f1[i] - f0[i]) / (above - below) } else { b.data[i * m + j - n] = (f1[i] - f0[i]) / (above - below) } }
+        for i in 0..p { if j < n { c.data[i * n + j] = (h1[i] - h0[i]) / (above - below) } else { d.data[i * m + j - n] = (h1[i] - h0[i]) / (above - below) } }
+    }
+    System.of(move a, move b, move c, move d, dt)?
+}
+
+/// Points on either side of `x`, as far off as makes rounding and curvature matter alike.
+priv fn either_side(x: f64) -> (f64, f64) {
+    let step = 6e-6 * std.num.max(x.abs(), 1.0)
+    (x + step, x - step)
+}
+
+/// An extended Kalman filter for `x+ = f(x) + w`, `z = h(x) + v`: what is known of the state, and how sure that is. Inputs are for the
+/// functions given to `predict` to hold, and a function that has no answer says so with a NaN. A step that fails leaves the filter as it was. Go controlsys `EKF`.
+@derive(std.Eq, std.Show)
+pub struct Ekf {
+    priv state: Vec<f64>,
+    priv covariance: Matrix,
+    priv process: Matrix,
+    priv sensors: Matrix,
+}
+
+/// Starts at `state` with the covariance `covariance`. `process` and `sensors` are the covariances of `w` and `v` at each step.
+pub fn Ekf.of(state: [f64], covariance: Matrix, process: Matrix, sensors: Matrix) -> Ekf fails { Error } {
+    let n = state.len()
+    if n == 0 { fail .NoStates }
+    if !finite(state) { fail .NotFinite }
+    check_covariance(covariance, n)?
+    check_covariance(process, n)?
+    check_covariance(sensors, sensors.rows)?
+    Ekf { state: state.to_vec(), covariance: covariance.clone(), process: process.clone(), sensors: sensors.clone() }
+}
+
+pub fn Ekf.state(k: Ekf) -> Vec<f64> { k.state.clone() }
+pub fn Ekf.covariance(k: Ekf) -> Matrix { k.covariance.clone() }
+
+pub fn Ekf.set_state(mut k: Ekf, state: [f64]) fails { Error } {
+    if state.len() != k.state.len() { fail .DimensionMismatch }
+    if !finite(state) { fail .NotFinite }
+    k.state = state.to_vec()
+}
+
+pub fn Ekf.set_covariance(mut k: Ekf, covariance: Matrix) fails { Error } {
+    check_covariance(covariance, k.state.len())?
+    k.covariance = covariance.clone()
+}
+
+/// Moves on one step. `slopes` gives the derivatives of `f`, a row for each state.
+pub fn Ekf.predict(mut k: Ekf, f: [f64] -> Vec<f64>, slopes: [f64] -> Matrix) fails { Error } {
+    let n = k.state.len()
+    let next = f(k.state)
+    let a = slopes(k.state)
+    if next.len() != n || a.rows != n || a.cols != n { fail .DimensionMismatch }
+    if !finite(next) || !a.is_finite() { fail .NotFinite }
+    let p = symmetric_part(a.mul(k.covariance).mul(a.transpose()).add(1.0, k.process))
+    if !p.is_finite() { fail .Overflow }
+    k.state = next
+    k.covariance = p
+}
+
+/// Takes in the measurements `z`. `slopes` gives the derivatives of `h`, a row for each measurement. Fails with `NotPositiveDefinite` if
+/// some mix of the measurements is known beforehand without error.
+pub fn Ekf.update(mut k: Ekf, z: [f64], h: [f64] -> Vec<f64>, slopes: [f64] -> Matrix) fails { Error } {
+    let (n, p) = (k.state.len(), k.sensors.rows)
+    if z.len() != p { fail .DimensionMismatch }
+    if !finite(z) { fail .NotFinite }
+    let expected = h(k.state)
+    let c = slopes(k.state)
+    if expected.len() != p || c.rows != p || c.cols != n { fail .DimensionMismatch }
+    if !finite(expected) || !c.is_finite() { fail .NotFinite }
+    let cp = c.mul(k.covariance)
+    let s = symmetric_part(cp.mul(c.transpose()).add(1.0, k.sensors))
+    if !s.is_finite() { fail .Overflow }
+    let gain = definite_solve(s, cp)?.transpose()
+    let surprise = Matrix { rows: p, cols: 1, data: [z[i] - expected[i] for i in 0..p] }
+    let change = gain.mul(surprise)
+    let state: Vec<f64> = [k.state[i] + change.at(i, 0) for i in 0..n]
+    // Joseph's form stays positive semidefinite whatever the rounding of the gain.
+    let rest = Matrix.identity(n).add(-1.0, gain.mul(c))
+    let covariance = symmetric_part(rest.mul(k.covariance).mul(rest.transpose()).add(1.0, gain.mul(k.sensors).mul(gain.transpose())))
+    if !finite(state) || !covariance.is_finite() { fail .Overflow }
+    k.state = state
+    k.covariance = covariance
+}
+
+/// Symmetric and positive semidefinite, but for rounding.
+priv fn check_covariance(m: Matrix, n: u64) fails { Error } {
+    if m.rows != n || m.cols != n { fail .DimensionMismatch }
+    if !m.is_finite() { fail .NotFinite }
+    if n == 0 { return }
+    if !is_symmetric(m) { fail .NotSymmetric }
+    let (v, w) = (m.clone(), Vec.filled(n, 0.0f64))
+    if !dlapack.dsyev(.Omit, .Upper, n, mut v.data, n, mut w) { fail .NotConverged }
+    if w[0] < -1e-12 * std.num.max(w[n - 1], 0.0) || w[n - 1] < 0.0 { fail .NotPositiveDefinite }
+}

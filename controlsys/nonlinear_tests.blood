@@ -1,0 +1,101 @@
+namespace controlsys
+
+priv fn product_of(m: Matrix, x: [f64]) -> Vec<f64> { [row_times(m, i, x) for i in 0..m.rows] }
+
+test "a linear model linearizes to itself, anywhere" {
+    let (a, b) = (matrix(2, 2, [0.0, 1.0, -2.0, -3.0]), matrix(2, 1, [0.0, 1.0]))
+    let (c, d) = (matrix(1, 2, [1.0, 0.5]), matrix_of(0.25))
+    let s = linearize([100.0, -3.0], [0.2], { (x: [f64], u: [f64]) -> Vec<f64> => [x[1], -2.0 * x[0] - 3.0 * x[1] + u[0]] }, { (x: [f64], u: [f64]) -> Vec<f64> => [x[0] + 0.5 * x[1] + 0.25 * u[0]] })?
+    assert off(s.a, a.data) <= 1e-8 && off(s.b, b.data) <= 1e-7 && off(s.c, c.data) <= 1e-8 && off(s.d, d.data) <= 1e-8 && s.dt == 0.0
+}
+
+test "a pendulum linearizes to its slopes" {
+    // The angle 0.7 held by a torque, and a measurement of the height.
+    let angle = 0.7f64
+    let s = linearize(
+        [angle, 0.0], [9.81 * std.f64.sin(angle)],
+        { (x: [f64], u: [f64]) -> Vec<f64> => [x[1], u[0] - 9.81 * std.f64.sin(x[0]) - 0.1 * x[1]] },
+        { (x: [f64], _u: [f64]) -> Vec<f64> => [1.0 - std.f64.cos(x[0])] },
+    )?
+    assert off(s.a, [0.0, 1.0, -9.81 * std.f64.cos(angle), -0.1]) <= 1e-9 && off(s.b, [0.0, 1.0]) <= 1e-9
+    assert off(s.c, [std.f64.sin(angle), 0.0]) <= 1e-10 && off(s.d, [0.0]) == 0.0
+    // As steps of a sampled model, and without inputs.
+    let z = linearize([2.0], [], { (x: [f64], _u: [f64]) -> Vec<f64> => [0.1 * x[0] * x[0]] }, { (x: [f64], _u: [f64]) -> Vec<f64> => x.to_vec() }, 0.5)?
+    assert off(z.a, [0.4]) <= 1e-10 && z.inputs() == 0 && z.dt == 0.5
+}
+
+test "linearization refuses functions of the wrong size and points without a value" {
+    assert (try { let _ = linearize([1.0], [], { (_x: [f64], _u: [f64]) -> Vec<f64> => [1.0, 2.0] }, { (x: [f64], _u: [f64]) -> Vec<f64> => x.to_vec() })?; false } catch { e => e == Error.DimensionMismatch })
+    assert (try { let _ = linearize([0.0], [], { (x: [f64], _u: [f64]) -> Vec<f64> => [x[0].sqrt()] }, { (x: [f64], _u: [f64]) -> Vec<f64> => x.to_vec() })?; false } catch { e => e == Error.NotFinite })
+    assert (try { let _ = linearize([std.f64.NAN], [], { (x: [f64], _u: [f64]) -> Vec<f64> => x.to_vec() }, { (x: [f64], _u: [f64]) -> Vec<f64> => x.to_vec() })?; false } catch { e => e == Error.NotFinite })
+}
+
+test "on a linear model the extended filter is the Kalman filter" {
+    let a = matrix(2, 2, [0.9, 0.2, -0.1, 0.7])
+    let c = matrix(1, 2, [1.0, 0.0])
+    let q = matrix(2, 2, [0.1, 0.02, 0.02, 0.05])
+    let k = Ekf.of([0.0, 0.0], Matrix.identity(2), q, matrix_of(0.5))?
+    // Its covariance settles at the solution of the Riccati equation.
+    for t in 0..200 {
+        k.predict({ (x: [f64]) -> Vec<f64> => product_of(a, x) }, { (_x: [f64]) -> Matrix => a.clone() })?
+        if t < 199 { k.update([std.f64.sin(t.to_f64())], { (x: [f64]) -> Vec<f64> => product_of(c, x) }, { (_x: [f64]) -> Matrix => c.clone() })? }
+    }
+    let settled = System.of(a.clone(), Matrix.identity(2), c.clone(), Matrix.zeros(1, 2), 1.0)?.kalman(q, matrix_of(0.5))?
+    assert off(k.covariance(), settled.x.data) <= 1e-13
+}
+
+test "without process noise the filter is weighted least squares over all measurements" {
+    let a = matrix(2, 2, [1.0, 0.5, -0.2, 0.9])
+    let c = matrix(1, 2, [1.0, 0.3])
+    let start = matrix(2, 2, [2.0, 0.5, 0.5, 1.0])
+    let k = Ekf.of([1.0, -1.0], start, Matrix.zeros(2, 2), matrix_of(0.4))?
+    // The information about the first state adds up.
+    let sum = solve(start, Matrix.identity(2)) ?? Matrix.zeros(2, 2)
+    let right = sum.mul(matrix(2, 1, [1.0, -1.0]))
+    let power = Matrix.identity(2)
+    for t in 0..6 {
+        let z = std.f64.cos(1.1 * t.to_f64())
+        k.update([z], { (x: [f64]) -> Vec<f64> => product_of(c, x) }, { (_x: [f64]) -> Matrix => c.clone() })?
+        let row = c.mul(power)
+        sum = sum.add(2.5, row.transpose().mul(row))
+        right = right.add(2.5 * z, row.transpose())
+        k.predict({ (x: [f64]) -> Vec<f64> => product_of(a, x) }, { (_x: [f64]) -> Matrix => a.clone() })?
+        power = a.mul(power)
+    }
+    let known = solve(sum, Matrix.identity(2)) ?? Matrix.zeros(2, 2)
+    assert off(k.covariance(), power.mul(known).mul(power.transpose()).data) <= 1e-13
+    let state = power.mul(known.mul(right))
+    assert (k.state()[0] - state.at(0, 0)).abs() <= 1e-13 && (k.state()[1] - state.at(1, 0)).abs() <= 1e-13
+}
+
+test "the filter follows a pendulum it sees only the sine of" {
+    let truth: Vec<f64> = [0.6, 0.0]
+    let k = Ekf.of([0.2, 0.3], Matrix.identity(2).scale(0.2), Matrix.identity(2).scale(1e-6), matrix_of(1e-4))?
+    for t in 0..400 {
+        truth = swing(truth)
+        k.predict({ (x: [f64]) -> Vec<f64> => swing(x) }, { (x: [f64]) -> Matrix => matrix(2, 2, [1.0, 0.02, -0.02 * 9.81 * std.f64.cos(x[0]), 0.998]) })?
+        let noisy = std.f64.sin(truth[0]) + 0.01 * std.f64.sin(7.0 * (t * t).to_f64())
+        k.update([noisy], { (x: [f64]) -> Vec<f64> => [std.f64.sin(x[0])] }, { (x: [f64]) -> Matrix => matrix(1, 2, [std.f64.cos(x[0]), 0.0]) })?
+    }
+    assert (k.state()[0] - truth[0]).abs() <= 0.01 && (k.state()[1] - truth[1]).abs() <= 0.03 && k.covariance().at(0, 0) < 1e-4
+}
+
+priv fn swing(x: [f64]) -> Vec<f64> { [x[0] + 0.02 * x[1], 0.998 * x[1] - 0.02 * 9.81 * std.f64.sin(x[0])] }
+
+test "a filter step that fails changes nothing" {
+    let k = Ekf.of([1.0], matrix_of(1.0), matrix_of(0.0), matrix_of(0.0))?
+    let before = k.clone()
+    assert (try { k.predict({ (_x: [f64]) -> Vec<f64> => [std.f64.NAN] }, { (_x: [f64]) -> Matrix => matrix_of(1.0) })?; false } catch { e => e == Error.NotFinite })
+    assert (try { k.predict({ (x: [f64]) -> Vec<f64> => x.to_vec() }, { (_x: [f64]) -> Matrix => Matrix.zeros(1, 2) })?; false } catch { e => e == Error.DimensionMismatch })
+    assert (try { k.predict({ (_x: [f64]) -> Vec<f64> => [2.0] }, { (_x: [f64]) -> Matrix => matrix_of(1e200) })?; false } catch { e => e == Error.Overflow })
+    assert (try { k.update([1.0, 2.0], { (x: [f64]) -> Vec<f64> => x.to_vec() }, { (_x: [f64]) -> Matrix => matrix_of(1.0) })?; false } catch { e => e == Error.DimensionMismatch })
+    // Nothing in the measurement is uncertain.
+    assert (try { k.update([1.0], { (x: [f64]) -> Vec<f64> => x.to_vec() }, { (_x: [f64]) -> Matrix => matrix_of(0.0) })?; false } catch { e => e == Error.NotPositiveDefinite })
+    assert k == before
+    assert (try { k.set_covariance(matrix_of(-1.0))?; false } catch { e => e == Error.NotPositiveDefinite })
+    assert (try { let _ = Ekf.of([1.0, 2.0], matrix(2, 2, [1.0, 0.5, 0.0, 1.0]), Matrix.identity(2), matrix_of(1.0))?; false } catch { e => e == Error.NotSymmetric })
+    assert (try { let _ = Ekf.of([], Matrix.zeros(0, 0), Matrix.zeros(0, 0), matrix_of(1.0))?; false } catch { e => e == Error.NoStates })
+    k.set_state([4.0])?
+    k.set_covariance(matrix_of(3.0))?
+    assert k.state() == [4.0] && k.covariance().data == [3.0]
+}

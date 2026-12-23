@@ -37,6 +37,9 @@ priv fn Weight.solve(w: Weight, m: Matrix) -> Matrix {
     x
 }
 
+/// `r^-1 m` for a positive definite `r`, whatever the units of its rows.
+priv fn definite_solve(r: Matrix, m: Matrix) -> Matrix fails { Error } { Weight.of(r)?.solve(m) }
+
 /// Finds the stabilizing solution of `A^T X + X A - (X B + S) R^-1 (B^T X + S^T) + Q = 0`, for symmetric `Q`,
 /// symmetric positive definite `R`, and `S` the cross weight, zero if left out.
 ///
