@@ -1,0 +1,423 @@
+/// Low-order process models from records.
+namespace controlsys
+
+/// What a process model consists of: 1 to 3 stable poles, two of which may be an underdamped `pair`, and beside them a zero, an
+/// integrator and a delay. `P2DU` of MATLAB is `{ poles: 2, pair: true, delay: true }`. Go controlsys `ProcessStructure`.
+@derive(Copy, std.Eq, std.Show)
+pub struct ProcessShape { pub poles: u64, pub pair: bool = false, pub zero: bool = false, pub integrator: bool = false, pub delay: bool = false }
+
+/// `gain (lead s + 1) exp(-delay s)` over a `lag s + 1` for each lag, `s^2 / frequency^2 + 2 damping s / frequency + 1` for a pair, and
+/// `s` for an integrator.
+@derive(std.Eq, std.Show)
+pub struct ProcessModel {
+    pub gain: f64,
+    pub lags: Vec<f64>,
+    pub pair: Option<(f64, f64)> = .None,
+    pub lead: f64 = 0.0,
+    pub integrator: bool = false,
+    pub delay: f64 = 0.0,
+}
+
+pub fn ProcessModel.system(m: ProcessModel) -> System fails { Error } {
+    let s = m.without_delay()?
+    if !(m.delay >= 0.0) { fail .NegativeDelay }
+    s.set_input_delay([m.delay])?
+    s
+}
+
+priv fn ProcessModel.without_delay(m: ProcessModel) -> System fails { Error } {
+    if !m.gain.is_finite() || !m.lead.is_finite() || !m.delay.is_finite() { fail .NotFinite }
+    let (poles, zeros): (Vec<dblas.Complex>, Vec<dblas.Complex>) = ([], [])
+    let gain = m.gain
+    for t in m.lags {
+        if !(t > 0.0) || !t.is_finite() { fail .OutOfBounds }
+        poles.push(real(-1.0 / t))
+        gain /= t
+    }
+    if m.pair is .Some((w, damping)) {
+        if !(w > 0.0) || !w.is_finite() || !(damping > 0.0) || !(damping < 1.0) { fail .OutOfBounds }
+        let im = w * std.f64.sqrt((1.0 - damping) * (1.0 + damping))
+        poles.push(dblas.Complex { re: -damping * w, im })
+        poles.push(dblas.Complex { re: -damping * w, im: -im })
+        gain *= w * w
+    }
+    if m.integrator { poles.push(real(0.0)) }
+    if m.lead != 0.0 {
+        zeros.push(real(-1.0 / m.lead))
+        gain *= m.lead
+    }
+    if poles.is_empty() { fail .InvalidOrder }
+    let channels: Vec<Roots> = [Roots { zeros, poles, gain }]
+    Zpk.of(1, 1, channels, 0.0)?.system()?
+}
+
+/// The least and the largest value of each parameter. None for what the length of the record and the sample time suggest.
+@derive(std.Eq, std.Show)
+pub struct ProcessBounds {
+    pub lags: Option<(f64, f64)> = .None,
+    pub frequency: Option<(f64, f64)> = .None,
+    pub damping: Option<(f64, f64)> = .None,
+    pub lead: Option<(f64, f64)> = .None,
+    pub delay: Option<(f64, f64)> = .None,
+    pub gain: Option<(f64, f64)> = .None,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ProcessSearch {
+    pub bounds: ProcessBounds = ProcessBounds {},
+    /// Where to look first. Its gain does not matter.
+    pub guess: Option<ProcessModel> = .None,
+    /// Whether to find the state at the first sample too, with the input before it taken as constant. If not, the model starts at
+    /// rest.
+    pub state: bool = false,
+    /// Whether to find a constant that adds to the output.
+    pub offset: bool = false,
+    pub held_out: HeldOutStart = .Continued,
+    /// Samples left out after the training ones when the errors of the others are measured.
+    pub skip: u64 = 0,
+    /// Places to look from, and the number of models tried in all.
+    pub starts: u64 = 4,
+    pub trials: u64 = 2000,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ProcessFit {
+    pub model: ProcessModel,
+    /// The model, whose state at the first sample is `state`.
+    pub system: System,
+    pub state: Vec<f64>,
+    pub offset: f64,
+    pub close: Closeness,
+    /// The condition number of the equations for the gain, the state and the offset.
+    pub condition: f64,
+    pub trials: u64,
+    /// Whether the search ended where no step made the errors smaller, rather than for lack of trials.
+    pub converged: bool,
+    /// The parameters that ended at a bound: `lag`, `frequency`, `damping`, `lead` and `delay`.
+    pub at_bounds: Vec<str>,
+}
+
+/// The process model of the given shape whose output comes nearest the training part of a record. Go controlsys `FitProcess`,
+/// and MATLAB `procest`. Fails with `Unattainable` if no model fits within the bounds.
+pub fn fit_process(record: Record, shape: ProcessShape, search: ProcessSearch = ProcessSearch {}) -> ProcessFit fails { Error } {
+    check_record(record, search.skip)?
+    if search.starts == 0 || search.trials == 0 { fail .InvalidSearch }
+    let axes = axes_of(record, shape, search.bounds)?
+    let k = axes.len()
+    let first = match search.guess {
+        .Some(g) => {
+            if g.lags.len() != lags_of(shape) || (g.pair is .Some(_)) != shape.pair || g.integrator != shape.integrator || (g.lead != 0.0 && !shape.zero) || (g.delay != 0.0 && !shape.delay) { fail .InvalidOrder }
+            let x = place_on(axes, g)
+            for v in x { if !(v >= 0.0 && v <= 1.0) { fail .OutOfBounds } }
+            x
+        },
+        .None => place_on(axes, usual_model(record, shape)),
+    }
+    for v in mut first { v = std.num.max(0.0, std.num.min(v, 1.0)) }
+    let best: Vec<ProcessTry> = []
+    let (trials, converged) = (0u64, false)
+    for start in 0..search.starts {
+        if trials >= search.trials { break }
+        // The later places are spread evenly by the golden section.
+        let x = [if start == 0 { first[j] } else { 0.05 + 0.9 * fraction_of(0.38196601125 * ((start + 1) * (j + 2)).to_f64()) } for j in 0..k]
+        let until = trials + std.num.max((search.trials - trials) / (search.starts - start), k + 2)
+        let (found, spent, settled) = descend(record, shape, search, axes, x, until - trials)?
+        trials += spent
+        if found is .Some(t) && (best.is_empty() || t.cost < best[0].cost) {
+            best = [t.clone()]
+            converged = settled
+        }
+        if !best.is_empty() && best[0].cost <= 1e-24 * squares(record.output[..record.training]) {
+            converged = true
+            break
+        }
+    }
+    if best.is_empty() { fail .Unattainable }
+    let at_bounds: Vec<str> = []
+    for j in 0..k { if (best[0].x[j] < 1e-3 || best[0].x[j] > 1.0 - 1e-3) && !at_bounds.contains(axes[j].name) { at_bounds.push(axes[j].name.clone()) } }
+    let out = finished(record, search, best[0])?
+    out.trials = trials
+    out.converged = converged
+    out.at_bounds = at_bounds
+    out
+}
+
+/// How near a given model comes to a record, with the state and the offset found if `search` says so. Go controlsys `EvaluateProcess`.
+pub fn ProcessModel.compare(m: ProcessModel, record: Record, search: ProcessSearch = ProcessSearch {}) -> ProcessFit fails { Error } {
+    check_record(record, search.skip)?
+    if !(m.delay >= 0.0) { fail .NegativeDelay }
+    finished(record, search, profiled(record, search, m, .Some(m.gain))?)?
+}
+
+/// A parameter between bounds, on a logarithmic scale or a linear one.
+priv struct Axis { name: str, low: f64, high: f64, even: bool }
+
+priv fn lags_of(shape: ProcessShape) -> u64 { if shape.pair { shape.poles - 2 } else { shape.poles } }
+
+priv fn axes_of(record: Record, shape: ProcessShape, bounds: ProcessBounds) -> Vec<Axis> fails { Error } {
+    if shape.poles == 0 || shape.poles > 3 || shape.pair && shape.poles < 2 { fail .InvalidOrder }
+    let whole = (record.training - 1).to_f64() * record.dt
+    let out: Vec<Axis> = []
+    let lags = bounds.lags ?? (record.dt / 10.0, whole * 10.0)
+    for _ in 0..lags_of(shape) { out.push(Axis { name: "lag", low: lags.0, high: lags.1, even: false }) }
+    if shape.pair {
+        let w = bounds.frequency ?? (0.1 / whole, 10.0 / record.dt)
+        let damping = bounds.damping ?? (0.01, 0.999)
+        if !(damping.0 > 0.0) || !(damping.1 < 1.0) { fail .OutOfBounds }
+        out.push(Axis { name: "frequency", low: w.0, high: w.1, even: false })
+        out.push(Axis { name: "damping", low: damping.0, high: damping.1, even: true })
+    }
+    if shape.zero {
+        let lead = bounds.lead ?? (-whole, whole)
+        out.push(Axis { name: "lead", low: lead.0, high: lead.1, even: true })
+    }
+    if shape.delay {
+        let delay = bounds.delay ?? (0.0, whole / 4.0)
+        if !(delay.0 >= 0.0) { fail .NegativeDelay }
+        out.push(Axis { name: "delay", low: delay.0, high: delay.1, even: true })
+    }
+    for a in out { if !a.low.is_finite() || !a.high.is_finite() || !(a.low < a.high) || !a.even && a.low <= 0.0 { fail .OutOfBounds } }
+    if bounds.gain is .Some((low, high)) && !(low < high) { fail .OutOfBounds }
+    out
+}
+
+priv fn usual_model(record: Record, shape: ProcessShape) -> ProcessModel {
+    let whole = record.training.to_f64() * record.dt
+    ProcessModel {
+        gain: 1.0,
+        lags: [whole * (i + 1).to_f64() / 40.0 for i in 0..lags_of(shape)],
+        pair: if shape.pair { .Some((20.0 / whole, 0.5)) } else { .None },
+        integrator: shape.integrator,
+        delay: if shape.delay { whole / 40.0 } else { 0.0 },
+    }
+}
+
+/// Where the parameters lie between their bounds, from 0 to 1.
+priv fn place_on(axes: [Axis], m: ProcessModel) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let lag: u64 = 0
+    for a in axes {
+        let v = match a.name {
+            "lag" => {
+                lag += 1
+                m.lags[lag - 1]
+            },
+            "frequency" => (m.pair ?? (1.0, 0.5)).0,
+            "damping" => (m.pair ?? (1.0, 0.5)).1,
+            "lead" => m.lead,
+            _ => m.delay,
+        }
+        out.push(if a.even { (v - a.low) / (a.high - a.low) } else { std.f64.ln(v / a.low) / std.f64.ln(a.high / a.low) })
+    }
+    out
+}
+
+priv fn model_at(axes: [Axis], shape: ProcessShape, x: [f64]) -> ProcessModel {
+    let out = ProcessModel { gain: 1.0, lags: [], integrator: shape.integrator }
+    let (w, damping) = (1.0f64, 0.5f64)
+    for j in 0..axes.len() {
+        let a = axes[j]
+        let v = if a.even { a.low + x[j] * (a.high - a.low) } else { a.low * std.f64.exp(x[j] * std.f64.ln(a.high / a.low)) }
+        match a.name {
+            "lag" => { out.lags.push(v) },
+            "frequency" => { w = v },
+            "damping" => { damping = v },
+            "lead" => { out.lead = v },
+            _ => { out.delay = v },
+        }
+    }
+    ascend(mut out.lags)
+    if shape.pair { out.pair = .Some((w, damping)) }
+    out
+}
+
+priv fn fraction_of(x: f64) -> f64 { x - x.floor() }
+
+/// A model, and what goes with it best.
+@derive(std.Eq)
+priv struct ProcessTry { x: Vec<f64>, model: ProcessModel, state: Vec<f64>, offset: f64, condition: f64, errors: Vec<f64>, cost: f64, predicted: Vec<f64> }
+
+/// The response of a model of gain 1 to the input from rest, and to each state at the first sample.
+priv struct Courses { forced: Vec<f64>, free: Vec<Vec<f64>> }
+
+/// Exact for an input that holds between samples: each sample time is split where the delayed input changes. With `held` the
+/// input before the first sample is the same as at it, or else 0.
+priv fn courses(s: System, u: [f64], dt: f64, delay: f64, held: bool) -> Courses fails { Error } {
+    let n = s.states()
+    let (whole, late) = split_samples(delay, dt)?
+    let full = integrals(s.a, s.b, dt, false)?
+    let (first, last) = if late > 0.0 { (integrals(s.a, s.b, late * dt, false)?, integrals(s.a, s.b, (1.0 - late) * dt, false)?) } else { (Integrals { a: Matrix.identity(n), constant: Matrix.zeros(n, 1), rising: Matrix.zeros(n, 1) }, integrals(s.a, s.b, dt, false)?) }
+    let early = last.a.mul(first.constant)
+    let before = if held { u[0] } else { 0.0 }
+    let out = Courses { forced: [], free: [] }
+    let x = Vec.filled(n, 0.0f64)
+    for k in 0..u.len() {
+        let now = if k >= whole { u[k - whole] } else { before }
+        let past = if k >= whole + 1 { u[k - whole - 1] } else { before }
+        let y = s.d.at(0, 0) * (if late > 0.0 { past } else { now })
+        for i in 0..n { y += s.c.at(0, i) * x[i] }
+        out.forced.push(y)
+        x = [row_times(full.a, i, x) + early.at(i, 0) * past + last.constant.at(i, 0) * now for i in 0..n]
+    }
+    if held {
+        let reads = s.c.clone()
+        for _ in 0..n { out.free.push([]) }
+        for _ in 0..u.len() {
+            for i in 0..n { out.free[i].push(reads.at(0, i)) }
+            reads = reads.mul(full.a)
+        }
+    }
+    out
+}
+
+priv fn row_times(a: Matrix, i: u64, x: [f64]) -> f64 {
+    let sum: f64 = 0.0
+    for j in 0..x.len() { sum += a.at(i, j) * x[j] }
+    sum
+}
+
+/// The model with the best gain, or the one given, and the best state and offset for the training samples. Fails with `NoExcitation` if
+/// the samples do not tell these apart.
+priv fn profiled(record: Record, search: ProcessSearch, model: ProcessModel, gain: Option<f64>) -> ProcessTry fails { Error } {
+    let unit = ProcessModel { gain: 1.0, ..model.clone() }
+    let s = unit.without_delay()?
+    let t = record.training
+    let whole = courses(s, record.input, record.dt, model.delay, search.state)?
+    let columns: Vec<Vec<f64>> = []
+    if gain is .None { columns.push(whole.forced.clone()) }
+    for f in whole.free { columns.push(f.clone()) }
+    if search.offset { columns.push(Vec.filled(record.input.len(), 1.0f64)) }
+    if t < 10 * columns.len() { fail .TooFewSamples }
+    let known = gain ?? 0.0
+    let target: Vec<f64> = [record.output[i] - known * whole.forced[i] for i in 0..t]
+    let (found, condition) = told_apart(columns, target)?
+    let size = gain ?? found[0]
+    if search.bounds.gain is .Some((low, high)) && (size < low || size > high) { fail .OutOfBounds }
+    let skip: u64 = if gain is .None { 1 } else { 0 }
+    let offset = if search.offset { found[columns.len() - 1] } else { 0.0 }
+    let predicted: Vec<f64> = [known * v for v in whole.forced]
+    for j in 0..columns.len() { for i in 0..predicted.len() { predicted[i] += found[j] * columns[j][i] } }
+    if search.held_out != .Continued {
+        let rest = record.input[t..]
+        let again = courses(s, rest, record.dt, model.delay, search.held_out == .Estimated)?
+        let later: Vec<f64> = [size * v + offset for v in again.forced]
+        if search.held_out == .Estimated {
+            if search.skip < s.states() { fail .TooFewSamples }
+            let left: Vec<f64> = [record.output[t + i] - later[i] for i in 0..search.skip]
+            let short = [f[..search.skip].to_vec() for f in again.free]
+            let (x, _) = told_apart(short, left)?
+            for j in 0..x.len() { for i in 0..later.len() { later[i] += x[j] * again.free[j][i] } }
+        }
+        for i in 0..later.len() { predicted[t + i] = later[i] }
+    }
+    if !finite(predicted) { fail .Overflow }
+    let errors: Vec<f64> = [record.output[i] - predicted[i] for i in 0..t]
+    ProcessTry {
+        x: [],
+        model: ProcessModel { gain: size, ..model.clone() },
+        state: if search.state { found[skip..skip + s.states()].to_vec() } else { Vec.filled(s.states(), 0.0f64) },
+        offset,
+        condition,
+        cost: squares(errors),
+        errors,
+        predicted,
+    }
+}
+
+/// The multiples of the columns that add up nearest `y`, and the condition number, the columns scaled alike.
+priv fn told_apart(columns: [Vec<f64>], y: [f64]) -> (Vec<f64>, f64) fails { Error } {
+    let k = columns.len()
+    if k == 0 { return ([], 1.0) }
+    let m = Matrix.zeros(y.len(), k)
+    let size = Vec.filled(k, 0.0f64)
+    for j in 0..k {
+        size[j] = std.f64.sqrt(squares(columns[j][..y.len()]))
+        if !(size[j] > 0.0) || !size[j].is_finite() { fail .NoExcitation }
+        for i in 0..y.len() { m.data[i * k + j] = columns[j][i] / size[j] }
+    }
+    let (_, values) = left_vectors(m.transpose().mul(m))?
+    let condition = std.f64.sqrt(values[0] / std.num.max(values[k - 1], EPS * EPS))
+    // The square of the condition number shows down to rounding.
+    if values[k - 1] <= 1e-14 * values[0] { fail .NoExcitation }
+    let x = least_squares(m, y)?
+    ([x[j] / size[j] for j in 0..k], condition)
+}
+
+/// None for models that have no response, or that the record says nothing about.
+priv fn attempt(record: Record, shape: ProcessShape, search: ProcessSearch, axes: [Axis], x: [f64]) -> Option<ProcessTry> fails { Error } {
+    let t = try { profiled(record, search, model_at(axes, shape, x), .None)? } catch {
+        Error.NoExcitation | Error.OutOfBounds | Error.Overflow | Error.NotConverged | Error.Inaccurate { .. } => return .None,
+        e => fail e,
+    }
+    t.x = x.to_vec()
+    .Some(t)
+}
+
+/// From `x`, damped least-squares steps while they help. Returns the best model, the trials made, and whether nothing helped any more.
+priv fn descend(record: Record, shape: ProcessShape, search: ProcessSearch, axes: [Axis], x: [f64], most: u64) -> (Option<ProcessTry>, u64, bool) fails { Error } {
+    let k = x.len()
+    let start = attempt(record, shape, search, axes, x)?
+    let trials: u64 = 1
+    if start is .None { return (.None, trials, false) }
+    let best: Vec<ProcessTry> = []
+    if start is .Some(t) { best.push(t.clone()) }
+    let floor = 1e-26 * squares(record.output[..record.training])
+    let damping: f64 = 1e-3
+    while trials + k + 1 <= most {
+        if best[0].cost <= floor { return (.Some(best[0].clone()), trials, true) }
+        let before = best[0].cost
+        let slopes = Matrix.zeros(record.training, k)
+        for j in 0..k {
+            let h = if best[0].x[j] > 0.5 { -1e-7f64 } else { 1e-7f64 }
+            let near = best[0].x.clone()
+            near[j] += h
+            trials += 1
+            let .Some(t) = attempt(record, shape, search, axes, near)? else { continue }
+            for i in 0..record.training { slopes.data[i * k + j] = (best[0].errors[i] - t.errors[i]) / h }
+        }
+        let held = Vec.filled(k, false)
+        while damping <= 1e8 && trials < most {
+            let kept = slopes.clone()
+            for j in 0..k { if held[j] { for i in 0..kept.rows { kept.data[i * k + j] = 0.0 } } }
+            let step = damped_step(kept, best[0].errors, damping)?
+            let next = best[0].x.clone()
+            let blocked = false
+            for j in 0..k {
+                if !held[j] && (next[j] <= 0.0 && step[j] < 0.0 || next[j] >= 1.0 && step[j] > 0.0) {
+                    held[j] = true
+                    blocked = true
+                }
+                next[j] = std.num.max(0.0, std.num.min(next[j] + step[j], 1.0))
+            }
+            if blocked { continue }
+            trials += 1
+            let found = attempt(record, shape, search, axes, next)?
+            if found is .Some(t) && t.cost < best[0].cost {
+                best = [t.clone()]
+                damping = std.num.max(damping * 0.2, 1e-12)
+                break
+            }
+            damping *= 10.0
+        }
+        if best[0].cost >= before * (1.0 - 1e-9) { return (.Some(best[0].clone()), trials, damping > 1e8 || best[0].cost < before) }
+    }
+    (.Some(best[0].clone()), trials, false)
+}
+
+priv fn finished(record: Record, search: ProcessSearch, t: ProcessTry) -> ProcessFit fails { Error } {
+    // The state found is that of the model of gain 1.
+    let unit = ProcessModel { gain: 1.0, ..t.model.clone() }.without_delay()?
+    let whole = computed(unit.a.clone(), unit.b.scale(t.model.gain), unit.c.clone(), unit.d.scale(t.model.gain), 0.0)?
+    whole.set_input_delay([t.model.delay])?
+    ProcessFit {
+        model: t.model.clone(),
+        system: whole,
+        state: t.state.clone(),
+        offset: t.offset,
+        close: closeness_of(record, t.predicted, search.skip),
+        condition: t.condition,
+        trials: 1,
+        converged: true,
+        at_bounds: [],
+    }
+}

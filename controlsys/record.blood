@@ -1,0 +1,117 @@
+/// Records of one input and one output, and how near a model comes to them.
+namespace controlsys
+
+/// An input that holds between samples and the output at the same samples. A fit looks at the first `training` of them; the
+/// rest, at least 3, only show how good it is.
+@derive(std.Eq, std.Show)
+pub struct Record { pub input: Vec<f64>, pub output: Vec<f64>, pub dt: f64, pub training: u64 }
+
+/// The state a model has at the first sample held out.
+@derive(Copy, std.Eq, std.Show)
+pub enum HeldOutStart {
+    /// The one it has reached.
+    Continued,
+    /// Zero, with no input before.
+    AtRest,
+    /// The one that fits the samples that are skipped best.
+    Estimated,
+}
+
+/// How near the output of a fitted model comes. Errors are root mean squares over that of the output about its mean: 0 is
+/// exact, and a constant does no better than 1.
+@derive(std.Eq, std.Show)
+pub struct Closeness {
+    /// The output of the model for the whole record.
+    pub predicted: Vec<f64>,
+    pub training: f64,
+    pub held_out: f64,
+    /// The error over the samples held out of a constant, the mean output of the others. A model that comes no nearer is of no use.
+    pub mean_alone: f64,
+    /// The correlation of each error held out with the one before. None if the errors are constant. Far from 0, there is
+    /// more to find.
+    pub lag_one: Option<f64>,
+    /// The largest correlation of the errors held out with the input up to 19 samples before.
+    pub with_input: f64,
+}
+
+priv fn check_record(r: Record, skip: u64) fails { Error } {
+    if !(r.dt > 0.0) || !r.dt.is_finite() { fail .InvalidSampleTime }
+    if r.input.len() != r.output.len() { fail .DimensionMismatch }
+    if r.training < 20 || r.input.len() < r.training + skip + 3 { fail .TooFewSamples }
+    if !finite(r.input) || !finite(r.output) { fail .NotFinite }
+    let (low, high) = (r.input[0], r.input[0])
+    for u in r.input[..r.training] {
+        low = std.num.min(low, u)
+        high = std.num.max(high, u)
+    }
+    if high - low <= 1e-12 * std.num.max(low.abs(), high.abs()) { fail .NoExcitation }
+}
+
+priv fn closeness_of(r: Record, predicted: Vec<f64>, skip: u64) -> Closeness {
+    let from = r.training + skip
+    let errors = [r.output[k] - predicted[k] for k in 0..r.output.len()]
+    let mean = mean_of(r.output[..r.training])
+    let baseline = [r.output[k] - mean for k in from..r.output.len()]
+    let late = errors[from..]
+    let largest: f64 = 0.0
+    for lag in 0u64..std.num.min(20, late.len() - 1) { largest = std.num.max(largest, (correlation(late[lag..], r.input[from..r.input.len() - lag]) ?? 0.0).abs()) }
+    Closeness {
+        training: relative_error(r.output[..r.training], errors[..r.training]),
+        held_out: relative_error(r.output[from..], late),
+        mean_alone: relative_error(r.output[from..], baseline),
+        lag_one: correlation(late[1..], late[..late.len() - 1]),
+        with_input: largest,
+        predicted: predicted.clone(),
+    }
+}
+
+priv fn mean_of(x: [f64]) -> f64 {
+    let sum: f64 = 0.0
+    for v in x { sum += v }
+    sum / x.len().to_f64()
+}
+
+priv fn relative_error(y: [f64], errors: [f64]) -> f64 {
+    let mean = mean_of(y)
+    let (spread, energy, sum): (f64, f64, f64) = (0.0, 0.0, 0.0)
+    for i in 0..y.len() {
+        spread += (y[i] - mean) * (y[i] - mean)
+        energy += y[i] * y[i]
+        sum += errors[i] * errors[i]
+    }
+    if sum == 0.0 { 0.0 } else { std.f64.sqrt(sum / std.num.max(spread, energy * 1e-12)) }
+}
+
+/// None if either is constant.
+priv fn correlation(x: [f64], y: [f64]) -> Option<f64> requires x.len() == y.len() && x.len() > 0 {
+    let (mx, my) = (mean_of(x), mean_of(y))
+    let (xy, xx, yy): (f64, f64, f64) = (0.0, 0.0, 0.0)
+    for i in 0..x.len() {
+        xy += (x[i] - mx) * (y[i] - my)
+        xx += (x[i] - mx) * (x[i] - mx)
+        yy += (y[i] - my) * (y[i] - my)
+    }
+    let whole = std.f64.sqrt(xx) * std.f64.sqrt(yy)
+    if whole > 0.0 { .Some(std.num.max(-1.0, std.num.min(1.0, xy / whole))) } else { .None }
+}
+
+/// The step that brings `errors` nearest 0 if they fall by `slopes` times it, held back by `damping`.
+priv fn damped_step(slopes: Matrix, errors: [f64], damping: f64) -> Vec<f64> fails { Error } {
+    let (n, k) = (slopes.rows, slopes.cols)
+    let size = Vec.filled(k, 0.0f64)
+    for i in 0..n { for j in 0..k { size[j] = std.f64.hypot(size[j], slopes.at(i, j)) } }
+    let m = Matrix.zeros(n + k, k)
+    let hold = std.f64.sqrt(damping)
+    for i in 0..n { for j in 0..k { if size[j] > 0.0 { m.data[i * k + j] = slopes.at(i, j) / size[j] } } }
+    for j in 0..k { m.data[(n + j) * k + j] = hold }
+    let y = errors.to_vec()
+    for _ in 0..k { y.push(0.0) }
+    let step = least_squares(m, y)?
+    [if size[j] > 0.0 { step[j] / size[j] } else { 0.0 } for j in 0..k]
+}
+
+priv fn squares(x: [f64]) -> f64 {
+    let sum: f64 = 0.0
+    for v in x { sum += v * v }
+    sum
+}

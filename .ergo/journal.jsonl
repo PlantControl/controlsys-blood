@@ -260,3 +260,6 @@
 {"version":1,"task_id":"IUILNU","kind":"claim","at":"2026-12-23T10:58:39.126557Z","agent":"claude-opus-5-6@macbook"}
 {"version":1,"task_id":"IUILNU","kind":"done","at":"2026-12-23T11:03:50.39899Z","agent":"claude-opus-5-6@macbook","text":"Tunable, Goal, ControlLoop, systune, grid_tune, looptune. Hard goals out of reach are listed in TunedLoop.missed. Unstable loops meet no goal, unlike Go."}
 {"version":1,"task_id":"QEZ4PG","kind":"claim","at":"2026-12-23T11:03:50.426038Z","agent":"claude-opus-5-6@macbook"}
+{"version":1,"task_id":"QEZ4PG","kind":"done","at":"2026-12-23T11:13:21.996678Z","agent":"claude-opus-5-6@macbook","text":"era, estimate_response, fit_process, fit_states. Noise-free records return the model; noisy fits at least as near as Go's. Multi-input H1 differs from Go, whose estimate is wrong there (static gain [1 2] not recovered)."}
+{"version":1,"task_id":"UK6CE3","kind":"claim","at":"2026-12-23T11:13:22.02631Z","agent":"claude-opus-5-6@macbook"}
+{"version":1,"task_id":"UK6CE3","kind":"done","at":"2026-12-23T11:13:22.049852Z","agent":"claude-opus-5-6@macbook","text":"linearize, Ekf with predict and update. Equals the Kalman filter and batch least squares on linear models."}

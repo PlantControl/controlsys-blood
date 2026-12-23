@@ -1,0 +1,95 @@
+namespace controlsys
+
+/// An input that moves at every sample, the same each time.
+priv fn stir(count: u64) -> Vec<f64> { [std.f64.sin(1.3 * (k * k).to_f64()) + 0.5 * std.f64.cos(0.37 * k.to_f64()) for k in 0..count] }
+
+priv fn column(x: [f64]) -> Matrix { matrix(x.len(), 1, x) }
+
+test "a transform of any length is the sum it stands for" {
+    for n in [1u64, 2, 7, 12, 30, 49] {
+        let x = [at(std.f64.sin(2.0 * (k * k).to_f64()), std.f64.cos(k.to_f64())) for k in 0..n]
+        let got = fourier(x)
+        for k in 0..n {
+            let sum = dblas.Complex.zero()
+            for t in 0..n { sum = sum.add(x[t].mul(turned_by(k * t % n, n))) }
+            assert got[k].sub(sum).abs() <= 1e-13 * n.to_f64()
+        }
+    }
+}
+
+test "an impulse response returns the model that made it" {
+    let s = System.of(
+        matrix(3, 3, [0.8, 0.3, 0.0, -0.3, 0.8, 0.1, 0.0, 0.0, -0.5]), matrix(3, 2, [1.0, 0.0, 0.5, 1.0, -1.0, 2.0]),
+        matrix(2, 3, [1.0, 0.0, 1.0, 0.0, 1.0, -1.0]), matrix(2, 2, [0.1, 0.2, 0.3, 0.4]), 0.5,
+    )?
+    let markov: Vec<Matrix> = [s.d.clone()]
+    let state = s.b.clone()
+    for _ in 0..12 {
+        markov.push(s.c.mul(state))
+        state = s.a.mul(state)
+    }
+    let found = era(markov, 3, 0.5)?
+    assert differ(found.system, s, [0.0, 0.7, 3.0])? <= 1e-12
+    assert found.singular_values.len() == 12 && found.singular_values[2] > 1e-2 && found.singular_values[3] < 1e-13
+    assert (try { let _ = era(markov, 4, 0.5)?; false } catch { e => e == Error.InvalidOrder })
+    assert (try { let _ = era(markov, 0, 0.5)?; false } catch { e => e == Error.InvalidOrder })
+    assert (try { let _ = era(markov[..2], 1, 0.5)?; false } catch { e => e == Error.TooFewSamples })
+    assert (try { let _ = era(markov, 3, 0.0)?; false } catch { e => e == Error.InvalidSampleTime })
+}
+
+test "responses are estimated from noisy records as in Go controlsys" {
+    for t in spectral_fixtures() {
+        let (u, y) = (column(t.u), column(t.y))
+        for which in [Estimator.H1, Estimator.H2, Estimator.Ratio] {
+            let got = estimate_response(u, y, 0.5, .Some(t.segment), .Some(t.overlap), .Hann, which)?
+            let omega = got.response.frequencies()
+            assert omega.len() == t.omega.len() && (which == .Ratio) == got.coherence.is_empty()
+            for k in 0..omega.len() {
+                assert (omega[k] - t.omega[k]).abs() <= 1e-13
+                let z = match which {
+                    .H1 => at(t.h1[2 * k], t.h1[2 * k + 1]),
+                    .H2 => at(t.h2[2 * k], t.h2[2 * k + 1]),
+                    .Ratio => at(t.ratio[2 * k], t.ratio[2 * k + 1]),
+                }
+                assert got.response.at(k, 0, 0).sub(z).abs() <= 1e-9 * (1.0 + z.abs())
+                if which != .Ratio { assert (got.coherence[k] - t.coherence[k]).abs() <= 1e-12 }
+            }
+        }
+    }
+}
+
+test "a periodic record without noise returns the response itself, for several inputs too" {
+    // After many periods of 24 samples the model repeats itself too, and each segment is one period.
+    let s = wide_model(0.5)?
+    let (n, periods) = (24u64, 40u64)
+    let (p, m) = (s.outputs(), s.inputs())
+    let u = Matrix.zeros(n * periods, m)
+    for k in 0..u.rows { for j in 0..m { u.data[k * m + j] = std.f64.sin((k % n * (k % n) * (j + 1) + 5 * j).to_f64()) + 0.3 * std.f64.cos(((k / n) * (j + 2)).to_f64()) } }
+    // A static gain needs no periods: this mix of inputs differs from segment to segment.
+    let gain = matrix(1, 2, [1.0, 2.0])
+    let two = part(u, 0, 0, u.rows, 2)
+    let found = estimate_response(two, two.mul(gain.transpose()), 0.5, .Some(n), .Some(5), .Hamming)?
+    for k in 0..found.response.frequencies().len() {
+        assert found.response.at(k, 0, 0).sub(real(1.0)).abs() <= 1e-9 && found.response.at(k, 0, 1).sub(real(2.0)).abs() <= 1e-9
+    }
+    // One input at a time, the model's own response.
+    for j in 0..m {
+        let all: Vec<u64> = [i for i in 0..p]
+        let one = s.select_by_index([j], all)?
+        let x = [std.f64.sin((k % n * (k % n)).to_f64()) for k in 0..n * periods]
+        let y = one.simulate(column(x), 0.5, Vec.filled(one.states(), 0.0f64))?
+        let late = estimate_response(part(column(x), n * (periods - 1), 0, n, 1), part(y, n * (periods - 1), 0, n, p), 0.5, .Some(n), .Some(0), .Rectangular, .Ratio)?
+        let want = one.frequency_response(late.response.frequencies())?
+        for k in 0..late.response.frequencies().len() { for i in 0..p { assert late.response.at(k, i, 0).sub(want.at(k, i, 0)).abs() <= 1e-6 } }
+    }
+}
+
+test "response estimates refuse records that cannot show it" {
+    let u = column(stir(40))
+    assert (try { let _ = estimate_response(u, u, 0.5, .Some(41))?; false } catch { e => e == Error.TooFewSamples })
+    assert (try { let _ = estimate_response(u, u, 0.5, .Some(8), .Some(8))?; false } catch { e => e == Error.InvalidOverlap })
+    assert (try { let _ = estimate_response(u.scale(0.0), u, 0.5)?; false } catch { e => e == Error.NoExcitation })
+    assert (try { let _ = estimate_response(beside(u, u), u, 0.5, .Some(8))?; false } catch { e => e == Error.NoExcitation })
+    assert (try { let _ = estimate_response(beside(u, u), u, 0.5, .Some(8), .None, .Hann, .Ratio)?; false } catch { e => e == Error.NotSingleLoop })
+    assert (try { let _ = estimate_response(u, u, 0.5, .Some(8), .None, .Given { weights: [1.0] })?; false } catch { e => e == Error.DimensionMismatch })
+}

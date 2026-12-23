@@ -1,0 +1,170 @@
+/// Models from impulse responses, and frequency responses from records.
+namespace controlsys
+
+/// A model and the singular values of the Hankel matrix it came from, which show the order: those of states that are
+/// noise are small and alike.
+@derive(std.Eq, std.Show)
+pub struct Realization { pub system: System, pub singular_values: Vec<f64> }
+
+/// The discrete model of `order` states whose impulse response is nearest `markov`, the response to a unit impulse at
+/// samples 0, 1 and so on, each with a row for every output and a column for every input. Fails with `InvalidOrder` if the
+/// response has fewer states in it than `order`. The Eigensystem Realization Algorithm, Go controlsys `ERA`.
+pub fn era(markov: [Matrix], order: u64, dt: f64) -> Realization fails { Error } {
+    if !(dt > 0.0) || !dt.is_finite() { fail .InvalidSampleTime }
+    if markov.len() < 3 { fail .TooFewSamples }
+    let (p, m) = (markov[0].rows, markov[0].cols)
+    for y in markov {
+        if y.rows != p || y.cols != m || p == 0 || m == 0 { fail .DimensionMismatch }
+        for v in y.data { if !v.is_finite() { fail .NotFinite } }
+    }
+    let r = (markov.len() - 1) / 2
+    let (rows, cols) = (r * p, r * m)
+    let k = std.num.min(rows, cols)
+    if order == 0 || order > k { fail .InvalidOrder }
+    let (first, next) = (Matrix.zeros(rows, cols), Matrix.zeros(rows, cols))
+    for i in 0..r {
+        for j in 0..r {
+            put(mut first, i * p, j * m, markov[i + j + 1])
+            put(mut next, i * p, j * m, markov[i + j + 2])
+        }
+    }
+    let (u, vt, values) = (Matrix.zeros(rows, k), Matrix.zeros(k, cols), Vec.filled(k, 0.0f64))
+    if !dlapack.dgesvd(.Thin, .Thin, rows, cols, first.data, cols, mut values, mut u.data, k, mut vt.data, cols) { fail .NotConverged }
+    if values[order - 1] <= std.num.max(rows, cols).to_f64() * EPS * values[0] { fail .InvalidOrder }
+    let (left, right) = (part(u, 0, 0, rows, order), part(vt, 0, 0, order, cols))
+    let a = left.transpose().mul(next).mul(right.transpose())
+    let (b, c) = (part(right, 0, 0, order, m), part(left, 0, 0, p, order))
+    for i in 0..order {
+        let size = std.f64.sqrt(values[i])
+        for j in 0..order { a.data[i * order + j] /= size * std.f64.sqrt(values[j]) }
+        for j in 0..m { b.data[i * m + j] *= size }
+        for j in 0..p { c.data[j * order + i] *= size }
+    }
+    Realization { system: computed(move a, move b, move c, markov[0].clone(), dt)?, singular_values: values }
+}
+
+/// What each segment of a record is multiplied by, to keep its ends from mattering.
+@derive(std.Eq, std.Show)
+pub enum Taper { Hann, Hamming, Rectangular, Given { weights: Vec<f64> } }
+
+/// How to weigh inputs against outputs.
+@derive(Copy, std.Eq, std.Show)
+pub enum Estimator {
+    /// Right on average if the noise is in the outputs. For any number of inputs that are not the same signal.
+    H1,
+    /// Right on average if the noise is in the input. For one input and one output.
+    H2,
+    /// One transform of the output over one of the input, from the first segment alone. For one input.
+    Ratio,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ResponseEstimate {
+    /// At the multiples of `2 pi / (segment dt)` where the inputs have power and differ.
+    pub response: FrequencyResponse,
+    /// How much of each output's power goes along with each input, from 0 to 1, at each frequency and by rows as the
+    /// response. Empty for `Ratio`.
+    pub coherence: Vec<f64>,
+}
+
+/// The frequency response from records of the inputs and outputs, a row for each sample and a column for each signal,
+/// averaged over segments of `segment` samples that share `overlap` of them. By default a segment is 256 samples, or all if
+/// there are fewer, and half are shared. Go controlsys `FreqRespEst`, and MATLAB `tfestimate`. With more than one
+/// input Go controlsys divides by the inputs' spectrum transposed, which is wrong unless it is real.
+pub fn estimate_response(
+    input: Matrix,
+    output: Matrix,
+    dt: f64,
+    segment: Option<u64> = .None,
+    overlap: Option<u64> = .None,
+    taper: Taper = .Hann,
+    estimator: Estimator = .H1,
+) -> ResponseEstimate fails { Error } {
+    if !(dt > 0.0) || !dt.is_finite() { fail .InvalidSampleTime }
+    let (count, m, p) = (input.rows, input.cols, output.cols)
+    if output.rows != count || m == 0 || p == 0 { fail .DimensionMismatch }
+    if !finite(input.data) || !finite(output.data) { fail .NotFinite }
+    if estimator != .H1 && m != 1 || estimator == .H2 && p != 1 { fail .NotSingleLoop }
+    let n = segment ?? std.num.min(256, count)
+    let shared = overlap ?? n / 2
+    if n == 0 || n > count { fail .TooFewSamples }
+    if shared >= n { fail .InvalidOverlap }
+    let segments = if estimator == .Ratio { 1 } else { (count - shared) / (n - shared) }
+    if segments < m { fail .TooFewSamples }
+    let window = taper.weights_for(n)?
+    let bins = n / 2 + 1
+    let q = m + p
+    // All products of two signals, the first conjugated, inputs before outputs.
+    let power = Vec.filled(bins * q * q, dblas.Complex.zero())
+    for s in 0..segments {
+        let start = s * (n - shared)
+        let spectra: Vec<Vec<dblas.Complex>> = []
+        for c in 0..q {
+            let x: Vec<dblas.Complex> = [real(window[k] * (if c < m { input.at(start + k, c) } else { output.at(start + k, c - m) })) for k in 0..n]
+            spectra.push(fourier(x))
+        }
+        for f in 0..bins { for i in 0..q { for j in 0..q {
+            let at = (f * q + i) * q + j
+            power[at] = power[at].add(spectra[i][f].conj().mul(spectra[j][f]))
+        } } }
+    }
+    let most: f64 = 0.0
+    for f in 0..bins { for i in 0..m { most = std.num.max(most, power[(f * q + i) * q + i].re) } }
+    let (omega, values, coherence): (Vec<f64>, Vec<dblas.Complex>, Vec<f64>) = ([], [], [])
+    for f in 0..bins {
+        let here = power[f * q * q..(f + 1) * q * q]
+        let found: Option<Vec<dblas.Complex>> = if estimator == .H2 { by_output(here, most) } else { by_input(here, m, p, most, segments)? }
+        let .Some(h) = found else { continue }
+        omega.push(2.0 * std.f64.PI * f.to_f64() / (n.to_f64() * dt))
+        for v in h { values.push(v) }
+        if estimator == .Ratio { continue }
+        for i in m..q { for j in 0..m {
+            let whole = here[i * q + i].re * here[j * q + j].re
+            let size = here[j * q + i].abs()
+            coherence.push(if whole > 0.0 { std.num.min(size * size / whole, 1.0) } else { 0.0 })
+        } }
+    }
+    if omega.is_empty() { fail .NoExcitation }
+    ResponseEstimate { response: FrequencyResponse.of(omega, p, m, values, dt)?, coherence }
+}
+
+priv fn Taper.weights_for(t: Taper, n: u64) -> Vec<f64> fails { Error } {
+    let last = std.num.max(n, 2).to_f64() - 1.0
+    match t {
+        .Rectangular => Vec.filled(n, 1.0f64),
+        .Hann => if n < 3 { Vec.filled(n, 1.0f64) } else { [0.5 - 0.5 * std.f64.cos(2.0 * std.f64.PI * k.to_f64() / last) for k in 0..n] },
+        .Hamming => if n < 3 { Vec.filled(n, 1.0f64) } else { [0.54 - 0.46 * std.f64.cos(2.0 * std.f64.PI * k.to_f64() / last) for k in 0..n] },
+        .Given { weights } => {
+            if weights.len() != n { fail .DimensionMismatch }
+            if !finite(weights) { fail .NotFinite }
+            weights.clone()
+        },
+    }
+}
+
+/// `h` with `h * u u^H = y u^H`. None if some mix of the inputs has no power.
+priv fn by_input(power: [dblas.Complex], m: u64, p: u64, most: f64, segments: u64) -> Option<Vec<dblas.Complex>> fails { Error } {
+    let q = m + p
+    let inputs: Vec<dblas.Complex> = [power[(k / m) * q + k % m] for k in 0..m * m]
+    let twice = Matrix.zeros(2 * m, 2 * m)
+    for i in 0..m { for j in 0..m {
+        let v = inputs[i * m + j]
+        twice.data[i * 2 * m + j] = v.re
+        twice.data[(m + i) * 2 * m + m + j] = v.re
+        twice.data[i * 2 * m + m + j] = -v.im
+        twice.data[(m + i) * 2 * m + j] = v.im
+    } }
+    let (_, sizes) = left_vectors(twice)?
+    if sizes[2 * m - 1] <= 4.0 * (m + segments).to_f64() * EPS * sizes[0] || sizes[0] <= EPS * most { return .None }
+    let x: Vec<dblas.Complex> = [power[(k / p) * q + m + k % p] for k in 0..m * p]
+    let _ = settle(m, p, inputs, mut x)?
+    let out: Vec<dblas.Complex> = [x[(k % m) * p + k / m] for k in 0..p * m]
+    .Some(out)
+}
+
+/// `y y^H / u y^H` for one input and one output.
+priv fn by_output(power: [dblas.Complex], most: f64) -> Option<Vec<dblas.Complex>> {
+    let (uu, uy, yy) = (power[0].re, power[1], power[3].re)
+    if uu <= EPS * most || uy.abs() <= EPS * std.f64.sqrt(uu * yy) { return .None }
+    .Some([real(yy).div(uy.conj())])
+}

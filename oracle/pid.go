@@ -60,7 +60,7 @@ func pidFixtures() *file {
 				best = []float64{k.Kp, k.Ki, k.Kd, k.Tf}
 			}
 			f.add(
-				floats(p.num), floats(p.den), float(p.dt), float(p.delay), "." + kind, float(p.wc), float(p.pm), floats(placed), floats(found), floats(best),
+				floats(p.num), floats(p.den), float(p.dt), float(p.delay), "."+kind, float(p.wc), float(p.pm), floats(placed), floats(found), floats(best),
 			)
 		}
 	}

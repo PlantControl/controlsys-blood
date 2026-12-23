@@ -1,0 +1,38 @@
+/// Discrete Fourier transforms of any length.
+namespace controlsys
+
+/// `sum x[t] exp(-2 pi i k t / n)` for each `k` below `n`, in steps that grow with `n` times its prime factors.
+priv fn fourier(x: [dblas.Complex]) -> Vec<dblas.Complex> {
+    let n = x.len()
+    if n < 2 { return x.to_vec() }
+    let p = least_factor(n)
+    let m = n / p
+    let turn = [turned_by(k, n) for k in 0..n]
+    let parts: Vec<Vec<dblas.Complex>> = []
+    for r in 0..p {
+        let every: Vec<dblas.Complex> = [x[r + p * t] for t in 0..m]
+        parts.push(fourier(every))
+    }
+    let out = Vec.filled(n, dblas.Complex.zero())
+    for k in 0..n {
+        let sum = parts[0][k % m]
+        for r in 1..p { sum = sum.add(turn[r * k % n].mul(parts[r][k % m])) }
+        out[k] = sum
+    }
+    out
+}
+
+/// `exp(-2 pi i k / n)`.
+priv fn turned_by(k: u64, n: u64) -> dblas.Complex {
+    let angle = -2.0 * std.f64.PI * k.to_f64() / n.to_f64()
+    dblas.Complex { re: std.f64.cos(angle), im: std.f64.sin(angle) }
+}
+
+priv fn least_factor(n: u64) -> u64 requires n > 1 {
+    let p: u64 = 2
+    while p * p <= n {
+        if n % p == 0 { return p }
+        p += 1
+    }
+    n
+}

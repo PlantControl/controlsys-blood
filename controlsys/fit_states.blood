@@ -1,0 +1,217 @@
+/// State-space models of one input and one output from records of any input.
+namespace controlsys
+
+@derive(Copy, std.Eq, std.Show)
+pub struct StatesSearch {
+    /// The numbers of states to try.
+    pub least: u64 = 1,
+    pub most: u64 = 6,
+    /// Whole samples of input delay, which take up no states.
+    pub delay: u64 = 0,
+    /// Whether the output follows the delayed input at once.
+    pub feedthrough: bool = false,
+    /// Whether the record starts at rest with no input before. If not, what came before is found too.
+    pub at_rest: bool = false,
+    pub held_out: HeldOutStart = .Continued,
+    /// Samples left out after the training ones when the errors of the others are measured.
+    pub skip: u64 = 0,
+}
+
+/// The model of one order.
+@derive(std.Eq, std.Show)
+pub struct StatesFit {
+    pub order: u64,
+    /// Its delay is that of the input.
+    pub system: System,
+    /// The coefficients in falling powers of `z`, the delay left out.
+    pub num: Vec<f64>,
+    pub den: Vec<f64>,
+    /// What the states before the record add to each of the first `order` outputs, less what goes through these outputs, and then the
+    /// inputs before the record, the last first, that still matter after those. Empty if the record starts at rest.
+    pub before: Vec<f64>,
+    pub close: Closeness,
+    pub stable: bool,
+    /// Whether the search ended where no step made the errors smaller.
+    pub converged: bool,
+}
+
+/// The fits that were found, by order, and which one to use: the least order whose error over the samples held out is within 1% of
+/// the least. `failed` has the orders without a fit and why.
+@derive(std.Eq, std.Show)
+pub struct StatesFits { pub fits: Vec<StatesFit>, pub selected: u64, pub failed: Vec<(u64, Error)> }
+
+/// Errors held out below this are rounding, and do not tell orders apart.
+priv const SAME_ERROR: f64 = 1e-8
+
+/// Steps before a fit is given up as not converged.
+priv const FIT_STEPS: u64 = 100
+
+/// The discrete models whose outputs, not told of the measured ones, come nearest the training part of a record. Each starts from a
+/// linear regression on past inputs and outputs. Go controlsys `IdentifyIOStateSpace`, and MATLAB `ssest`. If no order has a fit, it
+/// fails as the least one did.
+pub fn fit_states(record: Record, search: StatesSearch = StatesSearch {}) -> StatesFits fails { Error } {
+    check_record(record, search.skip)?
+    if search.least == 0 || search.most < search.least { fail .InvalidOrder }
+    if search.held_out == .Estimated && search.skip < search.most + search.delay { fail .TooFewSamples }
+    let out = StatesFits { fits: [], selected: 0, failed: [] }
+    for n in search.least..search.most + 1 {
+        try { out.fits.push(fit_order(record, search, n)?) } catch { e => out.failed.push((n, e)) }
+    }
+    if out.fits.is_empty() {
+        let (_, why) = out.failed[0]
+        fail why
+    }
+    let best = std.f64.INFINITY
+    for f in out.fits { best = std.num.min(best, f.close.held_out) }
+    while out.fits[out.selected].close.held_out > std.num.max(1.01 * best, SAME_ERROR) { out.selected += 1 }
+    out
+}
+
+/// `y[k] = sum a[i] y[k - 1 - i] + sum b[i] u[k - late - i]`, with `n` of the `a` and `width` of the `b`.
+@derive(Copy)
+priv struct Recursion { n: u64, width: u64, late: u64 }
+
+/// Inputs before the record that matter after the first `n` outputs. What the others do is part of what is added to those.
+priv fn Recursion.earlier(r: Recursion) -> u64 { if r.late + r.width > r.n + 1 { r.late + r.width - 1 - r.n } else { 0 } }
+
+/// The output for the numbers `x`: the `a`, the `b`, and the terms before the record if there are more. With `slopes` its derivatives with
+/// respect to each of them. Fails with `Unstable` if it grows without bound.
+priv fn Recursion.run(r: Recursion, x: [f64], u: [f64], slopes: bool) -> (Vec<f64>, Matrix) fails { Error } {
+    let (n, k) = (r.n, x.len())
+    let fixed = n + r.width
+    let y: Vec<f64> = []
+    let d = Matrix.zeros(if slopes { u.len() } else { 0 }, k)
+    for t in 0..u.len() {
+        let sum: f64 = 0.0
+        if t < n && fixed + t < k {
+            sum += x[fixed + t]
+            if slopes { d.data[t * k + fixed + t] = 1.0 }
+        }
+        for i in 0..std.num.min(n, t) {
+            let past = t - 1 - i
+            sum += x[i] * y[past]
+            if slopes {
+                for c in 0..k { d.data[t * k + c] += x[i] * d.data[past * k + c] }
+                d.data[t * k + i] += y[past]
+            }
+        }
+        for i in 0..r.width {
+            if t >= r.late + i {
+                let v = u[t - r.late - i]
+                sum += x[n + i] * v
+                if slopes { d.data[t * k + n + i] += v }
+                continue
+            }
+            let back = r.late + i - t
+            let c = fixed + n + back - 1
+            if back <= r.earlier() && c < k {
+                sum += x[n + i] * x[c]
+                if slopes {
+                    d.data[t * k + n + i] += x[c]
+                    d.data[t * k + c] += x[n + i]
+                }
+            }
+        }
+        if !(sum.abs() < 1e100) { fail .Unstable }
+        y.push(sum)
+    }
+    (y, d)
+}
+
+/// The terms before the record that bring the output nearest `y`.
+priv fn Recursion.history(r: Recursion, x: [f64], u: [f64], y: [f64]) -> Vec<f64> fails { Error } {
+    let fixed = r.n + r.width
+    let count = r.n + r.earlier()
+    if u.len() < count { fail .TooFewSamples }
+    let all = x[..fixed].to_vec()
+    for _ in 0..count { all.push(0.0) }
+    let (from_rest, d) = r.run(all, u, true)?
+    let left: Vec<f64> = [y[t] - from_rest[t] for t in 0..y.len()]
+    least_squares(part(d, 0, fixed, u.len(), count), left)?
+}
+
+priv fn fit_order(record: Record, search: StatesSearch, n: u64) -> StatesFit fails { Error } {
+    let r = Recursion { n, width: if search.feedthrough { n + 1 } else { n }, late: if search.feedthrough { search.delay } else { search.delay + 1 } }
+    let (u, y) = (record.input[..record.training], record.output[..record.training])
+    let fixed = n + r.width
+    let from = std.num.max(n, r.late + r.width - 1)
+    if u.len() < from + 10 * fixed { fail .TooFewSamples }
+    let x = r.regression(u, y, from)?
+    if !search.at_rest { for v in r.history(x, u, y)? { x.push(v) } }
+    let (at, d) = r.run(x, u, true)?
+    let errors: Vec<f64> = [y[t] - at[t] for t in 0..y.len()]
+    let cost = squares(errors)
+    let (damping, converged) = (1e-3f64, false)
+    for _ in 0..FIT_STEPS {
+        if cost <= 1e-28 * squares(y) || damping > 1e12 {
+            converged = true
+            break
+        }
+        let step = damped_step(d, errors, damping)?
+        let next: Vec<f64> = [x[j] + step[j] for j in 0..x.len()]
+        // A step too long makes the output grow without bound.
+        let found: Option<(Vec<f64>, Matrix)> = try { .Some(r.run(next, u, true)?) } catch {
+            Error.Unstable => .None,
+            e => fail e,
+        }
+        let gained = false
+        if found is .Some((out, slopes)) {
+            let left: Vec<f64> = [y[t] - out[t] for t in 0..y.len()]
+            let new_cost = squares(left)
+            if new_cost < cost {
+                gained = true
+                converged = cost - new_cost < 1e-10 * cost
+                x = next.clone()
+                d = slopes.clone()
+                errors = left
+                cost = new_cost
+            }
+        }
+        if converged { break }
+        damping = if gained { std.num.max(damping * 0.3, 1e-12) } else { damping * 10.0 }
+    }
+    let (predicted, _) = r.run(x, record.input, false)?
+    if search.held_out != .Continued {
+        let rest = record.input[record.training..]
+        let only = x[..fixed].to_vec()
+        if search.held_out == .Estimated { for v in r.history(only, rest[..search.skip], record.output[record.training..record.training + search.skip])? { only.push(v) } }
+        let (later, _) = r.run(only, rest, false)?
+        for t in 0..later.len() { predicted[record.training + t] = later[t] }
+    }
+    let den: Vec<f64> = [1.0]
+    for a in x[..n] { den.push(-a) }
+    let num = x[n..fixed].to_vec()
+    let system = TransferFunction.single(num, den, record.dt)?.system()?
+    system.set_input_delay([search.delay.to_f64()])?
+    StatesFit {
+        order: n,
+        stable: system.is_stable()?,
+        system,
+        num,
+        den,
+        before: x[fixed..].to_vec(),
+        close: closeness_of(record, predicted, search.skip),
+        converged,
+    }
+}
+
+/// The numbers that give each output best from the measured ones before it. Fails with `NoExcitation` if several do equally well.
+priv fn Recursion.regression(r: Recursion, u: [f64], y: [f64], from: u64) -> Vec<f64> fails { Error } {
+    let columns: Vec<Vec<f64>> = []
+    for i in 0..r.n { columns.push(y[from - 1 - i..y.len() - 1 - i].to_vec()) }
+    for i in 0..r.width { columns.push(u[from - r.late - i..u.len() - r.late - i].to_vec()) }
+    let (rows, k) = (y.len() - from, columns.len())
+    let m = Matrix.zeros(rows, k)
+    for j in 0..k {
+        let size = std.f64.sqrt(squares(columns[j]))
+        if size == 0.0 { fail .NoExcitation }
+        for t in 0..rows { m.data[t * k + j] = columns[j][t] / size }
+    }
+    let values = Vec.filled(k, 0.0f64)
+    let none: [f64; 0] = []
+    let unused: [f64; 0] = []
+    if !dlapack.dgesvd(.Omit, .Omit, rows, k, m.data, k, mut values, mut none, 1, mut unused, 1) { fail .NotConverged }
+    if values[k - 1] <= 1e-10 * values[0] { fail .NoExcitation }
+    let x = least_squares(m, y[from..])?
+    [x[j] / std.f64.sqrt(squares(columns[j])) for j in 0..k]
+}

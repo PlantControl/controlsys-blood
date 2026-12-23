@@ -1,0 +1,109 @@
+namespace controlsys
+
+priv fn made_record(m: ProcessModel, count: u64, training: u64, dt: f64) -> Record fails { Error } {
+    let u = [if k < 3 { 0.0 } else { std.f64.sin(1.7 * ((k / 4) * (k / 4)).to_f64()) + 0.4 } for k in 0..count]
+    let s = m.system()?
+    let y = s.simulate(matrix(count, 1, u), dt, Vec.filled(s.states(), 0.0f64))?
+    Record { input: u, output: y.data.clone(), dt, training }
+}
+
+test "a record without noise returns the process that made it" {
+    let cases = [
+        (ProcessShape { poles: 1, delay: true }, ProcessModel { gain: 2.0, lags: [3.0], delay: 1.37 }),
+        (ProcessShape { poles: 2, delay: true }, ProcessModel { gain: -1.5, lags: [1.0, 4.0], delay: 0.8 }),
+        (ProcessShape { poles: 2, pair: true, delay: true }, ProcessModel { gain: 0.7, lags: [], pair: .Some((0.8, 0.3)), delay: 1.0 }),
+        (ProcessShape { poles: 2, zero: true }, ProcessModel { gain: 1.2, lags: [1.5, 5.0], lead: -2.0 }),
+        (ProcessShape { poles: 1, integrator: true, delay: true }, ProcessModel { gain: 0.4, lags: [2.0], integrator: true, delay: 0.6 }),
+        (ProcessShape { poles: 3, pair: true }, ProcessModel { gain: 3.0, lags: [2.5], pair: .Some((1.1, 0.5)) }),
+    ]
+    for (shape, m) in cases {
+        let r = made_record(m, 120, 90, 0.5)?
+        let f = fit_process(r, shape)?
+        assert f.converged && f.close.training <= 1e-7 && f.close.held_out <= 1e-7
+        assert (f.model.gain - m.gain).abs() <= 1e-5 && (f.model.lead - m.lead).abs() <= 1e-5 && (f.model.delay - m.delay).abs() <= 1e-5
+        assert f.model.lags.len() == m.lags.len()
+        for i in 0..m.lags.len() { assert (f.model.lags[i] - m.lags[i]).abs() <= 1e-4 }
+        if m.pair is .Some((w, damping)) {
+            let (got, d) = f.model.pair ?? (0.0, 0.0)
+            assert (got - w).abs() <= 1e-5 && (d - damping).abs() <= 1e-5
+        }
+    }
+}
+
+test "process fits to noisy records are at least as near as those of Go controlsys" {
+    for t in noisy_fixtures() {
+        let shape = ProcessShape { poles: t.poles, pair: t.pair, zero: t.zero, integrator: t.integrator, delay: t.delay }
+        let r = Record { input: t.u.clone(), output: t.y.clone(), dt: 0.5, training: 65 }
+        let f = fit_process(r, shape, ProcessSearch { state: t.state, offset: t.state })?
+        assert f.close.training <= t.training * (1.0 + 1e-6) && (f.close.mean_alone - t.mean_alone).abs() <= 1e-9
+        assert f.converged && f.close.held_out <= 1.5 * t.held_out && f.condition >= 1.0
+        // The system and the state go with the prediction.
+        if !t.state {
+            let y = f.system.simulate(matrix(90, 1, t.u), 0.5, f.state)?
+            for k in 0..90 { assert (y.at(k, 0) - f.close.predicted[k]).abs() <= 1e-9 }
+        }
+    }
+}
+
+test "a given process is compared as in Go controlsys" {
+    let models = [
+        ProcessModel { gain: 2.0, lags: [3.0], delay: 1.3 },
+        ProcessModel { gain: -1.5, lags: [1.0, 4.0], delay: 0.7 },
+        ProcessModel { gain: 1.0, lags: [], pair: .Some((0.8, 0.3)) },
+        ProcessModel { gain: 0.4, lags: [2.0], integrator: true },
+        ProcessModel { gain: 1.2, lags: [1.5, 5.0], lead: -2.0 },
+    ]
+    let all = noisy_fixtures()
+    for i in 0..all.len() {
+        let t = all[i]
+        let r = Record { input: t.u.clone(), output: t.y.clone(), dt: 0.5, training: 65 }
+        let f = models[i].compare(r, ProcessSearch { state: t.state, offset: t.state })?
+        assert (f.close.training - t.with_model[0]).abs() <= 1e-8 && (f.close.held_out - t.with_model[1]).abs() <= 1e-8
+        assert ((f.close.lag_one ?? 9.0) - t.with_model[2]).abs() <= 1e-7 && f.model == models[i]
+    }
+}
+
+test "a process that did not start at rest is found with its state and offset" {
+    let m = ProcessModel { gain: 2.0, lags: [1.0, 4.0], delay: 0.9 }
+    // The first 40 samples are cut off, over the last of which the input rests.
+    let u = [if k > 34 && k < 42 { 0.8 } else { std.f64.sin(1.7 * ((k / 4) * (k / 4)).to_f64()) } for k in 0..160]
+    let y = m.system()?.simulate(matrix(160, 1, u), 0.5, [0.0, 0.0])?
+    let r = Record { input: u[40..].to_vec(), output: [v + 5.0 for v in y.data[40..]], dt: 0.5, training: 80 }
+    let f = fit_process(r, ProcessShape { poles: 2, delay: true }, ProcessSearch { state: true, offset: true })?
+    assert (f.offset - 5.0).abs() <= 1e-6 && (f.model.delay - 0.9).abs() <= 1e-5 && f.close.held_out <= 1e-7
+    // From rest the rest of the record starts wrong, and with its own state it does not.
+    let rest = m.compare(r, ProcessSearch { state: true, offset: true, held_out: .AtRest })?
+    assert rest.close.held_out > 1e-2
+    let own = m.compare(r, ProcessSearch { state: true, offset: true, held_out: .Estimated, skip: 12 })?
+    assert own.close.held_out < rest.close.held_out
+}
+
+test "process fits keep to their bounds and refuse records that show nothing" {
+    let m = ProcessModel { gain: 2.0, lags: [3.0], delay: 1.37 }
+    let r = made_record(m, 120, 90, 0.5)?
+    let shape = ProcessShape { poles: 1, delay: true }
+    let f = fit_process(r, shape, ProcessSearch { bounds: ProcessBounds { delay: .Some((0.0, 1.0)) } })?
+    assert f.at_bounds == ["delay"] && (f.model.delay - 1.0).abs() <= 1e-3
+    assert (try { let _ = fit_process(r, shape, ProcessSearch { bounds: ProcessBounds { gain: .Some((-2.0, -1.0)) } })?; false } catch { e => e == Error.Unattainable })
+    assert (try { let _ = fit_process(r, shape, ProcessSearch { bounds: ProcessBounds { lags: .Some((0.0, 1.0)) } })?; false } catch { e => e == Error.OutOfBounds })
+    assert (try { let _ = fit_process(r, ProcessShape { poles: 1, pair: true })?; false } catch { e => e == Error.InvalidOrder })
+    assert (try { let _ = fit_process(r, shape, ProcessSearch { guess: .Some(ProcessModel { gain: 1.0, lags: [1.0, 2.0] }) })?; false } catch { e => e == Error.InvalidOrder })
+    let hasty = fit_process(r, shape, ProcessSearch { starts: 1, trials: 5 })?
+    assert !hasty.converged && hasty.trials <= 6
+    r.training = 118
+    assert (try { let _ = fit_process(r, shape)?; false } catch { e => e == Error.TooFewSamples })
+    r.training = 90
+    r.input = Vec.filled(120, 1.0f64)
+    assert (try { let _ = fit_process(r, shape)?; false } catch { e => e == Error.NoExcitation })
+    assert (try { let _ = ProcessModel { gain: 1.0, lags: [-1.0] }.system()?; false } catch { e => e == Error.OutOfBounds })
+}
+
+test "delays near and between samples are found" {
+    let shape = ProcessShape { poles: 1, delay: true }
+    for d in [0.02f64, 0.49, 0.5, 2.26, 6.5] {
+        for lag in [0.3f64, 8.0] {
+            let f = fit_process(made_record(ProcessModel { gain: 2.0, lags: [lag], delay: d }, 120, 90, 0.5)?, shape)?
+            assert f.converged && f.close.training <= 1e-10 && (f.model.delay - d).abs() <= 1e-8
+        }
+    }
+}

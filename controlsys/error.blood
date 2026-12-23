@@ -95,6 +95,12 @@ pub enum Error {
     Unattainable,
     /// A parameter outside its bounds, or without the finite bounds that a search needs.
     OutOfBounds,
+    /// A record too short for what is asked.
+    TooFewSamples,
+    /// Segments that share all their samples or more.
+    InvalidOverlap,
+    /// An input that does not move enough, or in enough ways, to show what is asked.
+    NoExcitation,
     /// A goal with a number out of range.
     InvalidGoal,
     /// A search with nothing to change, no goals, or more trials than allowed.
