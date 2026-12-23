@@ -236,3 +236,5 @@
 {"version":1,"task_id":"2TDNQV","kind":"claim","at":"2026-12-23T10:07:32.757293Z","agent":"claude-opus-5-6@macbook"}
 {"version":1,"task_id":"2TDNQV","kind":"done","at":"2026-12-23T10:07:32.772273Z","agent":"claude-opus-5-6@macbook","text":"assemble(components, joints). Ports name their channels; Go also claims unused ones by order."}
 {"version":1,"task_id":"GJFCRU","kind":"claim","at":"2026-12-23T10:07:32.78881Z","agent":"claude-opus-5-6@macbook"}
+{"version":1,"task_id":"GJFCRU","kind":"done","at":"2026-12-23T10:13:33.605878Z","agent":"claude-opus-5-6@macbook","text":"c2d takes any delay: holds are exact at the samples for delays outside the model (one more state per input) and hold the signals of loops, as Go does; .Round and .Thiran on request. Tustin refuses fractions unless asked, where Go rounds. d2c takes internal delays."}
+{"version":1,"task_id":"BH4B45","kind":"claim","at":"2026-12-23T10:13:33.637865Z","agent":"claude-opus-5-6@macbook"}

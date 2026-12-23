@@ -1,0 +1,96 @@
+namespace controlsys
+
+priv fn late_model(input: [f64], output: [f64], path: [f64]) -> System fails { Error } {
+    let s = System.of(
+        matrix(3, 3, [-1.0, 2.0, 0.3, -2.0, -0.5, 0.1, 0.4, 0.0, -3.0]), matrix(3, 2, [1.0, 0.2, -0.5, 1.5, 0.7, 0.0]),
+        matrix(2, 3, [1.0, 0.0, 2.0, 0.3, -1.0, 0.5]), matrix(2, 2, [0.4, 0.0, -0.3, 0.6]), 0.0,
+    )?
+    s.set_input_delay(input)?
+    s.set_output_delay(output)?
+    s.set_path_delay(matrix(2, 2, path))?
+    s
+}
+
+/// Every `by`-th row of `m`.
+priv fn every(m: Matrix, by: u64) -> Matrix {
+    let data: Vec<f64> = []
+    for i in 0..m.rows { if i % by == 0 { for j in 0..m.cols { data.push(m.at(i, j)) } } }
+    Matrix { rows: data.len() / m.cols, cols: m.cols, data }
+}
+
+/// `u` on a grid `by` times finer, held or in straight lines.
+priv fn finer(u: Matrix, by: u64, lines: bool) -> Matrix {
+    let out = Matrix.zeros((u.rows - 1) * by + 1, u.cols)
+    for i in 0..out.rows {
+        let (k, part) = (i / by, (i % by).to_f64() / by.to_f64())
+        for j in 0..u.cols {
+            out.data[i * u.cols + j] = u.at(k, j)
+            if lines && i % by > 0 { out.data[i * u.cols + j] += part * (u.at(k + 1, j) - u.at(k, j)) }
+        }
+    }
+    out
+}
+
+test "a hold is exact at the samples for delays that end between them" {
+    // 2.4 samples and others, all whole on a grid ten times finer.
+    for (input, output, path) in [
+        ([2.4f64, 0.0], [0.0f64, 0.0], [0.0f64, 0.0, 0.0, 0.0]), ([2.4, 0.7], [0.5, 1.0], [0.0, 0.0, 0.0, 0.0]),
+        ([0.3, 0.0], [0.7, 0.0], [0.0, 1.3, 2.0, 0.1]),
+    ] {
+        let s = late_model(input, output, path)?
+        let u = noise(12, 2, 5.0)
+        for j in 0..2u64 { u.data[j] = 0.0 }
+        for (method, lines) in [(System.Discretization.ZeroOrderHold, false), (System.Discretization.FirstOrderHold, true)] {
+            let want = every(s.c2d(0.1, method)?.simulate(finer(u, 10, lines), 0.1, [0.0, 0.0, 0.0])?, 10)
+            let z = s.c2d(1.0, method)?
+            let got = z.simulate(u, 1.0, Vec.filled(z.states(), 0.0f64))?
+            assert off(got, want.data) <= 1e-12
+        }
+        // A pulse of area 1 at time 0 gives the impulse response.
+        let (one, fine) = (Matrix.zeros(12, 2), Matrix.zeros(111, 2))
+        one.data[1] = 1.0
+        fine.data[1] = 10.0
+        let plain = s.clone()
+        plain.d = Matrix.zeros(2, 2)
+        let want = every(plain.c2d(0.1, .Impulse)?.simulate(fine, 0.1, [0.0, 0.0, 0.0])?, 10)
+        let z = plain.c2d(1.0, .Impulse)?
+        assert off(z.simulate(one, 1.0, Vec.filled(z.states(), 0.0f64))?, want.data) <= 1e-12
+    }
+}
+
+test "sampled delays match Go controlsys, inside loops too" {
+    for t in fractional_fixtures() {
+        let s = System.of(matrix(3, 3, t.a), matrix(3, 2, t.b), matrix(2, 3, t.c), matrix(2, 2, t.d), 0.0)?
+        s.set_input_delay(t.input)?
+        s.set_output_delay(t.output)?
+        s.set_path_delay(matrix(2, 2, t.path))?
+        if t.looped { s = feedback(s, System.gain(matrix(2, 2, [0.5, 0.1, 0.0, 0.4]), 0.0)?, .Negative)? }
+        assert off(flat(s.c2d(t.dt, .ZeroOrderHold)?.frequency_response(t.omega)?.values), t.held) <= 1e-12
+        assert off(flat(s.c2d(t.dt, .FirstOrderHold)?.frequency_response(t.omega)?.values), t.ramped) <= 1e-12
+        let z = s.c2d(t.dt, .Tustin, .Thiran { order: 2 })?
+        if total(s.path_delay()) == 0.0 { assert off(flat(z.frequency_response(t.omega)?.values), t.filtered) <= 1e-12 }
+        // Path delays have their filters in other places than in Go, which only matters where filters are poor.
+        assert off(flat(z.frequency_response(t.omega[0..2])?.values), t.filtered[0..16]) <= 2e-6
+    }
+}
+
+test "loops with delays get closer as samples get shorter, and come back whole" {
+    let s = feedback(late_model([0.25, 0.1], [0.0, 0.05], [0.0, 0.0, 0.0, 0.0])?, System.gain(Matrix.identity(2).scale(0.4), 0.0)?, .Negative)?
+    let gaps = [differ(s.c2d(dt, .ZeroOrderHold)?, s, [0.5, 2.0])? for dt in [0.04f64, 0.004]]
+    assert gaps[1] <= 0.12 * gaps[0]
+    for method in [System.Discretization.ZeroOrderHold, .FirstOrderHold, .Tustin] {
+        assert differ(s.c2d(0.05, method)?.d2c(method)?, s, [0.0, 0.5, 5.0])? <= 1e-12
+    }
+}
+
+test "delays are rounded only when asked" {
+    let s = late_model([0.24, 0.1], [0.0, 0.0], [0.0, 0.0, 0.0, 0.0])?
+    assert (try { let _ = s.c2d(0.1, .Tustin)?; false } catch { e => e == Error.FractionalDelay })
+    let z = s.c2d(0.1, .Tustin, .Round)?
+    assert z.input_delay() == [2.0, 1.0] && z.states() == 3
+    assert (try { let _ = s.c2d(0.1, .Tustin, .Thiran { order: 0 })?; false } catch { e => e == Error.InvalidOrder })
+    // Loop delays under half a sample round to none.
+    let looped = feedback(late_model([0.02, 0.0], [0.0, 0.0], [0.0, 0.0, 0.0, 0.0])?, System.gain(Matrix.identity(2).scale(0.4), 0.0)?, .Negative)?
+    let closed_now = looped.zero_delay_approx()?.c2d(0.1, .Tustin)?
+    assert differ(looped.c2d(0.1, .Tustin, .Round)?, closed_now, [0.3, 4.0])? <= 1e-12
+}

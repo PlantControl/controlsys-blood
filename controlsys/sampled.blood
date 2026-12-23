@@ -1,0 +1,242 @@
+/// Discrete models of continuous ones whose delays end between samples.
+namespace controlsys
+
+/// What `c2d` does with the part of a delay that is not a whole number of samples.
+@derive(Copy, std.Eq, std.Show)
+pub enum Fractions {
+    /// Works out what the hold does between samples, with one more state for each input that needs it. The bilinear maps
+    /// know nothing between samples and fail with `FractionalDelay`.
+    Exact,
+    /// Rounds each delay to whole samples.
+    Round,
+    /// Puts a Thiran filter of this order in place of the last samples of each delay.
+    Thiran { order: u64 },
+}
+
+/// The states and inputs of a model over one sample, for an input delayed by a part `late` of it: how the next states
+/// follow from the last input but one, the last one, and how far the states are shifted.
+priv struct Pieces { late: f64, before: Matrix, now: Matrix, ahead: Matrix }
+
+priv fn Pieces.of(a: Matrix, b: Matrix, dt: f64, late: f64, method: System.Discretization) -> Pieces fails { Error } {
+    let (n, m) = (a.rows, b.cols)
+    let none = Matrix.zeros(n, m)
+    let ramps = method is .FirstOrderHold
+    let rest = integrals(a, b, (1.0 - late) * dt, ramps)?
+    if method is .Impulse { return Pieces { late, before: none.clone(), now: rest.a.mul(b).scale(dt), ahead: none } }
+    if late == 0.0 && !ramps { return Pieces { late, before: none.clone(), now: rest.constant.clone(), ahead: none } }
+    // Over the first part the input is that of the sample before.
+    let first = if late > 0.0 { integrals(a, b, late * dt, ramps)? } else { Integrals { a: Matrix.identity(n), constant: none.clone(), rising: none.clone() } }
+    if !ramps { return Pieces { late, before: rest.a.mul(first.constant), now: rest.constant.clone(), ahead: none } }
+    let before = rest.a.mul(first.constant.add(-1.0, first.rising)).scale(late)
+    let now = rest.a.mul(first.constant.scale(1.0 - late).add(late, first.rising)).add(1.0, rest.constant).add(late - 1.0, rest.rising)
+    Pieces { late, before, now, ahead: rest.rising.scale(1.0 - late) }
+}
+
+/// Whole samples, and what is left over, at least 0 and less than 1.
+priv fn split_samples(delay: f64, dt: f64) -> (u64, f64) fails { Error } {
+    let samples = delay / dt
+    if !(samples < 9e15) { fail .Overflow }
+    let near = samples.round()
+    if (samples - near).abs() <= SAMPLE_ROUNDING + 4.0 * EPS * near { return (near.to_u64(), 0.0) }
+    (samples.floor().to_u64(), samples - samples.floor())
+}
+
+/// Outputs that see their inputs equally late.
+priv struct View { rows: Vec<u64>, whole: Vec<u64>, late: Vec<f64> }
+
+/// Samples `h`, whose input `j` reaches output `i` after `whole[i][j] + late[i][j]` samples. Outputs with different
+/// delays get copies of the states. Past inputs that are needed again are kept in further states.
+priv fn sampled_between(h: System, dt: f64, whole: [Vec<u64>], late: [Vec<f64>], method: System.Discretization) -> System fails { Error } {
+    let (n, m, p) = (h.states(), h.inputs(), h.outputs())
+    let views: Vec<View> = []
+    for i in 0..p {
+        let known = false
+        for v in mut views {
+            if !known && v.whole == whole[i] && v.late == late[i] {
+                v.rows.push(i)
+                known = true
+            }
+        }
+        if !known { views.push(View { rows: [i], whole: whole[i].clone(), late: late[i].clone() }) }
+    }
+    // Where the inputs of 1, 2, ... samples ago are kept.
+    let kept: Vec<u64> = []
+    let size = views.len() * n
+    for j in 0..m {
+        kept.push(size)
+        let longest: u64 = 0
+        for v in views { longest = std.num.max(longest, v.whole[j] + (if v.late[j] > 0.0 && !(method is .Impulse) { 1 } else { 0 })) }
+        size += longest
+        if size.to_f64() > DELAY_STATES.to_f64() { fail .TooManyStates }
+    }
+    let (a, b, c, d) = (Matrix.zeros(size, size), Matrix.zeros(size, m), Matrix.zeros(p, size), Matrix.zeros(p, m))
+    for j in 0..m {
+        let end = if j + 1 < m { kept[j + 1] } else { size }
+        for k in kept[j]..end { if k == kept[j] { b.data[k * m + j] = 1.0 } else { a.data[k * size + k - 1] = 1.0 } }
+    }
+    let step = integrals(h.a, Matrix.zeros(n, 0), dt, false)?.a
+    let known: Vec<Pieces> = []
+    for g in 0..views.len() {
+        let v = views[g]
+        put(mut a, g * n, g * n, step)
+        for i in v.rows { for k in 0..n { c.data[i * size + g * n + k] = h.c.at(i, k) } }
+        for j in 0..m {
+            let at = known.len()
+            for k in 0..known.len() { if known[k].late == v.late[j] { at = k } }
+            if at == known.len() { known.push(Pieces.of(h.a, h.b, dt, v.late[j], method)?) }
+            let w = known[at]
+            let shifted = step.mul(w.ahead).add(1.0, w.now)
+            for back in 0..2u64 {
+                let lag = v.whole[j] + back
+                let into = if back == 0 { shifted } else { w.before }
+                // How much of the input that long ago passes through D at the sample.
+                let part_now = match method {
+                    .FirstOrderHold => if back == 0 { 1.0 - v.late[j] } else { v.late[j] },
+                    .Impulse => 0.0,
+                    _ => if (v.late[j] > 0.0) == (back == 1) { 1.0f64 } else { 0.0 },
+                }
+                if back == 1 && (v.late[j] == 0.0 || method is .Impulse) { continue }
+                for k in 0..n { if lag == 0 { b.data[(g * n + k) * m + j] += into.at(k, j) } else { a.data[(g * n + k) * size + kept[j] + lag - 1] += into.at(k, j) } }
+                for i in v.rows {
+                    let through = part_now * h.d.at(i, j)
+                    if back == 0 { for k in 0..n { through += h.c.at(i, k) * w.ahead.at(k, j) } }
+                    if back == 0 && method is .Impulse && v.late[j] == 0.0 { for k in 0..n { through += h.c.at(i, k) * h.b.at(k, j) * dt } }
+                    if lag == 0 { d.data[i * m + j] += through } else { c.data[i * size + kept[j] + lag - 1] += through }
+                }
+            }
+        }
+    }
+    let out = computed(move a, move b, move c, move d, dt)?
+    if views.len() == 1 { out.names.state = padded(h.names.state, out.states()) }
+    out
+}
+
+/// `c2d` by a hold, for any delays. Signals inside a loop are held between samples too, which they are not in the
+/// model itself, so that loops are approximated.
+priv fn hold_with_delays(s: System, dt: f64, method: System.Discretization) -> System fails { Error } {
+    let looped = s.has_internal_delay()
+    let given = if looped && total(s.delays.path) > 0.0 { path_inside(s)? } else { s.clone() }
+    let l = opened(given)?
+    let q = l.tau.len()
+    let (m, p) = (l.h.inputs() - q, l.h.outputs() - q)
+    let (whole, late): (Vec<Vec<u64>>, Vec<Vec<f64>>) = ([], [])
+    for i in 0..p + q {
+        let (row, part_row): (Vec<u64>, Vec<f64>) = ([], [])
+        for j in 0..m + q {
+            let after = if i < p { given.delays.output[i] } else { 0.0 }
+            let before = if j < m { given.delays.input[j] } else { l.tau[j - m] }
+            let between_them = if i < p && j < m { given.delays.path.at(i, j) } else { 0.0 }
+            let (k, f) = split_samples(after + before + between_them, dt)?
+            row.push(k)
+            part_row.push(f)
+        }
+        whole.push(row)
+        late.push(part_row)
+    }
+    // Whole samples common to an input go before it, and those common to an output after it.
+    let input: Vec<u64> = []
+    for j in 0..m + q {
+        let least = if p + q > 0 { whole[0][j] } else { 0 }
+        for i in 0..p + q { least = std.num.min(least, whole[i][j]) }
+        input.push(least)
+        for i in 0..p + q { whole[i][j] -= least }
+    }
+    let output = Vec.filled(p, 0u64)
+    for i in 0..p {
+        if m + q == 0 { continue }
+        let least = whole[i][0]
+        for j in 0..m + q { least = std.num.min(least, whole[i][j]) }
+        output[i] = least
+        for j in 0..m + q { whole[i][j] -= least }
+    }
+    let path = Matrix.zeros(p, m)
+    if !looped { for i in 0..p { for j in 0..m {
+        path.data[i * m + j] = whole[i][j].to_f64()
+        whole[i][j] = 0
+    } } }
+    let h = sampled_between(l.h, dt, whole, late, method)?
+    let delays = Delays { input: [input[j].to_f64() for j in 0..m], output: [v.to_f64() for v in output], path }
+    let out = closed_at_once(Looped { h, tau: [input[m + k].to_f64() for k in 0..q] })?
+    out.delays = delays
+    out.names = Names { input: s.input_names(), output: s.output_names(), state: padded(out.names.state, out.states()) }
+    out
+}
+
+/// The model with its path delays inside it, and the others where they were.
+priv fn path_inside(s: System) -> System fails { Error } {
+    let (taken, rest) = (s.clone(), s.delays.clone())
+    taken.delays = no_delays(s.outputs(), s.inputs())
+    std.mem.swap(mut taken.delays.path, mut rest.path)
+    let out = closed(pulled(taken)?)?
+    out.delays = move rest
+    out
+}
+
+/// `closed`, but delays of 0 are allowed and turn into plain feedback.
+priv fn closed_at_once(l: Looped) -> System fails { Error } {
+    let q = l.tau.len()
+    let (m, p) = (l.h.inputs() - q, l.h.outputs() - q)
+    let now = [k for k in 0..q if l.tau[k] == 0.0]
+    let state = l.h.names.state.clone()
+    let out = if now.is_empty() { closed(l)? } else {
+        let links = Matrix.zeros(m + q, p + q)
+        for k in now { links.data[(m + k) * (p + q) + p + k] = 1.0 }
+        let h = plain_feedback(l.h, System.gain(move links, l.h.dt)?, 1.0)?
+        let later = [k for k in 0..q if l.tau[k] != 0.0]
+        let (enter, leave) = (Matrix.zeros(m + q, m + later.len()), Matrix.zeros(p + later.len(), p + q))
+        put(mut enter, 0, 0, Matrix.identity(m))
+        put(mut leave, 0, 0, Matrix.identity(p))
+        for r in 0..later.len() {
+            enter.data[(m + later[r]) * enter.cols + m + r] = 1.0
+            leave.data[(p + r) * leave.cols + p + later[r]] = 1.0
+        }
+        closed(Looped { h: between(leave, h, enter)?, tau: [l.tau[k] for k in later] })?
+    }
+    out.names.state = padded(state, out.states())
+    out
+}
+
+/// `c2d` with each delay rounded, or ended by a Thiran filter. `h` is sampled by `sample`, which knows no delays.
+priv fn convert_with_filters(s: System, dt: f64, method: System.Discretization, order: Option<u64>) -> System fails { Error } {
+    if order is .Some(n) { if n == 0 || n > DELAY_STATES { fail .InvalidOrder } }
+    let fractional = false
+    for v in s.delays.path.data { if split_samples(v, dt)?.1 > 0.0 { fractional = true } }
+    let given = if fractional && order is .Some(_) { path_inside(s)? } else { s.clone() }
+    let l = opened(given)?
+    let q = l.tau.len()
+    let m = l.h.inputs() - q
+    let bare = System.of(l.h.a.clone(), l.h.b.clone(), l.h.c.clone(), l.h.d.clone(), 0.0)?
+    let h = bare.c2d(dt, method)?
+    let before = given.delays.input.clone()
+    for t in l.tau { before.push(t) }
+    let (input, enter) = filters(before, dt, order)?
+    let (output, leave) = filters(given.delays.output, dt, order)?
+    let filtered = enter.states() + leave.states() > 0
+    if filtered { h = plain_series(plain_series(enter, h)?, side_by_side(leave, System.gain(Matrix.identity(q), dt)?)?)? }
+    let path = given.delays.path.clone()
+    for v in mut path.data { v = (v / dt).round() }
+    if !filtered { h.names.state = l.h.names.state.clone() }
+    let out = closed_at_once(Looped { h, tau: input[m..m + q].to_vec() })?
+    out.delays = Delays { input: input[0..m].to_vec(), output, path }
+    out.names = Names { input: s.input_names(), output: s.output_names(), state: padded(out.names.state, out.states()) }
+    out
+}
+
+/// The whole samples that stay delays, and filters for the rest of each, side by side.
+priv fn filters(delays: [f64], dt: f64, order: Option<u64>) -> (Vec<f64>, System) fails { Error } {
+    let whole: Vec<f64> = []
+    let bank = System.gain(Matrix.zeros(0, 0), dt)?
+    for t in delays {
+        let (k, late) = split_samples(t, dt)?
+        let one = System.gain(Matrix.identity(1), dt)?
+        if late == 0.0 { whole.push(k.to_f64()) } else if order is .Some(n) {
+            // A filter of order n is stable for delays above n - 1 samples.
+            let in_filter = std.num.min(k, n - 1)
+            whole.push((k - in_filter).to_f64())
+            one = thiran_delay(in_filter.to_f64() + late, 1.0)?
+            one.dt = dt
+        } else { whole.push((t / dt).round()) }
+        bank = side_by_side(bank, one)?
+    }
+    (whole, bank)
+}

@@ -86,12 +86,11 @@ test "bad delays are refused and leave the model as it was" {
 test "operations that cannot keep a delay refuse it" {
     let s = delay_model(1, 1.0, [0.3], [0.0], [0.0])?
     assert s.c2d(0.1, .ZeroOrderHold)?.input_delay() == [3.0]
-    for method in [System.Discretization.ZeroOrderHold, System.Discretization.Tustin] {
-        assert (try { let _ = s.c2d(0.2, method)?; false } catch { e => e == Error.FractionalDelay })
-    }
+    assert (try { let _ = s.c2d(0.2, .Tustin)?; false } catch { e => e == Error.FractionalDelay })
     // Rounding must not hide a part of a sample in a long delay.
     s.set_input_delay([10000000000.4])?
-    assert (try { let _ = s.c2d(1.0, .ZeroOrderHold)?; false } catch { e => e == Error.FractionalDelay })
+    assert (try { let _ = s.c2d(1.0, .Tustin)?; false } catch { e => e == Error.FractionalDelay })
+    assert s.c2d(1.0, .ZeroOrderHold)?.states() == 2
 
     s.set_input_delay([0.3])?
     let plain = without_delays(s)

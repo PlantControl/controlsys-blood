@@ -58,12 +58,42 @@ pub fn expm(a: Matrix) -> Matrix fails { Error } {
     e
 }
 
-/// Converts a continuous model to sample time `dt`. Delays must be whole numbers of samples; Go
-/// controlsys also converts others, rounding them for `.Tustin`, and models with internal delays, which are refused here.
-pub fn System.c2d(s: System, dt: f64, method: System.Discretization) -> System fails { Error } {
-    check_continuous(s, dt)?
-    let delays = sampled_delays(s, dt)?
-    let z = match method {
+/// Converts a continuous model to sample time `dt`. The holds are exact at the samples for any delays outside the
+/// model, and hold the signals of loops with delays inside it as well, which approximates those. `fractions` says what
+/// to do with delays that are not whole numbers of samples. Go controlsys rounds them for `.Tustin` without being asked.
+pub fn System.c2d(s: System, dt: f64, method: System.Discretization, fractions: Fractions = .Exact) -> System fails { Error } {
+    if !s.is_continuous() { fail .WrongDomain }
+    if !dt.is_finite() || dt <= 0.0 { fail .InvalidSampleTime }
+    if s.has_delay() && !has_whole_delays(s, dt)? {
+        return match fractions {
+            .Round => convert_with_filters(s, dt, method, .None)?,
+            .Thiran { order } => convert_with_filters(s, dt, method, .Some(order))?,
+            .Exact => match method {
+                .Tustin => fail .FractionalDelay,
+                .TustinAt { .. } => fail .FractionalDelay,
+                _ => hold_with_delays(s, dt, method)?,
+            },
+        }
+    }
+    let l = opened(s)?
+    let z = sampled(l.h, dt, method)?
+    z.names.state = s.state_names()
+    let out = closed(Looped { h: z, tau: [(t / dt).round() for t in l.tau] })?
+    out.names = s.names.clone()
+    delayed(move out, sampled_delays(s, dt)?)
+}
+
+priv fn has_whole_delays(s: System, dt: f64) -> bool fails { Error } {
+    for t in s.internal.tau { if split_samples(t, dt)?.1 > 0.0 || t < 0.5 * dt { return false } }
+    for t in s.delays.input { if split_samples(t, dt)?.1 > 0.0 { return false } }
+    for t in s.delays.output { if split_samples(t, dt)?.1 > 0.0 { return false } }
+    for t in s.delays.path.data { if split_samples(t, dt)?.1 > 0.0 { return false } }
+    true
+}
+
+/// `c2d` for a model without delays.
+priv fn sampled(s: System, dt: f64, method: System.Discretization) -> System fails { Error } {
+    match method {
         .ZeroOrderHold => hold(s, dt)?,
         .FirstOrderHold => ramp_hold(s, dt)?,
         .Impulse => {
@@ -73,8 +103,6 @@ pub fn System.c2d(s: System, dt: f64, method: System.Discretization) -> System f
         .Tustin => tustin(s, dt, tustin_rate(dt, 0.0)?)?,
         .TustinAt { frequency } => tustin(s, dt, tustin_rate(dt, frequency)?)?,
     }
-    z.names = s.names.clone()
-    delayed(move z, move delays)
 }
 
 priv fn check_continuous(s: System, dt: f64) fails { Error } {
@@ -148,20 +176,23 @@ priv fn tustin(s: System, dt: f64, beta: f64) -> System fails { Error } {
 /// Converts a discrete model to the continuous one that `c2d` takes back to it by the same method. Fails with
 /// `NoLogarithm` if a hold leaves a pole at zero or on the negative real axis, where Go controlsys adds
 /// states; with `Singular` if a bilinear map leaves one at -1; and with `NotInvertible` for `.Impulse`.
-/// Delays of whole samples become times. Internal delays are refused, which Go controlsys converts.
+/// Delays of whole samples become times, inside the model too, where a hold is again taken to act on their signals.
 pub fn System.d2c(s: System, method: System.Discretization) -> System fails { Error } {
     if s.is_continuous() { fail .WrongDomain }
-    if s.has_internal_delay() { fail .DelayUnsupported }
-    let c = match method {
-        .ZeroOrderHold => unhold(s)?,
-        .FirstOrderHold => unramp(s)?,
+    let l = opened(s)?
+    let h = match method {
+        .ZeroOrderHold => unhold(l.h)?,
+        .FirstOrderHold => unramp(l.h)?,
         .Impulse => fail .NotInvertible,
-        .Tustin => untustin(s, tustin_rate(s.dt, 0.0)?)?,
-        .TustinAt { frequency } => untustin(s, tustin_rate(s.dt, frequency)?)?,
+        .Tustin => untustin(l.h, tustin_rate(s.dt, 0.0)?)?,
+        .TustinAt { frequency } => untustin(l.h, tustin_rate(s.dt, frequency)?)?,
     }
-    let back = c.c2d(s.dt, method)?
-    let estimate = std.num.max(apart(back.a, s.a), apart(back.b, s.b))
+    let back = sampled(h, s.dt, method)?
+    let estimate = std.num.max(apart(back.a, l.h.a), apart(back.b, l.h.b))
     if !(estimate <= ACCURACY) { fail .Inaccurate { estimate } }
+    let tau = [t * s.dt for t in l.tau]
+    if !finite(tau) { fail .Overflow }
+    let c = closed(Looped { h, tau })?
     c.names = s.names.clone()
     let delays = Delays { input: [v * s.dt for v in s.delays.input], output: [v * s.dt for v in s.delays.output], path: s.delays.path.scale(s.dt) }
     if !finite(delays.input) || !finite(delays.output) || !delays.path.is_finite() { fail .Overflow }
