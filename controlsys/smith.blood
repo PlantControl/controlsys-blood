@@ -1,0 +1,18 @@
+/// The Smith predictor.
+namespace controlsys
+
+/// The controller that feeds `controller` what the plant would do without its delays, and corrects that by what the plant
+/// does. `model` is the plant, delays at its inputs, outputs and paths included. If it is exact, the loop closed by negative
+/// feedback is the one that `controller` forms with the plant without delays, and the delays only come after it.
+///
+/// The delays stay exact, and discrete models work too; `System.pade` gives a controller without delays. The states
+/// of the plant remain in the loop as they are, so a plant must be stable for the loop to be. Go controlsys `SmithPredictor`, which approximates.
+pub fn smith_predictor(controller: System, model: System) -> System fails { Error } {
+    if model.has_internal_delay() { fail .DelayUnsupported }
+    if !model.has_delay() { return controller.clone() }
+    let prompt = delayed(model.clone(), no_delays(model.outputs(), model.inputs()))
+    let late = model.clone()
+    late.c = late.c.scale(-1.0)
+    late.d = late.d.scale(-1.0)
+    feedback(controller, parallel(prompt, late)?, .Negative)?
+}

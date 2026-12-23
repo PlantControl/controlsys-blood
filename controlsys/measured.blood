@@ -12,12 +12,12 @@ pub fn FrequencyResponse.of(omega: [f64], outputs: u64, inputs: u64, values: [db
     if omega.is_empty() || outputs == 0 || inputs == 0 || values.len() != omega.len() * outputs * inputs { fail .DimensionMismatch }
     for v in values { if !v.re.is_finite() || !v.im.is_finite() { fail .NotFinite } }
     let out = FrequencyResponse { dt, omega: omega.to_vec(), outputs, inputs, values: values.to_vec() }
-    out.check_order()?
+    check_order(out)?
     out
 }
 
 /// The questions that follow a curve from one frequency to the next need them in order.
-priv fn FrequencyResponse.check_order(r: FrequencyResponse) fails { Error } {
+priv fn check_order(r: FrequencyResponse) fails { Error } {
     let last: f64 = -1.0
     for w in r.omega {
         if !w.is_finite() || w <= last || w < 0.0 { fail .InvalidFrequency }
@@ -161,7 +161,7 @@ pub fn Crossovers.nearest_phase(c: Crossovers) -> Option<Crossover> { least(c.ph
 /// Reads the margins between the listed frequencies, taking gain in decibels and phase as straight lines over the
 /// logarithm of the frequency. The frequencies must be close enough to follow the phase. Go controlsys `FRDMargin`.
 pub fn FrequencyResponse.crossovers(r: FrequencyResponse) -> Crossovers fails { Error } {
-    r.check_order()?
+    check_order(r)?
     if r.inputs != 1 || r.outputs != 1 { fail .NotSingleLoop }
     if r.omega.len() < 2 { fail .GridMismatch }
     let (db, phase) = (r.gain_db(0, 0), r.phase_deg(0, 0))
@@ -205,7 +205,7 @@ priv fn FrequencyResponse.between(r: FrequencyResponse, k: u64, t: f64) -> f64 {
 /// closed around as many integrators as its slope at the lowest frequency shows. Fails with `AtPole` if it passes
 /// through -1, where the closed loop has a pole on the stability boundary. Go controlsys `(*FRD).Nyquist`.
 pub fn FrequencyResponse.encirclements(r: FrequencyResponse) -> i64 fails { Error } {
-    r.check_order()?
+    check_order(r)?
     if r.inputs != 1 || r.outputs != 1 { fail .NotSingleLoop }
     let curve = [v.conj() for v in r.values]
     curve.reverse()

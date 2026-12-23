@@ -1,0 +1,58 @@
+namespace controlsys
+
+test "controllers respond as their formula says, in every form" {
+    let rules = [Rule.Forward, Rule.Backward, Rule.Trapezoidal]
+    for i_rule in rules {
+        for d_rule in rules {
+            for (p, i, d) in [(2.0f64, 0.0f64, 0.0f64), (2.0, 0.7, 0.0), (2.0, 0.0, -0.3), (2.0, 0.7, 0.3)] {
+                for dt in [0.0f64, 0.1] {
+                    let k = Pid { p, i, d, filter: 0.2, b: 0.6, c: 0.3, dt, integral_rule: i_rule, derivative_rule: d_rule }
+                    let (s, both) = (k.system()?, k.with_reference()?)
+                    for w in [0.5f64, 7.0] {
+                        let (integral, derivative) = parts_at(k, w)
+                        let want = real(p).add(integral.scale(i)).add(derivative.scale(d))
+                        assert s.frequency_response([w])?.at(0, 0, 0).sub(want).abs() <= 1e-13 * (1.0 + want.abs())
+                        let r = both.frequency_response([w])?
+                        let ahead = real(0.6 * p).add(integral.scale(i)).add(derivative.scale(0.3 * d))
+                        assert r.at(0, 0, 0).sub(ahead).abs() <= 1e-13 * (1.0 + want.abs()) && r.at(0, 0, 1).add(want).abs() <= 1e-13 * (1.0 + want.abs())
+                    }
+                }
+            }
+        }
+    }
+    // z = 2 by hand, with dt = 0.5: 1 / (z - 1) = 1, so forward I is 0.5, backward 1 and trapezoidal 0.75.
+    let k = Pid { p: 1.0, i: 2.0, d: 3.0, filter: 0.25, dt: 0.5, integral_rule: .Trapezoidal, derivative_rule: .Backward }
+    assert (k.system()?.response_at(real(2.0))?[0].re - (1.0 + 2.0 * 0.75 + 3.0 / 1.25)).abs() <= 1e-14
+}
+
+test "standard forms go both ways, and derivatives without a filter need a descriptor" {
+    let f = StandardForm { gain: 2.0, integral_time: .Some(4.0), derivative_time: 0.5, divisor: .Some(10.0) }
+    let k = f.pid()?
+    assert k.p == 2.0 && k.i == 0.5 && k.d == 1.0 && k.filter == 0.05 && k.standard_form()? == f
+    let bare = StandardForm { gain: 2.0, integral_time: .None, derivative_time: 0.5, divisor: .None }
+    assert bare.pid()?.standard_form()? == bare
+    let ideal = Pid { i: 3.0, ..bare.pid()? }
+    assert (try { let _ = ideal.system()?; false } catch { e => e == Error.Improper })
+    assert (try { let _ = Pid { dt: 0.1, ..ideal }.system()?; false } catch { e => e == Error.Improper })
+    let _ = Pid { dt: 0.1, derivative_rule: .Backward, ..ideal }.system()?
+    let point = at(1.0, 2.0)
+    let want = real(2.0).add(real(3.0).div(point)).add(point)
+    assert ideal.descriptor()?.response_at(point)?[0].sub(want).abs() <= 1e-14
+    assert Pid { i: 0.0, ..ideal }.descriptor()?.response_at(point)?[0].sub(real(2.0).add(point)).abs() <= 1e-14
+    for bad in [StandardForm { integral_time: .Some(0.0), ..f }, StandardForm { derivative_time: -1.0, ..f }, StandardForm { divisor: .Some(-1.0), ..f }] {
+        assert (try { let _ = bad.pid()?; false } catch { e => e == Error.InvalidController })
+    }
+    assert (try { let _ = Pid { p: 0.0, ..k }.standard_form()?; false } catch { e => e == Error.InvalidController })
+    assert (try { let _ = Pid { filter: -0.1, ..k }.system()?; false } catch { e => e == Error.InvalidController })
+}
+
+test "a loop with a derivative without a filter is the plant's derivative" {
+    let plant = System.of(matrix(2, 2, [0.0, 1.0, -2.0, -3.0]), matrix(2, 1, [0.0, 1.0]), matrix(1, 2, [1.0, 0.5]), matrix_of(0.0), 0.0)?
+    plant.set_input_delay([0.3])?
+    plant.set_output_delay([0.2])?
+    let k = Pid { p: 2.0, i: 0.7, d: 0.4 }
+    let (got, h) = (pid_loop(k, plant)?.frequency_response([1.7])?.at(0, 0, 0), plant.frequency_response([1.7])?.at(0, 0, 0))
+    assert got.sub(h.mul(pid_at(k, 1.7))).abs() <= 1e-14
+    let through = System.gain(matrix_of(1.0), 0.0)?
+    assert (try { let _ = pid_loop(k, through)?; false } catch { e => e == Error.Improper })
+}

@@ -1,0 +1,39 @@
+namespace controlsys
+
+test "with an exact model the delay leaves the loop's equation and follows the loop" {
+    let plain = System.of(matrix_of(-1.0), matrix_of(5.0), matrix_of(1.0), matrix_of(0.0), 0.0)?
+    let plant = plain.clone()
+    plant.set_input_delay([1.5])?
+    plant.set_output_delay([0.5])?
+    let pi = Pid { p: 3.0, i: 3.0, d: 0.0 }.system()?
+    assert !feedback(pi, plant, .Negative)?.is_stable()?
+    let smith = smith_predictor(pi, plant)?
+    let unit = System.gain(Matrix.identity(1), 0.0)?
+    let (got, want) = (feedback(series(smith, plant)?, unit, .Negative)?, feedback(series(pi, plain)?, unit, .Negative)?)
+    want.set_output_delay([2.0])?
+    assert got.is_stable()? && differ(got, want, [0.0, 0.3, 2.0, 15.0])? <= 1e-12
+
+    // The same in discrete time.
+    let (d, held) = (plain.c2d(0.1, .ZeroOrderHold)?, plain.c2d(0.1, .ZeroOrderHold)?)
+    held.set_input_delay([4.0])?
+    let k = Pid { p: 0.5, i: 1.0, d: 0.0, dt: 0.1 }.system()?
+    let one = System.gain(Matrix.identity(1), 0.1)?
+    let (loop_d, wish) = (feedback(series(smith_predictor(k, held)?, held)?, one, .Negative)?, feedback(series(k, d)?, one, .Negative)?)
+    wish.set_output_delay([4.0])?
+    assert loop_d.is_stable()? && differ(loop_d, wish, [0.0, 1.0, 20.0])? <= 1e-12
+}
+
+test "a Smith predictor for several channels, and its limits" {
+    let plain = System.of(matrix(2, 2, [-1.0, 0.0, 0.0, -2.0]), Matrix.identity(2), matrix(2, 2, [1.0, 0.5, -0.3, 1.0]), Matrix.zeros(2, 2), 0.0)?
+    let plant = plain.clone()
+    plant.set_input_delay([0.7, 0.7])?
+    let k = System.of(Matrix.zeros(2, 2), Matrix.identity(2), Matrix.identity(2), Matrix.identity(2), 0.0)?
+    let unit = System.gain(Matrix.identity(2), 0.0)?
+    let want = feedback(series(k, plain)?, unit, .Negative)?
+    want.set_output_delay([0.7, 0.7])?
+    assert differ(feedback(series(smith_predictor(k, plant)?, plant)?, unit, .Negative)?, want, [0.0, 0.4, 6.0])? <= 1e-12
+    assert smith_predictor(k, plain)? == k
+    assert (try { let _ = smith_predictor(integrator()?, plant)?; false } catch { e => e == Error.DimensionMismatch })
+    let inside = feedback(plant, unit, .Negative)?
+    assert (try { let _ = smith_predictor(k, inside)?; false } catch { e => e == Error.DelayUnsupported })
+}

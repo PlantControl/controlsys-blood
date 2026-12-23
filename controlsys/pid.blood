@@ -1,0 +1,157 @@
+/// PID controllers.
+namespace controlsys
+
+/// How a discrete controller approximates an integral.
+@derive(Copy, std.Eq, std.Show)
+pub enum Rule { Forward, Backward, Trapezoidal }
+
+priv fn Rule.weight(r: Rule) -> f64 {
+    match r {
+        .Forward => 0.0,
+        .Backward => 1.0,
+        .Trapezoidal => 0.5,
+    }
+}
+
+/// `u = p (b r - y) + i I (r - y) + d D (c r - y)`, where `I = 1 / s` and `D = s / (filter s + 1)`. A discrete controller has
+/// `I` by the rule `integral_rule`, and `D = 1 / (filter + I)` with `I` by `derivative_rule`. Go controlsys `PID`, `PID2`.
+@derive(Copy, std.Eq, std.Show)
+pub struct Pid {
+    pub p: f64,
+    pub i: f64,
+    pub d: f64,
+    pub filter: f64 = 0.0,
+    /// The weights of the reference.
+    pub b: f64 = 1.0,
+    pub c: f64 = 1.0,
+    /// 0 for a continuous controller.
+    pub dt: f64 = 0.0,
+    pub integral_rule: Rule = .Forward,
+    pub derivative_rule: Rule = .Forward,
+}
+
+/// `gain (1 + I / integral_time + derivative_time D)`, where `D` has the filter `derivative_time / divisor`. None for no
+/// integral, or no filter.
+@derive(Copy, std.Eq, std.Show)
+pub struct StandardForm { pub gain: f64, pub integral_time: Option<f64>, pub derivative_time: f64, pub divisor: Option<f64> }
+
+priv fn Pid.check(k: Pid) fails { Error } {
+    for v in [k.p, k.i, k.d, k.filter, k.b, k.c] { if !v.is_finite() { fail .NotFinite } }
+    if k.filter < 0.0 { fail .InvalidController }
+    if !k.dt.is_finite() || k.dt < 0.0 { fail .InvalidSampleTime }
+}
+
+/// The continuous controller of a standard form. Go controlsys `NewPIDStd`.
+pub fn StandardForm.pid(f: StandardForm) -> Pid fails { Error } {
+    if !f.gain.is_finite() || !f.derivative_time.is_finite() { fail .NotFinite }
+    if (f.integral_time ?? 1.0f64) <= 0.0 || (f.divisor ?? 1.0f64) <= 0.0 || f.derivative_time < 0.0 { fail .InvalidController }
+    let i = if f.integral_time is .Some(t) { f.gain / t } else { 0.0 }
+    let filter = if f.divisor is .Some(n) { f.derivative_time / n } else { 0.0 }
+    let k = Pid { p: f.gain, i, d: f.gain * f.derivative_time, filter }
+    k.check()?
+    k
+}
+
+/// `InvalidController` if there is an integral or derivative but no proportional part. The weights are not part of it.
+/// Go controlsys `(*PID).Standard`.
+pub fn Pid.standard_form(k: Pid) -> StandardForm fails { Error } {
+    k.check()?
+    if k.p == 0.0 && (k.i != 0.0 || k.d != 0.0) { fail .InvalidController }
+    let time = if k.p == 0.0 { 0.0 } else { k.d / k.p }
+    StandardForm {
+        gain: k.p,
+        integral_time: if k.i == 0.0 { .None } else { .Some(k.p / k.i) },
+        derivative_time: time,
+        divisor: if k.filter == 0.0 { .None } else { .Some(time / k.filter) },
+    }
+}
+
+/// The controller from the error `r - y` to `u`, whatever the weights. `Improper` if its derivative has no filter to make it
+/// one, for which there is `descriptor`.
+pub fn Pid.system(k: Pid) -> System fails { Error } { k.realized([(1.0, 1.0, 1.0)])? }
+
+/// The controller from `r` and `y` to `u`. Fails as `system` does. Go controlsys `(*PID2).System`.
+pub fn Pid.with_reference(k: Pid) -> System fails { Error } { k.realized([(k.b, 1.0, k.c), (-1.0, -1.0, -1.0)])? }
+
+/// `system` for a controller whose derivative may lack a filter.
+pub fn Pid.descriptor(k: Pid) -> Descriptor fails { Error } {
+    k.check()?
+    if k.d == 0.0 || k.filter != 0.0 || k.dt > 0.0 { return k.system()?.descriptor()? }
+    // The last two equations are x1' = x0 and 0 = x1 - u.
+    let e = matrix_from(3, 3, [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0])
+    let a = matrix_from(3, 3, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0])
+    let keep: u64 = if k.i == 0.0 { 2 } else { 3 }
+    Descriptor.of(
+        part(e, 0, 0, keep, keep),
+        part(a, 0, 0, keep, keep),
+        part(matrix_from(3, 1, [0.0, -1.0, 1.0]), 0, 0, keep, 1),
+        part(matrix_from(1, 3, [k.d, 0.0, k.i]), 0, 0, 1, keep),
+        matrix_from(1, 1, [k.p]),
+        0.0,
+    )?
+}
+
+priv fn matrix_from(rows: u64, cols: u64, data: [f64]) -> Matrix { Matrix { rows, cols, data: data.to_vec() } }
+
+/// One input for each triple of factors to the three parts.
+priv fn Pid.realized(k: Pid, inputs: [(f64, f64, f64)]) -> System fails { Error } {
+    k.check()?
+    let discrete = k.dt > 0.0
+    let slow = if discrete { k.filter + k.derivative_rule.weight() * k.dt } else { k.filter }
+    if k.d != 0.0 && slow == 0.0 { fail .Improper }
+    let n = (if k.i != 0.0 { 1u64 } else { 0u64 }) + (if k.d != 0.0 { 1u64 } else { 0u64 })
+    let m = inputs.len()
+    let (a, b, c, d) = (Matrix.zeros(n, n), Matrix.zeros(n, m), Matrix.zeros(1, n), Matrix.zeros(1, m))
+    let step = if discrete { k.dt } else { 1.0 }
+    for j in 0..m { d.data[j] = k.p * inputs[j].0 }
+    if k.i != 0.0 {
+        a.data[0] = if discrete { 1.0 } else { 0.0 }
+        c.data[0] = k.i
+        for j in 0..m {
+            b.data[j] = step * inputs[j].1
+            if discrete { d.data[j] += k.i * k.integral_rule.weight() * k.dt * inputs[j].1 }
+        }
+    }
+    if k.d != 0.0 {
+        a.data[n * n - 1] = if discrete { 1.0 - k.dt / slow } else { -1.0 / slow }
+        c.data[n - 1] = -k.d / slow
+        for j in 0..m {
+            b.data[(n - 1) * m + j] = step / slow * inputs[j].2
+            d.data[j] += k.d / slow * inputs[j].2
+        }
+    }
+    System.of(a, b, c, d, k.dt)?
+}
+
+/// The responses of `I` and `D` at the frequency `w`.
+priv fn parts_at(k: Pid, w: f64) -> (dblas.Complex, dblas.Complex) {
+    let i = integral_at(k.integral_rule, w, k.dt)
+    let d = if k.integral_rule == k.derivative_rule { i } else { integral_at(k.derivative_rule, w, k.dt) }
+    (i, dblas.Complex.one().div(d.add(real(k.filter))))
+}
+
+priv fn integral_at(rule: Rule, w: f64, dt: f64) -> dblas.Complex {
+    if dt == 0.0 { return dblas.Complex { re: 0.0, im: -1.0 / w } }
+    // 1 / (z - 1) is -1/2 - i / (2 tan(w dt / 2)).
+    let (sin, cos) = std.f64.sin_cos(0.5 * w * dt)
+    dblas.Complex { re: dt * (rule.weight() - 0.5), im: -0.5 * dt * cos / sin }
+}
+
+/// From the error to `u` at the frequency `w`, above 0.
+priv fn pid_at(k: Pid, w: f64) -> dblas.Complex {
+    let (i, d) = parts_at(k, w)
+    real(k.p).add(i.scale(k.i)).add(d.scale(k.d))
+}
+
+/// The loop of a single-loop plant after the controller. A derivative without a filter is taken into the plant, which must
+/// then be strictly proper.
+priv fn pid_loop(k: Pid, plant: System) -> System fails { Error } {
+    if k.dt > 0.0 || k.d == 0.0 || k.filter > 0.0 { return series(k.system()?, plant)? }
+    if plant.has_internal_delay() { fail .DelayUnsupported }
+    if norm1(plant.d) != 0.0 { fail .Improper }
+    let ideal = System.of(plant.a.clone(), plant.b.clone(), stacked(plant.c, plant.c.mul(plant.a)), stacked(plant.d, plant.c.mul(plant.b)), 0.0)?
+    let after = Pid { d: 0.0, ..k }.system()?
+    let mixed = System.of(after.a.clone(), beside(after.b, Matrix.zeros(after.states(), 1)), after.c.clone(), beside(after.d, matrix_from(1, 1, [k.d])), 0.0)?
+    let both = series(ideal, mixed)?
+    delayed(both, Delays { input: plant.total_delay()?.data.clone(), ..no_delays(1, 1) })
+}

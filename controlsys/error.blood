@@ -89,6 +89,10 @@ pub enum Error {
     Unweighted,
     /// A weight whose gain in between is not between the gains at its ends.
     InvalidWeight,
+    /// A PID controller with a filter time or divisor out of range, or without the form asked for.
+    InvalidController,
+    /// No controller of the kind asked for meets the targets.
+    Unattainable,
     /// A result beyond the range of `f64`.
     Overflow,
     /// The eigenvalue iteration did not converge.

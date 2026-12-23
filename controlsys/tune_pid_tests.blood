@@ -1,0 +1,99 @@
+namespace controlsys
+
+priv fn tuning_plant(t: Tuning) -> System fails { Error } {
+    let s = TransferFunction.of(1, 1, [Fraction { num: Poly.of(t.num)?, den: Poly.of(t.den)? }], t.dt)?.system()?
+    if t.delay > 0.0 { s.set_input_delay([t.delay])? }
+    s
+}
+
+priv fn gains_off(k: Pid, want: [f64]) -> f64 { off(matrix_of_row([k.p, k.i, k.d, k.filter]), want) }
+priv fn tuned_loop(k: Pid, plant: System) -> Margins fails { Error } { pid_loop(k, plant)?.all_margins()? }
+priv fn matrix_of_row(v: [f64]) -> Matrix { Matrix { rows: 1, cols: v.len(), data: v.to_vec() } }
+
+test "designs at a given crossover match Go controlsys" {
+    for t in tuning_fixtures() {
+        let plant = tuning_plant(t)?
+        let margin: Option<f64> = if t.margin == 60.0 { .None } else { .Some(t.margin) }
+        let got: Option<Pid> = try { .Some(plant.pidtune(t.kind, .Some(t.crossover), margin)?) } catch {
+            Error.Unattainable => .None,
+            e => fail e,
+        }
+        if got is .Some(k) {
+            assert gains_off(k, t.placed) <= 1e-9 * (1.0 + k.p.abs() + k.i.abs() + k.d.abs())
+        } else {
+            assert t.placed.is_empty()
+        }
+    }
+}
+
+test "designs at a crossover of their own are sound wherever Go controlsys finds one" {
+    for t in tuning_fixtures() {
+        let plant = tuning_plant(t)?
+        let margin: Option<f64> = if t.margin == 60.0 { .None } else { .Some(t.margin) }
+        let got: Option<Pid> = try { .Some(plant.pidtune(t.kind, .None, margin)?) } catch {
+            Error.Unattainable => .None,
+            e => fail e,
+        }
+        if got is .Some(k) {
+            let m = tuned_loop(k, plant)?
+            assert m.stable && m.phase.len() > 0
+            for c in m.phase { assert c.margin.abs() >= t.margin - 1.5 }
+        } else {
+            assert t.found.is_empty()
+        }
+    }
+}
+
+test "searched designs meet the crossover and the margin, and do no worse than those of Go controlsys" {
+    for t in tuning_fixtures() {
+        let plant = tuning_plant(t)?
+        let got: Option<TunedPid> = try { .Some(plant.tune_pid(t.kind, .Some(t.crossover), .Some(t.margin))?) } catch {
+            Error.Unattainable => .None,
+            e => fail e,
+        }
+        if got is .None { assert t.best.is_empty() }
+        let .Some(g) = got else { continue }
+        let m = tuned_loop(g.controller, plant)?
+        assert m.stable && g.margins.phase.len() == m.phase.len() && g.evidence == Evidence.Model && g.crossover == t.crossover && g.phase_margin >= t.margin - 3.0 - 1e-9
+        let met = false
+        for c in m.phase { if (c.frequency / t.crossover - 1.0).abs() <= 1e-9 && (c.margin - g.phase_margin).abs() <= 1e-6 { met = true } }
+        assert met
+        // Go controlsys searches filters too, and takes ever shorter ones for want of a price on noise.
+        if t.best.is_empty() || g.controller.filter > 0.0 { continue }
+        let k = Pid { p: t.best[0], i: t.best[1], d: t.best[2], filter: t.best[3], dt: t.dt, derivative_rule: .Backward }
+        let v = tried(bench_for(subject(plant)?, k, t.crossover)?, k, 0.0, 0.0, t.crossover, .One)
+        // Neither is better in one respect without being worse in the other.
+        assert g.tracking <= 1.05 * v.tracking || g.rejection <= 1.05 * v.rejection
+    }
+}
+
+test "the focus and free weights move a design the way they say" {
+    let plant = System.of(matrix(2, 2, [0.0, 1.0, 0.0, -1.0]), matrix(2, 1, [0.0, 1.0]), matrix(1, 2, [1.0, 0.0]), matrix_of(0.0), 0.0)?
+    let follow = plant.tune_pid(.PIDF, .Some(2.0), .Some(60.0), .Tracking)?
+    let reject = plant.tune_pid(.PIDF, .Some(2.0), .Some(60.0), .Rejection)?
+    assert follow.tracking < 0.8 * reject.tracking && reject.rejection < 0.8 * follow.rejection
+    let free = plant.tune_pid(.PIDF, .Some(2.0), .Some(60.0), .Rejection, .Free)?
+    assert free.tracking < reject.tracking && free.controller.b >= 0.0 && free.controller.b <= 1.0 && free.controller.c <= 1.0 && free.controller.b < 1.0
+    let fixed = plant.tune_pid(.PIDF, .Some(2.0), .Some(60.0), .Rejection, .Fixed { b: 0.5, c: 0.0 })?
+    assert fixed.controller.b == 0.5 && fixed.controller.c == 0.0 && free.tracking <= fixed.tracking * 1.05
+    // An unstable plant that a sign of its own would lose, and a plant that needs negative gains.
+    let k = System.of(matrix_of(1.0), matrix_of(1.0), matrix_of(-1.0), matrix_of(0.0), 0.0)?.pidtune(.PI)?
+    assert k.p < -1.0 && k.i < 0.0
+    assert (try { let _ = plant.pidtune(.PI, .Some(2.0), .Some(60.0))?; false } catch { e => e == Error.Unattainable })
+    assert (try { let _ = plant.pidtune(.PI, .Some(0.0))?; false } catch { e => e == Error.InvalidFrequency })
+    assert (try { let _ = plant.tune_pid(.PI, .None, .Some(180.0))?; false } catch { e => e == Error.InvalidTolerance })
+}
+
+test "designs from measured responses are those from the model" {
+    let omega = [std.f64.pow(10.0, -3.0 + 6.0 * k.to_f64() / 600.0) for k in 0..601]
+    let lag = System.of(matrix(2, 2, [-1.0, 1.0, 0.0, -2.0]), matrix(2, 1, [0.0, 2.0]), matrix(1, 2, [1.0, 0.0]), matrix_of(0.0), 0.0)?
+    let (a, b) = (lag.frequency_response(omega)?.tune_pid(.PID, .Some(2.0))?, lag.tune_pid(.PID, .Some(2.0))?)
+    assert a.evidence == Evidence.Samples && a.margins.stable
+    assert (a.controller.p / b.controller.p - 1.0).abs() <= 0.02 && (a.controller.i / b.controller.i - 1.0).abs() <= 0.02
+    assert (a.phase_margin - b.phase_margin).abs() <= 0.1
+    // One unstable pole, which must be told.
+    let fall = System.of(matrix_of(1.0), matrix_of(1.0), matrix_of(1.0), matrix_of(0.0), 0.0)?.frequency_response(omega)?
+    let held = fall.tune_pid(.P, .Some(3.0), .None, .Balanced, .One, 1)?
+    assert (held.controller.p - 10.0f64.sqrt()).abs() <= 1e-3
+    assert (try { let _ = fall.tune_pid(.P, .Some(3.0))?; false } catch { e => e == Error.Unattainable })
+}

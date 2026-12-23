@@ -1,0 +1,669 @@
+/// Gains for PID controllers from a crossover frequency and a phase margin.
+namespace controlsys
+
+/// The parts of a controller: proportional, integral, derivative, and `F` for a filter on the derivative.
+@derive(Copy, std.Eq, std.Show)
+pub enum PidKind { P, I, PI, PD, PDF, PID, PIDF }
+
+/// What `tune_pid` favours: following the reference, or the rejection of disturbances at the plant's input.
+@derive(Copy, std.Eq, std.Show)
+pub enum Focus { Balanced, Tracking, Rejection }
+
+/// The weights `b` and `c` of the reference.
+@derive(Copy, std.Eq, std.Show)
+pub enum ReferenceWeights { One, Fixed { b: f64, c: f64 }, Free }
+
+/// What the claims about a tuned loop rest on: a model, or the listed frequencies alone.
+@derive(Copy, std.Eq, std.Show)
+pub enum Evidence { Model, Samples }
+
+@derive(std.Eq, std.Show)
+pub struct TunedPid {
+    pub controller: Pid,
+    /// Where the loop's gain was made to pass 1, and the phase margin there in degrees.
+    pub crossover: f64,
+    pub phase_margin: f64,
+    /// All margins of the loop.
+    pub margins: Margins,
+    /// The largest gain of `1 / (1 + L)`.
+    pub sensitivity: Peak,
+    pub evidence: Evidence,
+    /// Mean squares over the logarithm of the frequency: of the difference between the loop from `r` to `y` and a lag with
+    /// the crossover as its rate, of the gain from the plant's input to `y`, and of the gain from `r` to `u` through that lag.
+    pub tracking: f64,
+    pub rejection: f64,
+    pub effort: f64,
+}
+
+/// The largest sensitivity a design may have if its crossover was not asked for.
+priv const MOST_SENSITIVITY: f64 = 4.0
+/// The phase margin, in degrees, where none is asked for.
+priv const USUAL_MARGIN: f64 = 60.0
+/// How far in degrees `tune_pid` may leave the phase margin, and other crossovers may fall below it in `pidtune`.
+priv const MARGIN_SLACK: f64 = 3.0
+priv const OTHER_SLACK: f64 = 1.5
+priv const EDGE_PHASE: f64 = 0.05
+/// Half octaves by which a crossover is lowered, then raised, in search of a sound loop.
+priv const STEPS_AWAY: u64 = 20
+priv const SEARCH_POINTS: u64 = 241
+
+priv fn PidKind.has_p(k: PidKind) -> bool { k != PidKind.I }
+priv fn PidKind.has_i(k: PidKind) -> bool { k == PidKind.I || k == PidKind.PI || k == PidKind.PID || k == PidKind.PIDF }
+priv fn PidKind.has_d(k: PidKind) -> bool { !(k == PidKind.P || k == PidKind.I || k == PidKind.PI) }
+priv fn PidKind.filtered(k: PidKind) -> bool { k == PidKind.PDF || k == PidKind.PIDF }
+
+/// The plant to tune for, as far as it is known.
+priv struct Subject { model: Option<System>, data: FrequencyResponse, dt: f64, open_unstable: i64 }
+
+/// A loop that was looked at, and what was found.
+priv struct LoopReport { margins: Margins, sensitivity: Peak }
+
+/// The controller whose loop has gain 1 at `crossover`, with `phase_margin` degrees there, by the formulas of Go controlsys
+/// `Pidtune`: `integral_time` is `5 / crossover` for a controller with all three parts, and filters are a tenth of the
+/// derivative time, or of `1 / crossover` for `PDF`.
+///
+/// Without a `phase_margin` the design aims at 60 degrees and comes as near as the kind allows; with one it must reach
+/// it or fails with `Unattainable`, as it does if the loop is unstable. Without a `crossover` one is looked for from
+/// where the plant's own gain passes 1, such that the loop keeps its margin wherever its gain passes 1 and a sensitivity below
+/// 4.
+pub fn System.pidtune(s: System, kind: PidKind, crossover: Option<f64> = .None, phase_margin: Option<f64> = .None) -> Pid fails { Error } {
+    let p = subject(s)?
+    let margin = check_targets(p, crossover, phase_margin)?
+    let signs = likely_signs(p)?
+    if crossover is .Some(w) {
+        for sign in signs {
+            let .Some(k) = p.placed(kind, w, margin, sign)? else { continue }
+            if phase_margin is .Some(m) && !((p.margin_at(k, w)? - m).abs() <= 0.5) { continue }
+            if p.judged(k)? is .Some(j) && j.margins.stable { return k }
+        }
+        fail .Unattainable
+    }
+    for w in p.likely_crossovers(margin)? {
+        for sign in signs {
+            let .Some(k) = p.placed(kind, w, margin, sign)? else { continue }
+            if phase_margin is .Some(m) && !((p.margin_at(k, w)? - m).abs() <= 0.5) { continue }
+            if p.judged(k)? is .Some(j) && holds(j, margin - OTHER_SLACK, false, MOST_SENSITIVITY) { return k }
+        }
+    }
+    fail .Unattainable
+}
+
+/// Searches the controllers whose loop has gain 1 at `crossover` and a phase margin within 3 degrees of `phase_margin`, or
+/// failing that the least margin above, for the one that suits `focus` best. All have gains of one sign, keep the
+/// margin wherever the loop's gain passes 1, and a sensitivity below 4. `Unattainable` if there is none.
+/// Filters are a tenth of `1 / crossover`. `P` and `I` have a single gain, so without a `phase_margin` they take what there is. A missing `crossover` is looked for as in
+/// `pidtune`. Go controlsys `TunePID`.
+pub fn System.tune_pid(
+    s: System,
+    kind: PidKind,
+    crossover: Option<f64> = .None,
+    phase_margin: Option<f64> = .None,
+    focus: Focus = .Balanced,
+    weights: ReferenceWeights = .One,
+) -> TunedPid fails { Error } {
+    subject(s)?.tuned(kind, crossover, phase_margin, focus, weights)?
+}
+
+/// `System.tune_pid` for a measured plant, between whose frequencies the logarithm of the response is taken as straight. The
+/// claims hold as far as the frequencies show the whole response: they must be close enough together to follow it, and
+/// reach from where it is flat, or falls as with integrators, to where its gain is small. `open_unstable`
+/// is how many unstable poles the plant has. Go controlsys `TunePIDFRD`.
+pub fn FrequencyResponse.tune_pid(
+    r: FrequencyResponse,
+    kind: PidKind,
+    crossover: Option<f64> = .None,
+    phase_margin: Option<f64> = .None,
+    focus: Focus = .Balanced,
+    weights: ReferenceWeights = .One,
+    open_unstable: u64 = 0,
+) -> TunedPid fails { Error } {
+    check_order(r)?
+    if r.inputs != 1 || r.outputs != 1 { fail .NotSingleLoop }
+    if r.omega.len() < 2 || r.omega[0] == 0.0 { fail .GridMismatch }
+    Subject { model: .None, data: r.clone(), dt: r.dt, open_unstable: open_unstable.to_i64() }.tuned(kind, crossover, phase_margin, focus, weights)?
+}
+
+priv fn subject(s: System) -> Subject fails { Error } {
+    check_loop(s)?
+    let whole = if s.has_delay() && !s.is_continuous() { s.absorb_delay([.All])? } else { s.clone() }
+    Subject { data: whole.frequency_response([])?, dt: s.dt, model: .Some(whole), open_unstable: 0 }
+}
+
+/// The phase margin to aim at.
+priv fn check_targets(p: Subject, crossover: Option<f64>, phase_margin: Option<f64>) -> f64 fails { Error } {
+    if crossover is .Some(w) && (!(w > 0.0) || !w.is_finite() || (p.dt > 0.0 && w * p.dt >= std.f64.PI)) { fail .InvalidFrequency }
+    let margin = phase_margin ?? USUAL_MARGIN
+    if !(margin > 0.0 && margin < 180.0) { fail .InvalidTolerance }
+    margin
+}
+
+/// The plant's response at the frequency `w`.
+priv fn Subject.at(p: Subject, w: f64) -> dblas.Complex fails { Error } {
+    if p.model is .Some(s) { return s.frequency_response([w])?.at(0, 0, 0) }
+    let r = p.data
+    let n = r.omega.len()
+    if w < r.omega[0] || w > r.omega[n - 1] { fail .InvalidFrequency }
+    let k: u64 = 0
+    while k + 2 < n && r.omega[k + 1] < w { k += 1 }
+    let (a, b) = (r.values[k], r.values[k + 1])
+    if a.abs() == 0.0 || b.abs() == 0.0 { fail .Unattainable }
+    let along = std.f64.ln(w / r.omega[k]) / std.f64.ln(r.omega[k + 1] / r.omega[k])
+    let turn = b.div(a)
+    let size = a.abs() * std.f64.pow(turn.abs(), along)
+    let (sin, cos) = std.f64.sin_cos(std.f64.atan2(a.im, a.re) + along * std.f64.atan2(turn.im, turn.re))
+    dblas.Complex { re: size * cos, im: size * sin }
+}
+
+/// The signs of the gains to try, the likelier first. A loop is stable only if the number of its real unstable poles is
+/// even, which the sign of the plant's response just past the edge of the stable region decides. The other sign can only
+/// do for an unstable plant or one without a DC gain: elsewhere it feeds slow signals back to themselves.
+priv fn likely_signs(p: Subject) -> Vec<f64> fails { Error } {
+    let .Some(s) = p.model else {
+        let first = p.data.values[0]
+        return if first.re < 0.0 && first.re.abs() > first.im.abs() || first.im > first.re.abs() { [-1.0, 1.0] } else { [1.0, -1.0] }
+    }
+    let least = std.f64.INFINITY
+    let either = false
+    let poles = s.poles()?
+    for r in poles {
+        let rate = pole_rate(s, r)
+        if rate.abs() > STABILITY_MARGIN { least = std.num.min(least, rate.abs()) }
+        if rate.re > STABILITY_MARGIN * std.num.max(1.0, rate.abs()) { either = true }
+    }
+    for r in s.zeros()?.finite {
+        let size = pole_rate(s, r).abs()
+        if size > STABILITY_MARGIN { least = std.num.min(least, size) } else { either = true }
+    }
+    let near = if least.is_finite() { 1e-3 * least } else { 1e-3 }
+    let point = if s.is_continuous() { near } else { std.f64.exp(near * s.dt) }
+    let sign: f64 = if s.response_at(real(point))?[0].re < 0.0 { -1.0 } else { 1.0 }
+    for r in poles { if r.im == 0.0 && r.re > point { sign = -sign } }
+    if either { [sign, -sign] } else { [sign] }
+}
+
+/// Crossovers to try in turn.
+priv fn Subject.likely_crossovers(p: Subject, margin: f64) -> Vec<f64> fails { Error } {
+    let (low, high) = if p.model is .Some(_) { (0.0f64, if p.dt > 0.0 { std.f64.PI / p.dt } else { std.f64.INFINITY }) } else { (p.data.omega[0], p.data.omega[p.data.omega.len() - 1]) }
+    let start = p.first_crossover(margin)?
+    let out: Vec<f64> = [start]
+    for k in 1..STEPS_AWAY + 1 { out.push(start * std.f64.pow(2.0, -0.5 * k.to_f64())) }
+    for k in 1..STEPS_AWAY + 1 { out.push(start * std.f64.pow(2.0, 0.5 * k.to_f64())) }
+    [w for w in out if w > low && w < high]
+}
+
+priv fn Subject.first_crossover(p: Subject, margin: f64) -> f64 fails { Error } {
+    let .Some(s) = p.model else {
+        let all = p.data.crossovers()?.phase
+        let n = p.data.omega.len()
+        return if all.is_empty() { (p.data.omega[0] * p.data.omega[n - 1]).sqrt() } else { all[0].frequency }
+    }
+    let limit = if s.is_continuous() { std.f64.INFINITY } else { std.f64.PI / s.dt }
+    let start = std.f64.INFINITY
+    for c in s.all_margins()?.phase { if c.frequency < limit { start = std.num.min(start, c.frequency) } }
+    if !start.is_finite() {
+        let settles = try { s.dc_gain()?.at(0, 0) != 0.0 } catch {
+            Error.PoleAtDc => false,
+            e => fail e,
+        }
+        if settles { start = s.bandwidth(3.0)? }
+    }
+    if !(start < limit) {
+        // Half the rate of the slowest pole that is not an integrator.
+        for r in s.poles()? {
+            let size = pole_rate(s, r).abs()
+            if size > STABILITY_MARGIN { start = std.num.min(start, 0.5 * size) }
+        }
+    }
+    if !(start < limit) { start = if limit.is_finite() { 0.1 * limit } else { 1.0 } }
+    if s.is_continuous() && s.has_delay() {
+        let wait = 0.0f64
+        for t in s.total_delay()?.data { wait += t }
+        for t in opened(s)?.tau { wait += t }
+        if wait > 0.0 { start = std.num.min(start, (180.0 - margin) * std.f64.PI / 360.0 / wait) }
+    }
+    start
+}
+
+/// The phase margin in degrees that `k` gives at `w`.
+priv fn Subject.margin_at(p: Subject, k: Pid, w: f64) -> f64 fails { Error } { phase_margin(p.at(w)?.mul(pid_at(k, w))) }
+
+/// What is asked of a controller at `w`: `1 / h` with the phase that gives the margin, for the plant times `sign`.
+priv fn Subject.wanted(p: Subject, w: f64, margin: f64, sign: f64) -> Option<(f64, f64)> fails { Error } {
+    let h = p.at(w)?.scale(sign)
+    if !(h.abs() > 0.0) || !h.abs().is_finite() || !(1.0 / h.abs()).is_finite() { return .None }
+    let phase = (margin - 180.0) * std.f64.PI / 180.0 - std.f64.atan2(h.im, h.re)
+    if phase <= -std.f64.PI { phase += 2.0 * std.f64.PI }
+    .Some((1.0 / h.abs(), phase))
+}
+
+/// The design of `pidtune`. Where the kind cannot give the phase wanted, about the nearest it can.
+priv fn Subject.placed(p: Subject, kind: PidKind, w: f64, margin: f64, sign: f64) -> Option<Pid> fails { Error } {
+    let .Some((size, phase)) = p.wanted(w, margin, sign)? else { return .None }
+    let half = 0.5 * std.f64.PI
+    let k = Pid { p: 0.0, i: 0.0, d: 0.0, dt: p.dt, derivative_rule: if kind.filtered() { .Forward } else { .Backward } }
+    match kind {
+        .P => { k.p = size },
+        .I => { k.i = size / integral_at(.Forward, w, p.dt).abs() },
+        .PI => {
+            let i = integral_at(.Forward, w, p.dt)
+            let least = std.f64.atan2(i.im, i.re)
+            let angle = if phase >= 0.0 { -EDGE_PHASE } else if phase <= least { least + EDGE_PHASE } else { phase }
+            k = with_phase(k, w, size, angle, 0.0)
+        },
+        .PD => {
+            let d = parts_at(k, w).1
+            let angle = if phase <= 0.0 { EDGE_PHASE } else if phase >= half { half - EDGE_PHASE } else { phase }
+            let tan = std.f64.tan(angle)
+            let time = tan / (d.im - d.re * tan)
+            if !(time > 0.0) { time = 0.1 / w }
+            k.p = size / dblas.Complex.one().add(d.scale(time)).abs()
+            k.d = k.p * time
+        },
+        .PDF => {
+            k.filter = 0.1 / w
+            if k.filter <= 0.5 * p.dt { k.derivative_rule = .Backward }
+            let d = parts_at(k, w).1
+            let angle = std.num.max(std.num.min(phase, std.f64.atan2(d.im, d.re) - EDGE_PHASE), EDGE_PHASE)
+            k.d = size * std.f64.sin(angle) / d.im
+            k.p = size * std.f64.cos(angle) - k.d * d.re
+            if k.p < 0.0 || k.d < 0.0 { return .None }
+        },
+        .PID => { k = three_parts(k, w, size, std.num.max(std.num.min(phase, half - EDGE_PHASE), EDGE_PHASE - half)) },
+        .PIDF => {
+            let angle = std.num.max(std.num.min(phase, half - EDGE_PHASE), EDGE_PHASE - half)
+            k = with_filter(k, w, size, angle)
+            if k.filter <= 0.5 * p.dt {
+                k.derivative_rule = .Backward
+                k = with_filter(k, w, size, angle)
+            }
+        },
+    }
+    if !(k.p.is_finite() && k.i.is_finite() && k.d.is_finite()) { return .None }
+    k.p *= sign
+    k.i *= sign
+    k.d *= sign
+    .Some(k)
+}
+
+/// `k` with the derivative gain `d` and the other two such that it has the size and phase at `w`.
+priv fn with_phase(k: Pid, w: f64, size: f64, phase: f64, d: f64) -> Pid {
+    let (integral, derivative) = parts_at(k, w)
+    let i = (size * std.f64.sin(phase) - d * derivative.im) / integral.im
+    Pid { i, d, p: size * std.f64.cos(phase) - i * integral.re - d * derivative.re, ..k }
+}
+
+/// `k` with the integral time `5 / w` and the size and phase at `w`, or without a derivative if that would be negative.
+priv fn three_parts(k: Pid, w: f64, size: f64, phase: f64) -> Pid {
+    let (integral, derivative) = parts_at(k, w)
+    let (re, im) = (size * std.f64.cos(phase), size * std.f64.sin(phase))
+    let (x, y) = (1.0 + 0.2 * w * integral.re, 0.2 * w * integral.im)
+    let whole = x * derivative.im - y * derivative.re
+    let p = (re * derivative.im - im * derivative.re) / whole
+    let d = (x * im - y * re) / whole
+    if d >= 0.0 && p >= 0.0 { return Pid { p, d, i: 0.2 * w * p, ..k } }
+    with_phase(k, w, size, std.num.min(phase, -EDGE_PHASE), 0.0)
+}
+
+/// `three_parts` with a filter of a tenth of the derivative time, or of `1 / w` without one or where that lags too much.
+priv fn with_filter(k: Pid, w: f64, size: f64, phase: f64) -> Pid {
+    // The lead rises with the derivative time up to about 3 / w.
+    let (low, high) = (1e-9 / w, 3.0 / w)
+    if lead_over(k, w, phase, low) < 0.0 && lead_over(k, w, phase, high) >= 0.0 {
+        for _ in 0..100 {
+            let middle = 0.5 * (low + high)
+            if middle == low || middle == high { break }
+            if lead_over(k, w, phase, middle) < 0.0 { low = middle } else { high = middle }
+        }
+        let one = Pid { p: 1.0, i: 0.2 * w, d: high, filter: 0.1 * high, ..k }
+        let p = size / pid_at(one, w).abs()
+        return Pid { p, i: p * one.i, d: p * one.d, ..one }
+    }
+    three_parts(Pid { filter: 0.1 / w, ..k }, w, size, phase)
+}
+
+/// The phase of `with_filter`'s controller with this derivative time, less the one wanted.
+priv fn lead_over(k: Pid, w: f64, phase: f64, time: f64) -> f64 {
+    let c = pid_at(Pid { p: 1.0, i: 0.2 * w, d: time, filter: 0.1 * time, ..k }, w)
+    std.f64.atan2(c.im, c.re) - phase
+}
+
+/// None if the loop cannot be closed.
+priv fn Subject.judged(p: Subject, k: Pid) -> Option<LoopReport> fails { Error } {
+    let .Some(s) = p.model else { return p.judged_by_samples(k)? }
+    try {
+        let open = pid_loop(k, s)?
+        let margins = open.all_margins()?
+        let sensitivity = if margins.stable { feedback(System.gain(Matrix.identity(1), s.dt)?, open, .Negative)?.peak_gain()? } else { Peak { gain: std.f64.INFINITY, frequency: std.f64.INFINITY } }
+        .Some(LoopReport { margins, sensitivity })
+    } catch {
+        Error.AlgebraicLoop => .None,
+        Error.AtPole => .None,
+        e => fail e,
+    }
+}
+
+priv fn Subject.judged_by_samples(p: Subject, k: Pid) -> Option<LoopReport> fails { Error } {
+    let r = p.data
+    let open = FrequencyResponse { values: [r.values[n].mul(pid_at(k, r.omega[n])) for n in 0..r.omega.len()], ..r.clone() }
+    let sensitivity = Peak { gain: 0.0, frequency: 0.0 }
+    for n in 0..r.omega.len() {
+        let gain = 1.0 / dblas.Complex.one().add(open.values[n]).abs()
+        if gain > sensitivity.gain { sensitivity = Peak { gain, frequency: r.omega[n] } }
+    }
+    let turns = try { open.encirclements()? } catch {
+        Error.AtPole => return .None,
+        e => fail e,
+    }
+    let found = open.crossovers()?
+    .Some(LoopReport { margins: Margins { gain: found.gain.clone(), phase: found.phase.clone(), stable: turns == -p.open_unstable }, sensitivity })
+}
+
+/// The frequencies over which designs are compared, and what the plant, `I` and `D` do there.
+priv struct Bench { omega: Vec<f64>, plant: Vec<dblas.Complex>, integral: Vec<dblas.Complex>, derivative: Vec<dblas.Complex> }
+
+/// A controller and what it gives, all averages as in `TunedPid`.
+priv struct Tried { k: Pid, along: f64, margin: f64, tracking: f64, rejection: f64, effort: f64, peak: f64 }
+
+priv fn Subject.tuned(p: Subject, kind: PidKind, crossover: Option<f64>, phase_margin: Option<f64>, focus: Focus, weights: ReferenceWeights) -> TunedPid fails { Error } {
+    let margin = check_targets(p, crossover, phase_margin)?
+    if weights is .Fixed { b, c } && !(b.is_finite() && c.is_finite()) { fail .NotFinite }
+    let signs = likely_signs(p)?
+    let places: Vec<f64> = if crossover is .Some(w) { [w] } else { p.likely_crossovers(margin)? }
+    let any = phase_margin is .None && (kind == PidKind.P || kind == PidKind.I)
+    for w in places {
+        for sign in signs {
+            if p.best_at(kind, w, sign, margin, any, MOST_SENSITIVITY, focus, weights)? is .Some(t) { return t.clone() }
+        }
+    }
+    if crossover is .Some(w) {
+        // Asked for in so many words, a frail loop is better than none, and says so by its sensitivity.
+        for sign in signs {
+            if p.best_at(kind, w, sign, margin, any, std.f64.INFINITY, focus, weights)? is .Some(t) { return t.clone() }
+        }
+    }
+    fail .Unattainable
+}
+
+priv fn Subject.best_at(
+    p: Subject,
+    kind: PidKind,
+    w: f64,
+    sign: f64,
+    margin: f64,
+    any: bool,
+    most: f64,
+    focus: Focus,
+    weights: ReferenceWeights,
+) -> Option<TunedPid> fails { Error } {
+    let shape = Pid { p: 0.0, i: 0.0, d: 0.0, dt: p.dt, filter: if kind.filtered() { 0.1 / w } else { 0.0 }, derivative_rule: .Backward }
+    let bench = bench_for(p, shape, w)?
+    let low = margin - MARGIN_SLACK
+    while low < 180.0 {
+        let trials: Vec<Tried> = []
+        if any || kind == PidKind.P || kind == PidKind.I {
+            let .Some((size, _)) = p.wanted(w, margin, sign)? else { return .None }
+            let k = if kind == PidKind.P { Pid { p: size, ..shape } } else { Pid { i: size / integral_at(.Forward, w, p.dt).abs(), ..shape } }
+            let reached = p.margin_at(with_sign(k, sign), w)?
+            if any {
+                if reached <= 0.0 { return .None }
+                low = 0.0
+            }
+            if reached < low || reached > low + 2.0 * MARGIN_SLACK && !any { low += 2.0 * MARGIN_SLACK; continue }
+            trials.push(tried(bench, with_sign(k, sign), 0.0, reached, w, weights))
+        } else {
+            for n in 0..13 {
+                let aim = low + 2.0 * MARGIN_SLACK * n.to_f64() / 12.0
+                if !(aim > 0.0 && aim < 180.0) { continue }
+                for j in 1..33 {
+                    let along = j.to_f64() / 33.0
+                    let .Some(k) = p.member(kind, shape, w, sign, aim, along)? else { continue }
+                    trials.push(tried(bench, k, along, aim, w, weights))
+                    if !(kind.has_i() && kind.has_d()) { break }
+                }
+            }
+        }
+        if p.best_of(kind, shape, w, sign, margin, std.num.max(low, 0.0), any, most, focus, weights, bench, trials)? is .Some(t) { return .Some(t.clone()) }
+        if any { return .None }
+        low += 2.0 * MARGIN_SLACK
+    }
+    .None
+}
+
+priv fn with_sign(k: Pid, sign: f64) -> Pid { Pid { p: sign * k.p, i: sign * k.i, d: sign * k.d, ..k } }
+
+/// The controller with gains of one sign that gives the margin at `w`. `along`, between 0 and 1, tells apart those with
+/// three parts: with it, the derivative gain grows and the integral gain too.
+priv fn Subject.member(p: Subject, kind: PidKind, shape: Pid, w: f64, sign: f64, margin: f64, along: f64) -> Option<Pid> fails { Error } {
+    let .Some((size, phase)) = p.wanted(w, margin, sign)? else { return .None }
+    let derivative = parts_at(shape, w).1
+    let without = size * std.f64.sin(phase) / derivative.im
+    let k = shape
+    if !kind.has_i() {
+        k = Pid { d: without, p: size * std.f64.cos(phase) - without * derivative.re, ..shape }
+    } else if !kind.has_d() {
+        k = with_phase(shape, w, size, phase, 0.0)
+    } else {
+        let low = std.num.max(without, 0.0)
+        let span = 10.0 * size / w
+        let (first, next) = (with_phase(shape, w, size, phase, low).p, with_phase(shape, w, size, phase, low + span).p)
+        if first < 0.0 && next < 0.0 { return .None }
+        if first < 0.0 {
+            low += span * first / (first - next)
+        } else if next < 0.0 {
+            span *= first / (first - next)
+        }
+        k = with_phase(shape, w, size, phase, low + span * along * along)
+    }
+    let fits = k.p >= 0.0 && k.d >= 0.0 && (k.i > 0.0 || !kind.has_i()) && k.p.is_finite() && k.i.is_finite() && k.d.is_finite()
+    if fits { .Some(with_sign(k, sign)) } else { .None }
+}
+
+priv fn bench_for(p: Subject, shape: Pid, w: f64) -> Bench fails { Error } {
+    let bench = Bench { omega: [], plant: [], integral: [], derivative: [] }
+    if p.model is .Some(s) {
+        let limit = if p.dt > 0.0 { 0.999 * std.f64.PI / p.dt } else { std.f64.INFINITY }
+        for n in 0..SEARCH_POINTS {
+            let at = w * std.f64.pow(10.0, 6.0 * n.to_f64() / (SEARCH_POINTS - 1).to_f64() - 3.0)
+            if at > limit { break }
+            let h = try { s.frequency_response([at])?.at(0, 0, 0) } catch {
+                Error.AtPole => continue,
+                e => fail e,
+            }
+            bench.omega.push(at)
+            bench.plant.push(h)
+        }
+    } else {
+        bench.omega = p.data.omega.clone()
+        bench.plant = p.data.values.clone()
+    }
+    for at in bench.omega {
+        let (i, d) = parts_at(shape, at)
+        bench.integral.push(i)
+        bench.derivative.push(d)
+    }
+    bench
+}
+
+/// The controller with its weights, and how it does.
+priv fn tried(m: Bench, k: Pid, along: f64, margin: f64, w: f64, weights: ReferenceWeights) -> Tried {
+    let out = k
+    match weights {
+        .One => {},
+        .Fixed { b, c } => {
+            out.b = b
+            out.c = c
+        },
+        .Free => {
+            let (b, c) = m.best_weights(k, w)
+            out.b = b
+            out.c = c
+        },
+    }
+    let t = Tried { k: out, along, margin, tracking: 0.0, rejection: 0.0, effort: 0.0, peak: 0.0 }
+    let count = m.omega.len().to_f64()
+    for n in 0..m.omega.len() {
+        let (h, i, d) = (m.plant[n], m.integral[n].scale(k.i), m.derivative[n].scale(k.d))
+        let near = dblas.Complex.one().div(dblas.Complex.one().add(h.mul(real(k.p).add(i).add(d))))
+        let ahead = real(k.p * out.b).add(i).add(d.scale(out.c)).mul(near)
+        let lag = dblas.Complex { re: 1.0, im: m.omega[n] / w }
+        t.tracking += square(h.mul(ahead).sub(dblas.Complex.one().div(lag))) / count
+        t.rejection += square(h.mul(near)) / count
+        t.effort += square(ahead) / square(lag) / count
+        t.peak = std.num.max(t.peak, near.abs())
+    }
+    t
+}
+
+priv fn square(z: dblas.Complex) -> f64 { z.re * z.re + z.im * z.im }
+
+/// The weights between 0 and 1 with the least `tracking`, which is quadratic in them.
+priv fn Bench.best_weights(m: Bench, k: Pid, w: f64) -> (f64, f64) {
+    let (bb, bc, cc, by, cy) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    for n in 0..m.omega.len() {
+        let (h, i, d) = (m.plant[n], m.integral[n].scale(k.i), m.derivative[n].scale(k.d))
+        let through = h.div(dblas.Complex.one().add(h.mul(real(k.p).add(i).add(d))))
+        let (x, z) = (through.scale(k.p), through.mul(d))
+        let y = dblas.Complex.one().div(dblas.Complex { re: 1.0, im: m.omega[n] / w }).sub(through.mul(i))
+        bb += square(x)
+        cc += square(z)
+        bc += x.re * z.re + x.im * z.im
+        by += x.re * y.re + x.im * y.im
+        cy += z.re * y.re + z.im * y.im
+    }
+    if k.p == 0.0 { return (1.0, if k.d == 0.0 { 1.0 } else { within_one(cy / cc) }) }
+    if k.d == 0.0 { return (within_one(by / bb), 1.0) }
+    let whole = bb * cc - bc * bc
+    let tries: Vec<(f64, f64)> = [(0.0, within_one(cy / cc)), (1.0, within_one((cy - bc) / cc)), (within_one(by / bb), 0.0), (within_one((by - bc) / bb), 1.0)]
+    if whole > 1e-14 * bb * cc {
+        let (b, c) = ((by * cc - cy * bc) / whole, (cy * bb - by * bc) / whole)
+        if b >= 0.0 && b <= 1.0 && c >= 0.0 && c <= 1.0 { return (b, c) }
+    }
+    let best = tries[0]
+    let least = std.f64.INFINITY
+    for (b, c) in tries {
+        let cost = bb * b * b + 2.0 * bc * b * c + cc * c * c - 2.0 * by * b - 2.0 * cy * c
+        if cost < least {
+            least = cost
+            best = (b, c)
+        }
+    }
+    best
+}
+
+priv fn within_one(x: f64) -> f64 { std.num.max(std.num.min(x, 1.0), 0.0) }
+
+/// What each part of `TunedPid`'s averages costs.
+@derive(Copy)
+priv struct Prices { tracking: f64, rejection: f64, effort: f64 }
+
+priv fn Prices.cost(c: Prices, t: Tried) -> f64 { c.tracking * t.tracking + c.rejection * t.rejection + c.effort * t.effort }
+
+/// The cheapest design whose loop is sound, made cheaper still where that keeps it so.
+priv fn Subject.best_of(
+    p: Subject,
+    kind: PidKind,
+    shape: Pid,
+    w: f64,
+    sign: f64,
+    asked: f64,
+    low: f64,
+    any: bool,
+    most: f64,
+    focus: Focus,
+    weights: ReferenceWeights,
+    bench: Bench,
+    trials: [Tried],
+) -> Option<TunedPid> fails { Error } {
+    let fit: Vec<u64> = [n for n in 0..trials.len() if trials[n].peak <= most && (trials[n].tracking + trials[n].rejection + trials[n].effort).is_finite()]
+    if fit.is_empty() { return .None }
+    // Costs are relative to those of a design from the middle: as asked, and with a moderate derivative.
+    let usual = fit[0]
+    let nearest = std.f64.INFINITY
+    let lead = 1.0 / (w * p.at(w)?.abs())
+    let turn = std.f64.sin((asked - 180.0) * std.f64.PI / 180.0 - std.f64.atan2(p.at(w)?.im, p.at(w)?.re)).abs()
+    for n in fit {
+        let away = (trials[n].margin - asked).abs() / MARGIN_SLACK + (trials[n].k.d.abs() / lead - turn - 0.5).abs()
+        if away < nearest {
+            nearest = away
+            usual = n
+        }
+    }
+    let share = match focus {
+        .Balanced => 0.5f64,
+        .Tracking => 0.95f64,
+        .Rejection => 0.05f64,
+    }
+    let prices = Prices {
+        tracking: share / std.num.max(trials[usual].tracking, 1e-300),
+        rejection: (1.0 - share) / std.num.max(trials[usual].rejection, 1e-300),
+        effort: 1e-3 / std.num.max(trials[usual].effort, 1e-300),
+    }
+    let costs: Vec<f64> = [prices.cost(t) for t in trials]
+    fit.sort_by(|a: u64, b: u64| -> std.Ordering { if costs[a] < costs[b] { .Less } else if costs[a] > costs[b] { .Greater } else { .Equal } })
+    let stride = fit.len() / 60 + 1
+    for n in 0..fit.len() {
+        if n % stride != 0 { continue }
+        let .Some(found) = p.judged(trials[fit[n]].k)? else { continue }
+        if !holds(found, asked - MARGIN_SLACK, any, most) { continue }
+        if kind.has_p() && (kind.has_i() || kind.has_d()) {
+            let better = p.descended(kind, shape, w, sign, low, most, weights, bench, prices, trials[fit[n]])?
+            if p.judged(better.k)? is .Some(j) && holds(j, asked - MARGIN_SLACK, any, most) { return .Some(p.report(better, w, j)?) }
+        }
+        return .Some(p.report(trials[fit[n]], w, found)?)
+    }
+    .None
+}
+
+priv fn holds(j: LoopReport, low: f64, any: bool, most: f64) -> bool {
+    if !j.margins.stable || !(j.sensitivity.gain <= most) { return false }
+    // A margin below zero is one the other way round, which a stable loop may have.
+    if !any { for c in j.margins.phase { if c.margin.abs() < low - 1e-6 { return false } } }
+    true
+}
+
+/// A pattern search from `from` over the margin and the share of the derivative.
+priv fn Subject.descended(
+    p: Subject,
+    kind: PidKind,
+    shape: Pid,
+    w: f64,
+    sign: f64,
+    low: f64,
+    most: f64,
+    weights: ReferenceWeights,
+    bench: Bench,
+    prices: Prices,
+    from: Tried,
+) -> Tried fails { Error } {
+    let best = from
+    let step: f64 = 0.5
+    while step > 1e-3 {
+        let moved = false
+        for (x, y) in [(1.0f64, 0.0f64), (-1.0f64, 0.0f64), (0.0f64, 1.0f64), (0.0f64, -1.0f64)] {
+            let aim = std.num.max(low, std.num.min(best.margin + x * step, low + 2.0 * MARGIN_SLACK))
+            let along = std.num.max(0.01, std.num.min(best.along + y * step / 16.0, 1.0))
+            let .Some(k) = p.member(kind, shape, w, sign, aim, along)? else { continue }
+            let t = tried(bench, k, along, aim, w, weights)
+            if t.peak <= most && prices.cost(t) < prices.cost(best) {
+                best = t
+                moved = true
+            }
+        }
+        if !moved { step *= 0.5 }
+    }
+    best
+}
+
+priv fn Subject.report(p: Subject, t: Tried, w: f64, j: LoopReport) -> TunedPid fails { Error } {
+    TunedPid {
+        controller: t.k,
+        crossover: w,
+        phase_margin: p.margin_at(t.k, w)?,
+        margins: j.margins.clone(),
+        sensitivity: j.sensitivity,
+        evidence: if p.model is .Some(_) { .Model } else { .Samples },
+        tracking: t.tracking,
+        rejection: t.rejection,
+        effort: t.effort,
+    }
+}
