@@ -11,6 +11,9 @@ pub enum Error {
     InvalidSampleTime,
     /// A time grid that is negative, not finite or has too many samples.
     InvalidTimeGrid,
+    /// A simulation with delays inside the model that needs too many steps, because the model is stiff or
+    /// the grid is long.
+    TooManySteps,
     /// Models with different sample times.
     DomainMismatch,
     /// A continuous model where a discrete one is needed, or the reverse.

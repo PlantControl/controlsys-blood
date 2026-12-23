@@ -25,7 +25,8 @@ cannot vouch for, so it refuses some badly scaled or nearly unstabilizable probl
 
 The goal is parity with Go controlsys. `System` holds exact delays at its inputs, at its outputs, between them and
 inside it, and series, parallel and feedback connections keep them exact. Stability, LQR, Gramians and `c2d` refuse
-models with internal delays for now.
+models with internal delays for now. Time responses with
+delays in a loop use the method of steps, not an approximation.
 
 Read [docs/porting.md](docs/porting.md) before porting a routine. The work plan is in Ergo: `ergo list`.
 Blood is pre-alpha; this repo is developed against 0.0.19.

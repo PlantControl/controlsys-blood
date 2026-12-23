@@ -109,13 +109,13 @@ test "delays that make whole samples together are not missed by rounding" {
     let s = System.gain(Matrix.identity(1), 0.0)?
     s.set_input_delay([0.07])?
     s.set_output_delay([0.23])?
-    let r = s.step(.Every { dt: 0.1, count: 6 })?
-    assert r.values == [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
-    // The input changes 1.7e-16 after the sample that shows it, by rounding alone.
+    assert s.step(.Every { dt: 0.1, count: 6 })?.values == [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+    // The input changes just after the sample that shows it, by rounding alone.
     let near = System.gain(Matrix.identity(1), 0.0)?
-    near.set_input_delay([0.001])?
-    near.set_output_delay([1.199])?
-    assert near.step(.Every { dt: 0.3, count: 6 })?.values == [0.0, 0.0, 0.0, 0.0, 1.0, 1.0]
+    near.set_input_delay([0.019])?
+    near.set_output_delay([0.281])?
+    let seen = near.simulate(Matrix { rows: 9, cols: 1, data: Vec.filled(9, 1.0f64) }, 0.1, [])?
+    for k in 0..9 { assert seen.at(k, 0) == (if k >= 3 { 1.0f64 } else { 0.0 }) }
     let u = matrix(6, 1, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
     assert s.simulate(u, 0.1, [])?.data == [0.0, 0.0, 0.0, 1.0, 2.0, 3.0]
 }

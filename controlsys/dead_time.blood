@@ -1,0 +1,223 @@
+/// Continuous responses with delays inside the model, by the method of steps.
+///
+/// Time is cut into cells in which every signal is smooth and held as a Taylor polynomial. Within a cell
+/// the delayed signals come from cells already done, so the states follow from their own recurrence.
+namespace controlsys
+
+/// The degree of the polynomials.
+priv const DEGREE: u64 = 20
+priv const TERMS: u64 = DEGREE + 1
+/// The largest last terms of a polynomial, relative to the largest its signal has had.
+priv const TAIL: f64 = 1e-15
+/// The most cells and jumps one simulation may use.
+priv const MAX_CELLS: u64 = 200000
+
+/// A time at which some derivative jumps: the signals themselves for order 0.
+@derive(Copy)
+priv struct Jump { time: f64, order: u64 }
+
+/// Polynomials in `(t - start) / length`, `TERMS` terms for each signal.
+priv struct Cell { start: f64, length: f64, x: Vec<f64>, w: Vec<f64>, z: Vec<f64>, u: Vec<f64> }
+
+/// Sorts jumps, and merges those that differ only by rounding.
+priv fn tidy(jumps: [Jump], near: f64) -> Vec<Jump> {
+    let sorted = [j for j in jumps]
+    sorted.sort_by(|a: Jump, b: Jump| -> std.Ordering { if a.time < b.time { .Less } else if a.time > b.time { .Greater } else { .Equal } })
+    let out: Vec<Jump> = []
+    for j in sorted {
+        let last = out.len()
+        if last > 0 && j.time - out[last - 1].time <= near {
+            out[last - 1].order = std.num.min(out[last - 1].order, j.order)
+        } else { out.push(j) }
+    }
+    out
+}
+
+/// Every jump up to `end` that `first` causes. A jump that passes through a delay comes back one order
+/// smoother, because it is integrated, unless some delayed signal feeds straight into another.
+priv fn spread(first: [Jump], tau: [f64], corner: Matrix, end: f64) -> Vec<Jump> fails { Error } {
+    let near = 1e-12 * end
+    let all = tidy(first, near)
+    let wave = all.clone()
+    let direct: Vec<bool> = []
+    for i in 0..tau.len() {
+        let any: bool = false
+        for j in 0..tau.len() { if corner.at(j, i) != 0.0 { any = true } }
+        direct.push(any)
+    }
+    while !wave.is_empty() {
+        let next: Vec<Jump> = []
+        for j in wave {
+            for i in 0..tau.len() {
+                let order = if direct[i] { j.order } else { j.order + 1 }
+                if j.time + tau[i] <= end && order <= DEGREE { next.push(Jump { time: j.time + tau[i], order }) }
+            }
+        }
+        wave = tidy(next, near)
+        for j in wave { all.push(j) }
+        if all.len() > 4 * MAX_CELLS { fail .TooManySteps }
+    }
+    let out = tidy(all, near)
+    if out.len() > MAX_CELLS { fail .TooManySteps }
+    out
+}
+
+/// The terms of `p((a + b s))` for a polynomial `p` given by its terms.
+priv fn shifted(p: [f64], a: f64, b: f64) -> Vec<f64> {
+    let out = Vec.filled(TERMS, 0.0f64)
+    for k in 0..TERMS {
+        for i in 0..k {
+            let r = k - i
+            out[r] = out[r] * a + out[r - 1] * b
+        }
+        out[0] = out[0] * a + p[DEGREE - k]
+    }
+    out
+}
+
+priv fn value(p: [f64], s: f64) -> f64 {
+    let v: f64 = 0.0
+    for k in 0..TERMS { v = v * s + p[DEGREE - k] }
+    v
+}
+
+/// Finds the cell that shares most with `[from, from + length]`, starting the search at `first`.
+/// Nothing for a span mostly before time 0, when all signals are zero.
+priv fn covering(cells: [Cell], first: u64, from: f64, length: f64) -> Option<u64> {
+    let (best, most) = (0u64, 0.0f64)
+    for c in first..cells.len() {
+        if cells[c].start >= from + length { break }
+        let shared = std.num.min(cells[c].start + cells[c].length, from + length) - std.num.max(cells[c].start, from)
+        if shared > most {
+            most = shared
+            best = c
+        }
+    }
+    if most <= 0.5 * std.num.min(length, -from) || most == 0.0 { .None } else { .Some(best) }
+}
+
+/// Outputs at each sample, as `run`, for a continuous model with delays inside it.
+priv fn run_by_steps(l: Looped, u: Matrix, dt: f64, x0: [f64], before: [f64], after: [f64]) -> Matrix fails { Error } {
+    let (n, q, m, p, count) = (l.h.states(), l.tau.len(), u.cols, after.len(), u.rows)
+    let y = Matrix.zeros(count, p)
+    if count == 0 || p == 0 { return y }
+    let end = std.num.max((count - 1).to_f64() * dt, dt)
+    if !end.is_finite() { fail .Overflow }
+
+    let first: Vec<Jump> = [Jump { time: 0.0, order: 0 }]
+    for j in 0..m {
+        for k in 0..count {
+            let earlier = if k == 0 { 0.0f64 } else { u.at(k - 1, j) }
+            let time = k.to_f64() * dt + before[j]
+            if u.at(k, j) != earlier && time <= end { first.push(Jump { time, order: 0 }) }
+        }
+    }
+    let jumps = spread(first, l.tau, part(l.h.d, p, m, q, q), end)?
+    let cells = march(l, u, dt, x0, before, jumps, end)?
+
+    for i in 0..p {
+        let c: u64 = 0
+        for k in 0..count {
+            let t = k.to_f64() * dt - after[i]
+            // A sample at a jump shows what follows it, whatever rounding did to its time.
+            let t = t + TIME_ROUNDING * dt
+            if t < 0.0 { continue }
+            while c + 1 < cells.len() && cells[c + 1].start <= t { c += 1 }
+            let s = std.num.max((t - TIME_ROUNDING * dt - cells[c].start) / cells[c].length, 0.0)
+            let v: f64 = 0.0
+            for j in 0..n { v += l.h.c.at(i, j) * value(cells[c].x[j * TERMS..(j + 1) * TERMS], s) }
+            for j in 0..m { v += l.h.d.at(i, j) * cells[c].u[j] }
+            for j in 0..q { v += l.h.d.at(i, m + j) * value(cells[c].w[j * TERMS..(j + 1) * TERMS], s) }
+            y.data[k * p + i] = v
+        }
+    }
+    y
+}
+
+/// Solves cell after cell up to `end`. A cell ends at the next jump, or sooner if its polynomials would
+/// not reach full accuracy.
+priv fn march(l: Looped, u: Matrix, dt: f64, x0: [f64], before: [f64], jumps: [Jump], end: f64) -> Vec<Cell> fails { Error } {
+    let (n, q, m) = (l.h.states(), l.tau.len(), u.cols)
+    let shortest = l.tau[0]
+    for t in l.tau { shortest = std.num.min(shortest, t) }
+    let cells: Vec<Cell> = []
+    let x = [v for v in x0]
+    let size = Vec.filled(n + q, 0.0f64)
+    let oldest = Vec.filled(q, 0u64)
+    let (now, next, reach) = (0.0f64, 0u64, shortest)
+    while now < end {
+        while next < jumps.len() && jumps[next].time <= now { next += 1 }
+        let stop = if next < jumps.len() { jumps[next].time } else { end }
+        let length = std.num.min(reach, stop - now)
+        // Half a step left over would only cost another cell.
+        let last = stop - now <= length * (1.0 + 1e-12)
+        let cell = cell_at(l, u, dt, before, x, cells, oldest, now, length)
+        let fine: bool = true
+        for i in 0..n + q {
+            let own = if i < n { cell.x[i * TERMS..(i + 1) * TERMS] } else { cell.z[(i - n) * TERMS..(i - n + 1) * TERMS] }
+            let largest = size[i]
+            for v in own { largest = std.num.max(largest, v.abs()) }
+            if !largest.is_finite() { fail .Overflow }
+            if !(own[DEGREE].abs() + own[DEGREE - 1].abs() <= TAIL * largest) { fine = false }
+        }
+        if !fine {
+            reach = 0.5 * length
+            if !(now + reach > now) { fail .TooManySteps }
+            continue
+        }
+        for i in 0..n + q {
+            let own = if i < n { cell.x[i * TERMS..(i + 1) * TERMS] } else { cell.z[(i - n) * TERMS..(i - n + 1) * TERMS] }
+            for v in own { size[i] = std.num.max(size[i], v.abs()) }
+        }
+        for i in 0..n { x[i] = value(cell.x[i * TERMS..(i + 1) * TERMS], 1.0) }
+        now = if last { stop } else { now + length }
+        cells.push(move cell)
+        if cells.len() > MAX_CELLS { fail .TooManySteps }
+        for i in 0..q {
+            while oldest[i] < cells.len() && cells[oldest[i]].start + cells[oldest[i]].length < now - l.tau[i] { oldest[i] += 1 }
+        }
+        reach = std.num.min(shortest, 2.0 * length)
+    }
+    cells
+}
+
+/// The polynomials of the cell of a given length at `now`, from the state there and the cells before.
+priv fn cell_at(l: Looped, u: Matrix, dt: f64, before: [f64], x0: [f64], cells: [Cell], oldest: [u64], now: f64, length: f64) -> Cell {
+    let (n, q, m) = (l.h.states(), l.tau.len(), u.cols)
+    let p = l.h.outputs() - q
+    let held = Vec.filled(m, 0.0f64)
+    for j in 0..m {
+        let sent = ((now + 0.5 * length - before[j]) / dt).floor()
+        if sent >= 0.0 { held[j] = u.at(std.num.min(sent.to_u64(), u.rows - 1), j) }
+    }
+    let w = Vec.filled(q * TERMS, 0.0f64)
+    for j in 0..q {
+        let from = now - l.tau[j]
+        if covering(cells, oldest[j], from, length) is .Some(c) {
+            let old = shifted(cells[c].z[j * TERMS..(j + 1) * TERMS], (from - cells[c].start) / cells[c].length, length / cells[c].length)
+            for k in 0..TERMS { w[j * TERMS + k] = old[k] }
+        }
+    }
+    let x = Vec.filled(n * TERMS, 0.0f64)
+    for i in 0..n { x[i * TERMS] = x0[i] }
+    for k in 0..DEGREE {
+        for i in 0..n {
+            let slope: f64 = 0.0
+            for j in 0..n { slope += l.h.a.at(i, j) * x[j * TERMS + k] }
+            for j in 0..q { slope += l.h.b.at(i, m + j) * w[j * TERMS + k] }
+            if k == 0 { for j in 0..m { slope += l.h.b.at(i, j) * held[j] } }
+            x[i * TERMS + k + 1] = slope * length / (k + 1).to_f64()
+        }
+    }
+    let z = Vec.filled(q * TERMS, 0.0f64)
+    for i in 0..q {
+        for k in 0..TERMS {
+            let v: f64 = 0.0
+            for j in 0..n { v += l.h.c.at(p + i, j) * x[j * TERMS + k] }
+            for j in 0..q { v += l.h.d.at(p + i, m + j) * w[j * TERMS + k] }
+            if k == 0 { for j in 0..m { v += l.h.d.at(p + i, j) * held[j] } }
+            z[i * TERMS + k] = v
+        }
+    }
+    Cell { start: now, length, x, w, z, u: held }
+}

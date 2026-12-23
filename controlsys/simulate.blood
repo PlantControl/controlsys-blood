@@ -33,7 +33,7 @@ pub fn TimeResponse.at(r: TimeResponse, k: u64, i: u64, j: u64) -> f64
     requires k < r.count && i < r.outputs && j < r.inputs { r.values[(k * r.outputs + i) * r.inputs + j] }
 
 /// The response from state `x0` to inputs `u`, one row per sample, each held until the next. Row `k` of
-/// the result is the output at time `k * dt`. Exact at the samples for any delay outside the model;
+/// the result is the output at time `k * dt`. Exact at the samples whatever the delays;
 /// signals and states before time 0 are zero. A discrete model needs its own sample time. Path delays
 /// that no input and output delays can stand for need `x0 = 0`, since the states then belong to no
 /// one path.
@@ -66,9 +66,12 @@ pub fn System.step(s: System, grid: Grid) -> TimeResponse fails { Error } {
 }
 
 /// The response of each output to a unit impulse in each input: of unit area for a continuous model,
-/// without the impulse that `D` passes on at once, and a single sample of 1 for a discrete one.
+/// without the impulse that `D` passes on at once, and a single sample of 1 for a discrete one. Fails with
+/// `DelayUnsupported` if an input feeds straight into a delay inside a continuous model, because the
+/// impulse would then come out later.
 pub fn System.impulse(s: System, grid: Grid) -> TimeResponse fails { Error } {
     let (dt, count) = sample_times(s, grid, longest_delay(s)?)?
+    if s.is_continuous() && total(s.internal.left) != 0.0 { fail .DelayUnsupported }
     let u = Matrix.zeros(count, 1)
     if !s.is_continuous() { u.data[0] = 1.0 }
     let columns: Vec<Matrix> = []
@@ -220,7 +223,7 @@ priv fn reach(h: System, at: f64, change: [f64]) -> Reach fails { Error } {
 priv fn run(l: Looped, u: Matrix, dt: f64, x0: [f64], before: [f64], after: [f64]) -> Matrix fails { Error } {
     let (n, q, m, p, count) = (l.h.states(), l.tau.len(), u.cols, after.len(), u.rows)
     let continuous = l.h.is_continuous()
-    if continuous && q > 0 { fail .DelayUnsupported }
+    if continuous && q > 0 { return run_by_steps(l, u, dt, x0, before, after)? }
     let enter: Vec<Lag> = []
     for t in before { enter.push(lag(t, dt, continuous)?) }
     let change = [v.rest for v in enter]

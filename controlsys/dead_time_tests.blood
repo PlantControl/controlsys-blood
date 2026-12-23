@@ -1,0 +1,118 @@
+namespace controlsys
+
+/// The step response at `t` of `k e^(-s tau) / (s + a)` in a unit negative loop, by the method of steps:
+/// the sum over `i` of `(-1)^(i-1) k^i` times the step response of `1 / (s + a)^i`, delayed `i tau`.
+priv fn lag_in_loop(a: f64, gain: f64, tau: f64, t: f64) -> f64 {
+    let (sum, sign) = (0.0f64, 1.0f64)
+    for i in 1u64..200 {
+        let since = t - i.to_f64() * tau
+        if since <= 0.0 { break }
+        // The integral of s^(i-1) e^(-a s) / (i-1)! from 0 to `since`, by its power series.
+        let (term, area) = (1.0f64, 0.0f64)
+        for r in 1u64..i + 1 { term *= gain * since / r.to_f64() }
+        for r in 0u64..80 {
+            area += term * i.to_f64() / (i + r).to_f64()
+            term *= -a * since / (r + 1).to_f64()
+        }
+        sum += sign * area
+        sign = -sign
+    }
+    sum
+}
+
+test "a lag with a delay in its loop follows the method of steps" {
+    for (a, gain, tau, dt) in [(0.0f64, 1.0f64, 0.7f64, 0.3f64), (1.0, 2.0, 0.37, 0.1), (0.5, 0.8, 1.0, 0.25), (0.3, 2.5, 0.9, 0.05)] {
+        let plant = System.of(matrix(1, 1, [-a]), matrix(1, 1, [gain]), matrix(1, 1, [1.0]), matrix(1, 1, [0.0]), 0.0)?
+        plant.set_input_delay([tau])?
+        let h = feedback(plant, System.gain(Matrix.identity(1), 0.0)?, .Negative)?
+        let r = h.step(.Every { dt, count: 25 })?
+        for k in 0..25 {
+            let want = lag_in_loop(a, gain, tau, k.to_f64() * dt)
+            assert (r.at(k, 0, 0) - want).abs() <= 1e-13 * std.num.max(1.0, want.abs())
+        }
+    }
+}
+
+test "echoes keep their jumps, whole samples or not" {
+    // y = u + 0.5 y(t - 0.25), so y counts the echoes that have arrived.
+    let echo = System.gain(matrix(1, 1, [0.5]), 0.0)?
+    echo.set_output_delay([0.25])?
+    let comb = feedback(System.gain(Matrix.identity(1), 0.0)?, echo, .Positive)?
+    let r = comb.step(.Every { dt: 0.1, count: 60 })?
+    for k in 0..60 {
+        let echoes = (k.to_f64() * 0.4 + 1e-9).floor()
+        assert (r.at(k, 0, 0) - (2.0 - (-echoes).exp2())).abs() <= 1e-14
+    }
+}
+
+test "delays held inside or outside a model give one response" {
+    for t in response_fixtures() {
+        if t.dt != 0.0 { continue }
+        let s = dressed(t, false)?
+        let inside = s.pull_delays()?
+        assert inside.has_internal_delay()
+        let u = Matrix.zeros(30, 2)
+        for i in 0..60 { u.data[i] = ((i * 7) % 5).to_f64() - 2.0 }
+        assert off(inside.simulate(u, 0.13, Vec.filled(inside.states(), 0.0f64))?, s.simulate(u, 0.13, [0.0, 0.0, 0.0])?.data) <= 1e-13
+        assert off(kept(inside.step(.Every { dt: 0.13, count: 30 })?), kept(s.step(.Every { dt: 0.13, count: 30 })?).data) <= 1e-13
+    }
+}
+
+test "a loop's response satisfies its own equation, with several delays" {
+    // y = P (u - K y). Both models are gains with delays of whole samples, so every signal is held between
+    // samples and the error can be fed to the plant alone.
+    let plant = System.gain(matrix(2, 2, [0.4, 0.1, -0.3, 0.2]), 0.0)?
+    plant.set_path_delay(matrix(2, 2, [0.1, 0.35, 0.2, 0.05]))?
+    let k = System.gain(matrix(2, 2, [1.0, 0.5, -0.5, 1.0]), 0.0)?
+    k.set_input_delay([0.15, 0.3])?
+    let y = feedback(plant, k, .Negative)?.simulate(Matrix { rows: 80, cols: 2, data: Vec.filled(160, 1.0f64) }, 0.05, [])?
+    let back = k.simulate(y, 0.05, [])?
+    let e = Matrix { rows: 80, cols: 2, data: [1.0 - v for v in back.data] }
+    assert off(plant.simulate(e, 0.05, [])?, y.data) <= 1e-13
+}
+
+test "the free response and the impulse response pass through a loop's delay" {
+    let plant = lag_model(-1.0)?
+    plant.set_output_delay([0.5])?
+    let h = feedback(plant, System.gain(Matrix.identity(1), 0.0)?, .Negative)?
+    let grid = Grid.Every { dt: 0.1, count: 15 }
+    let (free, hit) = (h.initial([1.0], grid)?, h.impulse(grid)?)
+    for k in 0..15 {
+        let t = k.to_f64() * 0.1
+        // x = e^-t until 0.5, then less (t - 0.5) e^-(t - 0.5), then more half (t - 1)^2 e^-(t - 1).
+        let x = 0.0f64
+        if t > 0.5 - 1e-9 { x += std.f64.exp(0.5 - t) }
+        if t > 1.0 - 1e-9 { x -= (t - 1.0) * std.f64.exp(1.0 - t) }
+        assert (free.at(k, 0, 0) - x).abs() <= 1e-14
+        assert (hit.at(k, 0, 0) - x).abs() <= 1e-14
+    }
+    plant = System.gain(Matrix.identity(1), 0.0)?
+    plant.set_input_delay([1.0])?
+    assert (try { let _ = plant.pull_delays()?.impulse(grid)?; false } catch { e => e == Error.DelayUnsupported })
+}
+
+test "stiff loops are exact, and refused if they never settle" {
+    for speed in [1e3f64, 1e6, 1e9] {
+        let plant = System.of(matrix(1, 1, [-speed]), matrix(1, 1, [speed]), matrix(1, 1, [1.0]), matrix(1, 1, [0.0]), 0.0)?
+        plant.set_input_delay([0.5])?
+        let r = feedback(plant, System.gain(matrix(1, 1, [0.5]), 0.0)?, .Negative)?.step(.Every { dt: 0.25, count: 7 })?
+        // Long after each change the lag has settled: 0, 1, then 1 - 1/2.
+        for (k, want) in [(0u64, 0.0f64), (1, 0.0), (3, 1.0), (5, 0.5)] { assert (r.at(k, 0, 0) - want).abs() <= 1e-13 }
+    }
+    let ringing = System.of(matrix(2, 2, [0.0, 1e9, -1e9, 0.0]), matrix(2, 1, [0.0, 1.0]), matrix(1, 2, [1.0, 0.0]), matrix(1, 1, [0.0]), 0.0)?
+    ringing.set_input_delay([0.5])?
+    let h = feedback(ringing, System.gain(matrix(1, 1, [0.5]), 0.0)?, .Negative)?
+    assert (try { let _ = h.step(.Every { dt: 0.25, count: 7 })?; false } catch { e => e == Error.TooManySteps })
+}
+
+test "jumps that return undiminished in order are never smoothed over" {
+    // y = 1 + 0.5 y(t - 0.25) + 0.4 y(t - 0.4).
+    let h = System.gain(matrix(3, 3, [1.0, 0.5, 0.4, 1.0, 0.5, 0.4, 1.0, 0.5, 0.4]), 0.0)?
+    let y = System.from_delay_model(h, [0.25, 0.4])?.step(.Every { dt: 0.05, count: 300 })?
+    for k in 0..300 {
+        let want: f64 = 1.0
+        if k >= 5 { want += 0.5 * y.at(k - 5, 0, 0) }
+        if k >= 8 { want += 0.4 * y.at(k - 8, 0, 0) }
+        assert (y.at(k, 0, 0) - want).abs() <= 1e-13
+    }
+}
