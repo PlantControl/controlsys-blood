@@ -1,0 +1,50 @@
+/// Random models, and models that show their states.
+namespace controlsys
+
+/// A random stable model, always the same for the same seed. It is continuous if `dt` is 0. Its poles have real parts from -4.1 to
+/// -0.1, or sizes below 0.92 if it is discrete, and `D` is zero unless it has no states. Go controlsys `Rss` and `Drss`.
+pub fn random_model(states: u64, outputs: u64, inputs: u64, dt: f64, seed: u64) -> System fails { Error } {
+    let (n, draw) = (states, std.rand.seeded(seed))
+    let normal = Matrix.zeros(n, n)
+    for v in mut normal.data { v = draw.normal() }
+    let (b, c, d) = (Matrix.zeros(n, inputs), Matrix.zeros(outputs, n), Matrix.zeros(outputs, inputs))
+    for v in mut b.data { v = draw.normal() }
+    for v in mut c.data { v = draw.normal() }
+    if n == 0 { for v in mut d.data { v = draw.normal() } }
+    let a = Matrix.zeros(n, n)
+    let i: u64 = 0
+    while i < n {
+        let pair = i + 1 < n && draw.unit() < 0.5
+        let (re, im) = if dt == 0.0 { (-0.1 - 4.0 * draw.unit(), 0.1 + 4.0 * draw.unit()) } else if pair {
+            let (size, angle) = (0.01 + 0.9 * draw.unit(), std.f64.PI * draw.unit())
+            (size * std.f64.cos(angle), size * std.f64.sin(angle))
+        } else { (1.8 * draw.unit() - 0.9, 0.0f64) }
+        a.data[i * n + i] = re
+        if pair {
+            a.data[(i + 1) * n + i + 1] = re
+            a.data[i * n + i + 1] = im
+            a.data[(i + 1) * n + i] = -im
+        }
+        i += if pair { 2 } else { 1 }
+    }
+    let (turn, _) = left_vectors(normal)?
+    System.of(turn.mul(a).mul(turn.transpose()), move b, move c, move d, dt)?
+}
+
+/// The model with its states as further outputs, after the others and under their own names. They are not delayed on
+/// the way out. Go controlsys `Augstate`.
+pub fn System.with_state_outputs(s: System) -> System fails { Error } {
+    let (n, m) = (s.states(), s.inputs())
+    let out = System.of(s.a.clone(), s.b.clone(), stacked(s.c, Matrix.identity(n)), stacked(s.d, Matrix.zeros(n, m)), s.dt)?
+    out.internal = Internal {
+        tau: s.internal.tau.clone(), b: s.internal.b.clone(), c: s.internal.c.clone(), above: stacked(s.internal.above, Matrix.zeros(n, s.internal.tau.len())),
+        left: s.internal.left.clone(), corner: s.internal.corner.clone(),
+    }
+    out.delays = Delays { input: s.delays.input.clone(), output: s.output_delay(), path: stacked(s.delays.path, Matrix.zeros(n, m)) }
+    out.names = Names { input: s.input_names(), output: s.output_names(), state: s.state_names() }
+    for name in s.names.state {
+        out.delays.output.push(0.0)
+        out.names.output.push(name.clone())
+    }
+    out
+}

@@ -1,0 +1,37 @@
+namespace controlsys
+
+test "random models are stable, sized as asked, and the same for the same seed" {
+    for dt in [0.0f64, 0.1] {
+        let (alone, paired) = (false, false)
+        for seed in 1u64..30 {
+            let n = seed % 7
+            let s = random_model(n, 2, 3, dt, seed)?
+            assert s.states() == n && s.outputs() == 2 && s.inputs() == 3 && s.dt == dt && s.is_stable()?
+            assert s == random_model(n, 2, 3, dt, seed)? && s != random_model(n, 2, 3, dt, seed + 100)?
+            for p in s.poles()? {
+                assert if dt == 0.0 { p.re < -0.09 && p.re > -4.11 } else { p.abs() < 0.92 }
+                if p.im == 0.0 { alone = true } else { paired = true }
+            }
+        }
+        assert alone && paired
+    }
+    assert (try { let _ = random_model(2, 1, 1, -1.0, 1)?; false } catch { e => e == Error.InvalidSampleTime })
+}
+
+test "states come out undelayed after the outputs" {
+    // Inside a loop, with delays on the way in, inside and on the way out.
+    let plant = random_model(2, 1, 1, 0.0, 5)?
+    plant.set_input_delay([0.3])?
+    plant.set_state_names(["x"])?
+    let s = feedback(plant, System.gain(matrix_of(0.4), 0.0)?, .Negative)?
+    s.set_output_delay([0.5])?
+    let whole = s.with_state_outputs()?
+    assert whole.outputs() == 3 && whole.output_names()[1..] == ["x(1)", "x(2)"] && whole.output_delay() == [0.5, 0.0, 0.0]
+    let u = [std.f64.sin((k * k).to_f64()) for k in 0..40]
+    let y = whole.simulate(matrix(40, 1, u), 0.1, [0.0, 0.0])?
+    let alone = s.simulate(matrix(40, 1, u), 0.1, [0.0, 0.0])?
+    for k in 0..40 {
+        assert (y.at(k, 0) - alone.at(k, 0)).abs() <= 1e-13
+        if k >= 5 { assert (y.at(k, 0) - s.c.at(0, 0) * y.at(k - 5, 1) - s.c.at(0, 1) * y.at(k - 5, 2)).abs() <= 1e-12 }
+    }
+}
