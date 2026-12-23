@@ -31,8 +31,9 @@ priv fn hessenberg(s: System) -> Option<Hessenberg> {
     .Some(Hessenberg { h, to, from, b, c })
 }
 
-/// Solves the equations for `m` inputs, and returns the last correction too. The Hessenberg form only supplies corrections: what they correct is measured with
-/// the equations themselves, so its own rounding does not count.
+/// Solves the equations for `m` inputs, and returns the last correction too. The Hessenberg form only
+/// supplies corrections: what they correct is measured with the equations themselves, so its own
+/// rounding does not count.
 priv fn solve_quickly(
     r: Hessenberg, l: Looped, e: Equations, at: Point, m: u64,
 ) -> Option<(Vec<dblas.Complex>, Vec<dblas.Complex>)> {

@@ -63,6 +63,7 @@ pub fn System.c2d(s: System, dt: f64, method: System.Discretization) -> System f
         .ZeroOrderHold => hold(s, dt)?,
         .Tustin => tustin(s, dt)?,
     }
+    z.names = s.names.clone()
     delayed(move z, move delays)
 }
 

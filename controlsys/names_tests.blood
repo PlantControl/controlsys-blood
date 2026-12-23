@@ -1,0 +1,127 @@
+namespace controlsys
+
+/// Two states, inputs and outputs, all named after `who`, with a direct path only if `direct`.
+priv fn known(who: str, direct: f64) -> System fails { Error } {
+    let s = System.of(
+        matrix(2, 2, [-1.0, 0.5, 0.0, -2.0]), matrix(2, 2, [1.0, 2.0, 3.0, 4.0]), matrix(2, 2, [5.0, 6.0, 7.0, 8.0]),
+        matrix(2, 2, [0.1, 0.2, 0.3, 0.4]).scale(direct), 0.0,
+    )?
+    s.set_input_names(["${who}u"])?
+    s.set_output_names(["${who}y1", "${who}y2"])?
+    s.set_state_names(["${who}a", "${who}b"])?
+    s
+}
+
+test "one name for several signals is numbered, and other counts are refused" {
+    let s = known("p", 0.0)?
+    assert s.input_names() == ["pu(1)", "pu(2)"]
+    assert (try { s.set_output_names(["a", "b", "c"])?; false } catch { e => e == Error.DimensionMismatch })
+    assert s.output_names() == ["py1", "py2"]
+    let one = scalar(-1.0, 1.0, 1.0, 0.0, 0.0)?
+    assert one.input_names() == [""]
+    one.set_input_names(["force"])?
+    assert one.input_names() == ["force"]
+}
+
+test "names follow signals through connections, with and without delays" {
+    for late in [0.0f64, 0.3] {
+        let (s, t) = (known("p", 0.0)?, known("k", 0.0)?)
+        s.set_input_delay([late, 0.0])?
+        t.set_input_delay([0.0, late])?
+        let states = ["pa", "pb", "ka", "kb"]
+        let c = series(s, t)?
+        assert c.input_names() == s.input_names() && c.output_names() == ["ky1", "ky2"] && c.state_names() == states
+        for both in [parallel(s, t)?, feedback(s, t, .Negative)?] {
+            assert both.input_names() == s.input_names() && both.output_names() == s.output_names() && both.state_names() == states
+        }
+        let star = lft(s, t, 1, 1)?
+        assert star.input_names() == ["pu(1)", "ku(2)"] && star.output_names() == ["py1", "ky2"] && star.state_names() == states
+    }
+}
+
+test "states that a delay copies lose their names" {
+    let s = known("p", 0.0)?
+    s.set_path_delay(matrix(2, 2, [0.7, 0.0, 0.0, 0.3]))?
+    let inside = s.pull_delays()?
+    assert inside.states() == 4 && inside.state_names() == ["", "", "", ""] && inside.input_names() == s.input_names()
+    let (h, tau) = s.delay_model()?
+    assert h.input_names() == padded(s.input_names(), 2 + tau.len())
+    assert System.from_delay_model(h, tau)?.output_names() == s.output_names()
+}
+
+test "names stay while states do" {
+    let s = known("p", 0.0)?
+    assert s.c2d(0.1, .Tustin)?.state_names() == ["pa", "pb"]
+    assert s.zero_delay_approx()?.state_names() == ["pa", "pb"]
+    assert feedback(s, known("k", 0.0)?, .Negative)?.eliminate_states([1, 2], .MatchDc)?.state_names() == ["pa", "kb"]
+    assert s.minimal_realization()?.state_names() == ["pa", "pb"]
+    for other in [s.balanced()?.system, s.controllable_form(0.0)?.system, s.observable_form(0.0)?.system, s.balanced_reduction(1, .MatchDc)?] {
+        assert other.input_names() == s.input_names() && other.output_names() == s.output_names()
+        assert other.state_names() == unnamed(other.states())
+    }
+}
+
+test "chosen signals keep their response, delays and names" {
+    let s = feedback(known("p", 1.0)?, known("k", 1.0)?, .Negative)?
+    s = System.from_delay_model(System.of(s.a.clone(), s.b.clone(), s.c.clone(), s.d.clone(), 0.0)?, [0.4])?
+    s = side_by_side_named(s)?
+    let omega: Vec<f64> = [0.0, 0.7, 3.0]
+    let all = s.frequency_response(omega)?
+    let part = s.select_by_name(["second", "first", "second"], ["low"])?
+    assert part.input_names() == ["second", "first", "second"] && part.output_names() == ["low"]
+    assert part.input_delay() == [0.2, 0.1, 0.2] && part.output_delay() == [0.6]
+    let got = part.frequency_response(omega)?
+    for k in 0..3 { for j in 0..3 { assert got.at(k, 0, j).sub(all.at(k, 1, [1u64, 0, 1][j])).abs() <= 1e-14 } }
+    assert (try { let _ = s.select_by_name(["third"], ["low"])?; false } catch { e => e == Error.UnknownName })
+    assert (try { let _ = s.select_by_index([2], [0])?; false } catch { e => e == Error.InvalidIndex })
+    s.set_input_names(["same", "same"])?
+    assert (try { let _ = s.select_by_name(["same"], ["low"])?; false } catch { e => e == Error.AmbiguousName })
+    s.set_input_names(["", "x"])?
+    assert (try { let _ = s.select_by_name([""], ["low"])?; false } catch { e => e == Error.UnknownName })
+}
+
+/// Two decoupled copies of `s`, a model of one input and output, with names and unequal delays.
+priv fn side_by_side_named(s: System) -> System fails { Error } {
+    let l = opened(s)?
+    let both = dress(matrix(2, 1, [1.0, -2.0]), l, matrix(1, 2, [1.0, 3.0]))?
+    let out = closed(both)?
+    out.set_input_names(["first", "second"])?
+    out.set_output_names(["high", "low"])?
+    out.set_input_delay([0.1, 0.2])?
+    out.set_output_delay([0.5, 0.6])?
+    out.set_path_delay(matrix(2, 2, [0.0, 0.3, 0.7, 0.0]))?
+    out.select_by_index([0, 1], [0, 1])?
+}
+
+test "held inputs become one offset input" {
+    let s = side_by_side_named(System.from_delay_model(known("p", 1.0)?, [0.4])?)?
+    let omega: Vec<f64> = [0.0, 0.7, 3.0]
+    let all = s.frequency_response(omega)?
+    let less = s.hold_inputs([Held { input: 0, value: 2.5 }], "offset")?
+    assert less.input_names() == ["second", "offset"] && less.input_delay() == [0.2, 0.1]
+    let got = less.frequency_response(omega)?
+    for k in 0..3 { for i in 0..2 {
+        assert got.at(k, i, 0).sub(all.at(k, i, 1)).abs() <= 1e-14
+        assert got.at(k, i, 1).sub(all.at(k, i, 0).scale(2.5)).abs() <= 1e-14
+    } }
+    let zero = Held { input: 1, value: 0.0 }
+    assert s.hold_inputs([zero, Held { input: 0, value: 2.5 }], "offset")?.input_delay() == [0.1]
+    assert s.hold_inputs([], "offset")? == s
+    assert (try { let _ = s.hold_inputs([Held { input: 0, value: 1.0 }, Held { input: 1, value: 1.0 }], "")?; false } catch { e => e == Error.DelayMismatch })
+    assert (try { let _ = s.hold_inputs([zero, zero], "")?; false } catch { e => e == Error.InvalidIndex })
+    s.set_input_delay([0.1, 0.1])?
+    assert (try { let _ = s.hold_inputs([Held { input: 0, value: 1.0 }, Held { input: 1, value: 1.0 }], "")?; false } catch { e => e == Error.DelayMismatch })
+}
+
+test "states in other coordinates or another order answer alike" {
+    let s = System.from_delay_model(known("p", 1.0)?, [0.4])?
+    s.set_input_delay([1.5])?
+    let turned = s.change_states(matrix(2, 2, [1.0, 2.0, 0.0, 4.0]))?
+    assert turned.a == matrix(2, 2, [-1.0, -0.375, 0.0, -2.0])
+    assert turned.state_names() == ["", ""] && turned.input_names() == s.input_names()
+    let swapped = s.permute_states([1, 0])?
+    assert swapped.a == matrix(2, 2, [-2.0, 0.0, 0.5, -1.0]) && swapped.state_names() == ["pb", "pa"]
+    for other in [turned, swapped] { assert differ(other, s, [0.0, 0.7, 3.0])? <= 1e-14 }
+    assert (try { let _ = s.change_states(matrix(2, 2, [1.0, 2.0, 2.0, 4.0]))?; false } catch { e => e == Error.Singular })
+    assert (try { let _ = s.permute_states([1, 1])?; false } catch { e => e == Error.InvalidIndex })
+}

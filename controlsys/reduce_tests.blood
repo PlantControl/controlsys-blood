@@ -141,6 +141,6 @@ test "models that cannot be balanced or reduced say so" {
     assert (try { let _ = lag_model(1.0)?.balanced()?; false } catch { e => e == Error.Unstable })
     assert (try { let _ = lag_model(1.0)?.balanced_reduction(0, .Truncate)?; false } catch { e => e == Error.Unstable })
     assert (try { let _ = integrator()?.eliminate_states([0], .MatchDc)?; false } catch { e => e == Error.Singular })
-    assert (try { let _ = twice.eliminate_states([0, 0], .Truncate)?; false } catch { e => e == Error.DimensionMismatch })
+    assert (try { let _ = twice.eliminate_states([0, 0], .Truncate)?; false } catch { e => e == Error.InvalidIndex })
     assert (try { let _ = twice.controllable_form(-1.0)?; false } catch { e => e == Error.InvalidTolerance })
 }

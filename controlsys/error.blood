@@ -5,6 +5,12 @@ namespace controlsys
 pub enum Error {
     /// Matrix or model sizes that do not fit together.
     DimensionMismatch,
+    /// A number of an input, output or state that is too large, or that is given twice where once is meant.
+    InvalidIndex,
+    /// No signal has this name.
+    UnknownName,
+    /// Several signals have this name.
+    AmbiguousName,
     /// A NaN or infinite input.
     NotFinite,
     /// A sample time that is negative, NaN or infinite, or zero where a discrete model is wanted.
@@ -36,6 +42,8 @@ pub enum Error {
     FractionalDelay,
     /// A model with delays where the operation allows none.
     DelayUnsupported,
+    /// Signals with different delays where one delay has to stand for them all.
+    DelayMismatch,
     /// A delay inside a model must be above zero.
     ZeroInternalDelay,
     /// A tolerance that is negative or not finite.

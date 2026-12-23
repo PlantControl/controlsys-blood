@@ -65,6 +65,7 @@ pub fn System.controllable_form(s: System, tolerance: f64) -> Staircase fails { 
     for i in 0..n { last.data[i * n + n - 1 - i] = 1.0 }
     let out = in_coordinates(System.of(move a, move b, move c, s.d.clone(), s.dt)?, last, last)?
     out.delays = s.delays.clone()
+    out.names = signal_names(s)
     Staircase { system: out, t: last.mul(t), steps }
 }
 
@@ -110,11 +111,13 @@ priv fn reached(a: Matrix, b: Matrix) -> Vec<bool> {
     seen
 }
 
-/// Keeps some of the states, in order.
+/// Keeps some of the states, in the order given.
 priv fn with_states(h: System, keep: [u64]) -> System fails { Error } {
     let pick = Matrix.zeros(keep.len(), h.states())
     for r in 0..keep.len() { pick.data[r * pick.cols + keep[r]] = 1.0 }
-    in_coordinates(h, pick, pick.transpose())?
+    let out = in_coordinates(h, pick, pick.transpose())?
+    out.names = Names { input: h.input_names(), output: h.output_names(), state: [h.names.state[i].clone() for i in keep] }
+    out
 }
 
 priv fn connected(h: System) -> System fails { Error } {
@@ -125,8 +128,10 @@ priv fn connected(h: System) -> System fails { Error } {
 
 /// `s` with its undelayed part replaced by `h`, which has the same inputs and outputs.
 priv fn rebuilt(s: System, l: Looped, move h: System) -> System fails { Error } {
+    let state = h.state_names()
     let out = closed(Looped { h, tau: l.tau.clone() })?
     out.delays = s.delays.clone()
+    out.names = Names { input: s.input_names(), output: s.output_names(), state }
     out
 }
 
@@ -257,6 +262,7 @@ pub fn System.balanced(s: System) -> Balanced fails { Error } {
         if settled {
             if !(values[n - 1] > least) { fail .NotMinimal }
             now.delays = s.delays.clone()
+            now.names = signal_names(s)
             return Balanced { system: now, hankel: values, to, from }
         }
         from = from.mul(right)
@@ -294,7 +300,7 @@ pub fn System.eliminate_states(s: System, which: [u64], how: Removal) -> System 
     let n = s.states()
     let drop = Vec.filled(n, false)
     for i in which {
-        if i >= n || drop[i] { fail .DimensionMismatch }
+        if i >= n || drop[i] { fail .InvalidIndex }
         drop[i] = true
     }
     let l = opened(s)?
@@ -317,6 +323,7 @@ pub fn System.eliminate_states(s: System, which: [u64], how: Removal) -> System 
         first.a.add(-1.0, across.mul(by_state)), first.b.add(-1.0, across.mul(by_input)),
         first.c.add(-1.0, shown.mul(by_state)), first.d.add(-1.0, shown.mul(by_input)), h.dt,
     )?
+    rest.names.state = first.state_names()
     rebuilt(s, l, rest)?
 }
 

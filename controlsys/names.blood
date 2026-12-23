@@ -1,0 +1,151 @@
+/// Names of signals and states, and choosing signals by them.
+namespace controlsys
+
+/// One for each input, output and state; empty where there is none.
+@derive(std.Eq, std.Show)
+priv struct Names { input: Vec<str>, output: Vec<str>, state: Vec<str> }
+
+priv fn unnamed(count: u64) -> Vec<str> { ["" for _ in 0..count] }
+
+priv fn no_names(states: u64, outputs: u64, inputs: u64) -> Names {
+    Names { input: unnamed(inputs), output: unnamed(outputs), state: unnamed(states) }
+}
+
+/// The names of the signals only, for a model whose states are others than those of `s`, though as many.
+priv fn signal_names(s: System) -> Names { Names { input: s.input_names(), output: s.output_names(), state: unnamed(s.states()) } }
+
+priv fn padded(names: [str], count: u64) -> Vec<str> { [if i < names.len() { names[i].clone() } else { "" } for i in 0..count] }
+
+/// The names of the states of `s` for `out`, whose states are the same unless delays took copies of them.
+priv fn whole_states(s: System, out: System) -> Vec<str> {
+    if out.states() == s.states() { s.state_names() } else { unnamed(out.states()) }
+}
+
+/// The same for the states of `s` followed by those of `t`.
+priv fn both_states(s: System, t: System, out: System) -> Vec<str> {
+    if out.states() != s.states() + t.states() { return unnamed(out.states()) }
+    let names = s.state_names()
+    for v in t.names.state { names.push(v.clone()) }
+    names
+}
+
+/// Every signal named by one name becomes `name(1)`, `name(2)` and so on, as in MATLAB.
+priv fn numbered(names: [str], count: u64) -> Vec<str> fails { Error } {
+    if names.len() == 1 && count > 1 { return ["${names[0]}(${i + 1})" for i in 0..count] }
+    if names.len() != count { fail .DimensionMismatch }
+    [v.clone() for v in names]
+}
+
+/// Names the inputs: one name for each, or one for them all, which are then numbered from 1.
+pub fn System.set_input_names(mut s: System, names: [str]) fails { Error } { s.names.input = numbered(names, s.inputs())? }
+/// `set_input_names` for the outputs.
+pub fn System.set_output_names(mut s: System, names: [str]) fails { Error } { s.names.output = numbered(names, s.outputs())? }
+/// `set_input_names` for the states. Names stay with the states through connections and `c2d`, and go
+/// when an operation changes to other states.
+pub fn System.set_state_names(mut s: System, names: [str]) fails { Error } { s.names.state = numbered(names, s.states())? }
+
+/// Empty for an input without a name.
+pub fn System.input_names(s: System) -> Vec<str> { s.names.input.clone() }
+pub fn System.output_names(s: System) -> Vec<str> { s.names.output.clone() }
+pub fn System.state_names(s: System) -> Vec<str> { s.names.state.clone() }
+
+/// The model from some of the inputs to some of the outputs, in the order given. Keeps every state and
+/// delay. A signal may be asked for twice.
+pub fn System.select_by_index(s: System, inputs: [u64], outputs: [u64]) -> System fails { Error } {
+    let (enter, leave) = (picked(inputs, s.inputs())?.transpose(), picked(outputs, s.outputs())?)
+    let l = opened(s)?
+    let out = closed(dress(leave, l, enter)?)?
+    out.delays = Delays {
+        input: [s.delays.input[j] for j in inputs], output: [s.delays.output[i] for i in outputs],
+        path: leave.mul(s.delays.path).mul(enter),
+    }
+    out.names = Names { input: [s.names.input[j].clone() for j in inputs], output: [s.names.output[i].clone() for i in outputs], state: s.state_names() }
+    out
+}
+
+/// The matrix that picks these signals from `count` of them.
+priv fn picked(which: [u64], count: u64) -> Matrix fails { Error } {
+    let m = Matrix.zeros(which.len(), count)
+    for r in 0..which.len() {
+        if which[r] >= count { fail .InvalidIndex }
+        m.data[r * count + which[r]] = 1.0
+    }
+    m
+}
+
+/// `select_by_index` by name. Fails with `AmbiguousName` if several signals share a name that is asked
+/// for, where Go controlsys takes the first.
+pub fn System.select_by_name(s: System, inputs: [str], outputs: [str]) -> System fails { Error } {
+    s.select_by_index(found(inputs, s.names.input)?, found(outputs, s.names.output)?)?
+}
+
+priv fn found(wanted: [str], names: [str]) -> Vec<u64> fails { Error } {
+    let which: Vec<u64> = []
+    for w in wanted {
+        let at = [i for i in 0..names.len() if names[i] == w && w != ""]
+        if at.is_empty() { fail .UnknownName }
+        if at.len() > 1 { fail .AmbiguousName }
+        which.push(at[0])
+    }
+    which
+}
+
+/// An input held at a constant value.
+@derive(std.Eq, std.Show, Copy)
+pub struct Held { pub input: u64, pub value: f64 }
+
+/// The model with some inputs held constant. The other inputs keep their order, and one more follows
+/// them, called `name`: at 1 it stands for all the held ones. Held inputs that are not zero must have the
+/// same delays. Holding none adds no input. Go controlsys `FixedInputReduction`.
+pub fn System.hold_inputs(s: System, held: [Held], name: str) -> System fails { Error } {
+    if held.is_empty() { return s.clone() }
+    let (m, offset) = (s.inputs(), Vec.filled(s.inputs(), 0.0f64))
+    let is_held = Vec.filled(m, false)
+    let like: Option<u64> = .None
+    for v in held {
+        if v.input >= m || is_held[v.input] { fail .InvalidIndex }
+        if !v.value.is_finite() { fail .NotFinite }
+        is_held[v.input] = true
+        offset[v.input] = v.value
+        if v.value == 0.0 { continue }
+        if like is .Some(j) {
+            if s.delays.input[j] != s.delays.input[v.input] { fail .DelayMismatch }
+            for i in 0..s.outputs() { if s.delays.path.at(i, j) != s.delays.path.at(i, v.input) { fail .DelayMismatch } }
+        } else {
+            like = .Some(v.input)
+        }
+    }
+    let free = [j for j in 0..m if !is_held[j]]
+    let out = closed(dress(Matrix.identity(s.outputs()), opened(s)?, beside(picked(free, m)?.transpose(), Matrix { rows: m, cols: 1, data: offset }))?)?
+    let one = Matrix.zeros(m, 1)
+    if like is .Some(j) { one.data[j] = 1.0 }
+    let enter = beside(picked(free, m)?.transpose(), one)
+    out.delays = Delays {
+        input: Matrix { rows: 1, cols: m, data: s.input_delay() }.mul(enter).data.clone(), output: s.output_delay(), path: s.delays.path.mul(enter),
+    }
+    let input = [s.names.input[j].clone() for j in free]
+    input.push(name.clone())
+    out.names = Names { input, output: s.output_names(), state: s.state_names() }
+    out
+}
+
+/// The model in the states `t * x`. Go controlsys `SS2SS`.
+pub fn System.change_states(s: System, t: Matrix) -> System fails { Error } {
+    if t.rows != s.states() || t.cols != s.states() { fail .DimensionMismatch }
+    if !t.is_finite() { fail .NotFinite }
+    let .Some(inverse) = solve(t, Matrix.identity(t.rows)) else { fail .Singular }
+    let l = opened(s)?
+    rebuilt(s, l, in_coordinates(l.h, t, inverse)?)?
+}
+
+/// The model with its states in another order: state `i` of the result is state `order[i]` of `s`.
+pub fn System.permute_states(s: System, order: [u64]) -> System fails { Error } {
+    if order.len() != s.states() { fail .DimensionMismatch }
+    let used = Vec.filled(s.states(), false)
+    for i in order {
+        if i >= used.len() || used[i] { fail .InvalidIndex }
+        used[i] = true
+    }
+    let l = opened(s)?
+    rebuilt(s, l, with_states(l.h, order)?)?
+}

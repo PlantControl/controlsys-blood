@@ -25,6 +25,7 @@ priv fn Looped.outputs(l: Looped) -> u64 { l.h.outputs() - l.count() }
 priv fn opened(s: System) -> Looped fails { Error } {
     let v = s.internal.clone()
     let h = System.of(s.a.clone(), beside(s.b, v.b), stacked(s.c, v.c), blocks(s.d, v.above, v.left, v.corner), s.dt)?
+    h.names.state = s.state_names()
     Looped { h, tau: v.tau.clone() }
 }
 
@@ -239,6 +240,7 @@ priv fn group_delays(s: System, g: [u64]) -> (Matrix, Vec<f64>, Vec<f64>) {
 /// The model whose response is the transpose of this one's.
 priv fn transposed(s: System) -> System fails { Error } {
     let t = System.of(s.a.transpose(), s.c.transpose(), s.b.transpose(), s.d.transpose(), s.dt)?
+    t.names = Names { input: s.output_names(), output: s.input_names(), state: s.state_names() }
     t.delays = Delays { input: s.output_delay(), output: s.input_delay(), path: s.delays.path.transpose() }
     let v = s.internal.clone()
     t.internal = Internal {
@@ -255,7 +257,9 @@ pub fn System.has_internal_delay(s: System) -> bool { !s.internal.tau.is_empty()
 /// copies of its states if path delays differ.
 pub fn System.delay_model(s: System) -> (System, Vec<f64>) fails { Error } {
     let l = pulled(s)?
-    (l.h.clone(), l.tau.clone())
+    let h = l.h.clone()
+    h.names = Names { input: padded(s.names.input, h.inputs()), output: padded(s.names.output, h.outputs()), state: whole_states(s, h) }
+    (h, l.tau.clone())
 }
 
 /// The model whose `delay_model` is `h` and `tau`. Each delay must be above zero, and `h` have none.
@@ -264,11 +268,18 @@ pub fn System.from_delay_model(h: System, tau: [f64]) -> System fails { Error } 
     if tau.len() > h.inputs() || tau.len() > h.outputs() { fail .DimensionMismatch }
     check_delays(h, tau, tau.len())?
     for t in tau { if t == 0.0 { fail .ZeroInternalDelay } }
-    closed(Looped { h: h.clone(), tau: [t for t in tau] })?
+    let s = closed(Looped { h: h.clone(), tau: [t for t in tau] })?
+    let (input, output) = ([h.names.input[j].clone() for j in 0..s.inputs()], [h.names.output[i].clone() for i in 0..s.outputs()])
+    s.names = Names { input, output, state: h.state_names() }
+    s
 }
 
 /// The same model with every delay inside it.
-pub fn System.pull_delays(s: System) -> System fails { Error } { closed(pulled(s)?)? }
+pub fn System.pull_delays(s: System) -> System fails { Error } {
+    let out = closed(pulled(s)?)?
+    out.names = Names { input: s.input_names(), output: s.output_names(), state: whole_states(s, out) }
+    out
+}
 
 /// The model with its internal delays set to zero. Delays outside it stay. Fails with `AlgebraicLoop`
 /// if the loop then depends on itself at once.
@@ -279,7 +290,9 @@ pub fn System.zero_delay_approx(s: System) -> System fails { Error } {
     let links = Matrix.zeros(m + q, p + q)
     put(mut links, m, p, Matrix.identity(q))
     let h = plain_feedback(l.h, System.gain(move links, s.dt)?, 1.0)?
-    delayed(between(skip(p, q, 0).transpose(), h, skip(m, q, 0))?, s.delays.clone())
+    let out = delayed(between(skip(p, q, 0).transpose(), h, skip(m, q, 0))?, s.delays.clone())
+    out.names = s.names.clone()
+    out
 }
 
 /// Removes internal delays that carry nothing or lead nowhere, and merges equal ones whose signals are
@@ -295,6 +308,7 @@ pub fn System.minimal_delays(s: System) -> System fails { Error } {
     }
     let out = closed(l)?
     out.delays = s.delays.clone()
+    out.names = s.names.clone()
     out
 }
 
