@@ -220,3 +220,5 @@
 {"version":1,"task_id":"GYFSVU","kind":"created","at":"2026-12-23T09:36:36.654699Z"}
 {"version":1,"task_id":"N3VUDQ","kind":"done","at":"2026-12-23T09:36:36.670047Z","agent":"claude-opus-5-6@macbook","text":"FirstOrderHold, Impulse, TustinAt, c2d_states, d2c, d2d and logm. d2c converts its answer back and refuses it above ACCURACY. A pole on the negative real axis is refused under a hold, where Go adds states. Matched and least squares moved to their own task."}
 {"version":1,"task_id":"ZLGCMT","kind":"claim","at":"2026-12-23T09:36:36.690214Z","agent":"claude-opus-5-6@macbook"}
+{"version":1,"task_id":"ZLGCMT","kind":"done","at":"2026-12-23T09:45:58.906786Z","agent":"claude-opus-5-6@macbook","text":"place (Kautsky-Nichols-Van Dooren, with Varga's Schur method for one input direction and for nearly dependent eigenvectors), acker, is_stabilizable, is_detectable. A pole no input moves is accepted where it is asked to stay, which Go refuses. The placed pole error is reported and refused above 0.1, as in Go."}
+{"version":1,"task_id":"5GDQHK","kind":"claim","at":"2026-12-23T09:45:58.942384Z","agent":"claude-opus-5-6@macbook"}

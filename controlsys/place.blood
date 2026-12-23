@@ -1,0 +1,431 @@
+/// State feedback that puts the poles where they are asked for.
+namespace controlsys
+
+/// The gain of `u = -gain * x`, the poles it gives `A - B * gain`, and how far the worst of them is from the
+/// one asked for, relative to its size. For a pole at zero that is the size of the largest one.
+@derive(std.Eq, std.Show)
+pub struct Placement { pub gain: Matrix, pub poles: Vec<dblas.Complex>, pub error: f64 }
+
+/// The largest `Placement.error` that is accepted, as in MATLAB.
+pub const POLE_ACCURACY: f64 = 0.1
+/// Rounds over all eigenvectors, and the relative change in condition that ends them.
+priv const VECTOR_ROUNDS: u64 = 20
+priv const VECTOR_CHANGE: f64 = 0.001
+
+/// Finds a gain that gives `A - B * gain` the poles in `poles`, one for each state and complex ones in pairs.
+/// With several inputs many gains do; this one makes the poles insensitive to small changes by keeping the
+/// eigenvectors apart, by the method of Kautsky, Nichols and Van Dooren. A pole may be repeated as often as
+/// `B` has rank. Fails with `Uncontrollable` if a pole must move that no input can, and with `Inaccurate` if
+/// the poles come out more than `POLE_ACCURACY` off. Go controlsys `Place`, which also refuses poles no input
+/// can move where they are asked to stay.
+pub fn place(a: Matrix, b: Matrix, poles: [dblas.Complex]) -> Placement fails { Error } { placed(a, b, poles, false)? }
+
+/// The same for a single input, where the gain is unique, with poles repeated as often as wanted. Go controlsys
+/// `Acker`, without forming the controllability matrix.
+pub fn acker(a: Matrix, b: Matrix, poles: [dblas.Complex]) -> Placement fails { Error } {
+    if b.cols != 1 { fail .NotSingleLoop }
+    placed(a, b, poles, true)?
+}
+
+priv fn placed(a: Matrix, b: Matrix, poles: [dblas.Complex], repeats_allowed: bool) -> Placement fails { Error } {
+    let (n, m) = (a.rows, b.cols)
+    if a.cols != n || b.rows != n || poles.len() != n { fail .DimensionMismatch }
+    if n == 0 { fail .NoStates }
+    if !a.is_finite() || !b.is_finite() { fail .NotFinite }
+    for p in poles { if !p.re.is_finite() || !p.im.is_finite() { fail .NotFinite } }
+    let wanted = in_pairs(poles)?
+
+    let h = System.of(a.clone(), b.clone(), Matrix.zeros(0, n), Matrix.zeros(0, m), 0.0)?
+    let f = between(Matrix.identity(0), h, input_scale(h))?.controllable_form(0.0)?
+    let count: u64 = 0
+    for k in f.steps { count += k }
+    let stuck = n - count
+    // No input moves the first `stuck` states, so their poles must be among those asked for.
+    for p in eigenvalues(part(f.system.a, 0, 0, stuck, stuck))? {
+        let near = nearest(wanted, p)
+        if !(wanted[near].sub(p).abs() <= EPS.sqrt() * std.num.max(norm1(a), p.abs())) { fail .Uncontrollable }
+        wanted = [wanted[i] for i in 0..wanted.len() if i != near]
+    }
+    let gain = Matrix.zeros(m, n)
+    if count > 0 {
+        let (ac, bc) = (part(f.system.a, stuck, stuck, count, count), part(f.t.mul(b), stuck, 0, count, m))
+        // A pole that stays may leave its partner behind.
+        let rest = in_pairs(wanted)?
+        if !repeats_allowed && most_repeats(rest) > f.steps[0] { fail .RepeatedPoles }
+        let found = if f.steps[0] == 1 { from_blocks(ac, bc, rest)? } else {
+            // Repeated poles can force states to share an eigenvector.
+            try { from_vectors(ac, bc, rest, f.steps[0])? } catch { Error.Uncontrollable => from_blocks(ac, bc, rest)?, e => fail e }
+        }
+        put(mut gain, 0, stuck, found)
+    }
+    gain = gain.mul(f.t)
+    if !gain.is_finite() { fail .Overflow }
+    let got = eigenvalues(a.add(-1.0, b.mul(gain)))?
+    let error = worst_match(got, poles, norm1(a))
+    if !(error <= POLE_ACCURACY) { fail .Inaccurate { estimate: error } }
+    Placement { gain, poles: got, error }
+}
+
+/// The poles with each complex one right before its conjugate, or `Unpaired`.
+priv fn in_pairs(poles: [dblas.Complex]) -> Vec<dblas.Complex> fails { Error } {
+    let out: Vec<dblas.Complex> = [p for p in poles if p.im == 0.0]
+    let (up, down): (Vec<dblas.Complex>, Vec<dblas.Complex>) = ([p for p in poles if p.im > 0.0], [p for p in poles if p.im < 0.0])
+    if up.len() != down.len() { fail .Unpaired }
+    for p in up {
+        let near = nearest(down, p.conj())
+        if down[near] != p.conj() { fail .Unpaired }
+        down = [down[i] for i in 0..down.len() if i != near]
+        out.push(p)
+        out.push(p.conj())
+    }
+    out
+}
+
+priv fn nearest(from: [dblas.Complex], to: dblas.Complex) -> u64 requires from.len() > 0 {
+    let best: u64 = 0
+    for i in 1..from.len() { if from[i].sub(to).abs() < from[best].sub(to).abs() { best = i } }
+    best
+}
+
+priv fn most_repeats(poles: [dblas.Complex]) -> u64 {
+    let most: u64 = 0
+    for p in poles {
+        let count: u64 = 0
+        for q in poles { if p == q { count += 1 } }
+        most = std.num.max(most, count)
+    }
+    most
+}
+
+/// A pair turned to `t` in Schur form, `z^T * A * z = t`, and the gain found so far for the original states.
+priv struct Shifting { a: Matrix, b: Matrix, t: Matrix, z: Matrix, gain: Matrix }
+
+/// Moves one block of the Schur form at a time to the poles nearest it, by the least gain for one
+/// input direction, and puts it out of the way. Varga's method. Exact poles for any controllable pair, but
+/// with several inputs it does nothing to keep eigenvectors apart.
+priv fn from_blocks(a: Matrix, b: Matrix, poles: [dblas.Complex]) -> Matrix fails { Error } {
+    let (n, m) = (a.rows, b.cols)
+    let (t, z, wr, wi) = (a.clone(), Matrix.zeros(n, n), Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64))
+    let r = dlapack.dgees(.Compute, n, mut t.data, n, mut wr, mut wi, mut z.data, n, { (_x: f64, _y: f64) -> bool => false })
+    if r.outcome != .Done { fail .NotConverged }
+    let v = Shifting { a: a.clone(), b: b.clone(), t, z, gain: Matrix.zeros(m, n) }
+    let left = [p for p in poles]
+    let done: u64 = 0
+    while done < n {
+        let double = n - done > 1 && v.t.at(n - 1, n - 2) != 0.0
+        let real = [p for p in left if p.im == 0.0]
+        if !double && !real.is_empty() {
+            let p = real[nearest(real, dblas.Complex { re: v.t.at(n - 1, n - 1), im: 0.0 })]
+            v.shift_one(p.re)?
+            left = without(left, p)
+            v.move_block(n - 1, done)?
+            done += 1
+            continue
+        }
+        if !double {
+            // Only pairs are left, so there is another block of one to go with this one.
+            let j = done
+            while j + 1 < n && v.t.at(j + 1, j) != 0.0 { j += 2 }
+            v.move_block(j, n - 1)?
+        }
+        let (re, im) = (0.5 * (v.t.at(n - 2, n - 2) + v.t.at(n - 1, n - 1)), wi_of(v.t, n - 2))
+        let now = dblas.Complex { re, im }
+        let upper = [p for p in left if p.im > 0.0]
+        let first = if upper.is_empty() { real[nearest(real, now)] } else { upper[nearest(upper, now)] }
+        left = without(left, first)
+        let second = if first.im == 0.0 { left[nearest(left, now)] } else { first.conj() }
+        left = without(left, second)
+        v.shift_two(first, second)?
+        let split = v.t.at(n - 1, n - 2) == 0.0
+        v.move_block(n - 2, done)?
+        if split { v.move_block(n - 1, done + 1)? }
+        done += 2
+    }
+    v.gain.clone()
+}
+
+priv fn without(from: [dblas.Complex], p: dblas.Complex) -> Vec<dblas.Complex> {
+    let out: Vec<dblas.Complex> = []
+    let gone = false
+    for q in from { if !gone && q == p { gone = true } else { out.push(q) } }
+    out
+}
+
+/// The imaginary part of the eigenvalues of the standard block at `k`.
+priv fn wi_of(t: Matrix, k: u64) -> f64 { (t.at(k, k + 1).abs()).sqrt() * (t.at(k + 1, k).abs()).sqrt() }
+
+priv fn Shifting.move_block(mut v: Shifting, from: u64, to: u64) fails { Error } {
+    if from == to { return }
+    let n = v.a.rows
+    let moved = dlapack.dtrexc(.Compute, n, mut v.t.data, n, mut v.z.data, n, from, to)
+    if !moved.ok { fail .NotConverged }
+}
+
+/// Adds the gain `f`, given for the last columns of `t`, from column `k` on.
+priv fn Shifting.apply(mut v: Shifting, f: Matrix, k: u64) {
+    let n = v.a.rows
+    let change = v.z.transpose().mul(v.b).mul(f)
+    for i in 0..n { for j in 0..f.cols { v.t.data[i * n + k + j] -= change.at(i, j) } }
+    v.gain = v.gain.add(1.0, f.mul(part(v.z, 0, k, n, f.cols).transpose()))
+}
+
+priv fn Shifting.shift_one(mut v: Shifting, to: f64) fails { Error } {
+    let k = v.a.rows - 1
+    let row = part(v.z, 0, k, k + 1, 1).transpose().mul(v.b)
+    let size = dblas.dnrm2(row.cols, row.data, 1)
+    if !(size > 0.0) { fail .Uncontrollable }
+    let f = row.transpose().scale(1.0 / size).scale((v.t.at(k, k) - to) / size)
+    if !f.is_finite() { fail .Overflow }
+    v.apply(f, k)
+}
+
+/// Works in the coordinates where the strongest input direction moves only the second of the two states.
+priv fn Shifting.shift_two(mut v: Shifting, p: dblas.Complex, q: dblas.Complex) fails { Error } {
+    let n = v.a.rows
+    let k = n - 2
+    let (rows, block) = (part(v.z, 0, k, n, 2).transpose().mul(v.b), part(v.t, k, k, 2, 2))
+    let (u, values) = left_vectors(rows)?
+    if !(values[0] > 0.0) { fail .Uncontrollable }
+    let to = matrix2(-u.at(1, 0), u.at(0, 0), u.at(0, 0), u.at(1, 0))
+    let turned = to.mul(block).mul(to.transpose())
+    let link = turned.at(0, 1)
+    if !(link.abs() > EPS * norm1(v.t)) { fail .Uncontrollable }
+    let own = turned.at(0, 0)
+    // The second row that gives [own link; x y] the eigenvalues p and q.
+    let x = if p.im != 0.0 { -((own - p.re) * ((own - p.re) / link) + p.im * (p.im / link)) } else { -(own - p.re) * ((own - q.re) / link) }
+    let y = p.re + q.re - own
+    let need = Matrix { rows: 1, cols: 2, data: [(turned.at(1, 0) - x) / values[0], (turned.at(1, 1) - y) / values[0]] }
+    // The unit input that pushes along the strongest direction.
+    let push = rows.transpose().mul(Matrix { rows: 2, cols: 1, data: [u.at(0, 0), u.at(1, 0)] }).scale(1.0 / values[0])
+    let f = push.mul(need).mul(to)
+    if !f.is_finite() { fail .Overflow }
+    v.apply(f, k)
+    // Back to a standard block.
+    let s = dlapack.dlanv2(v.t.at(k, k), v.t.at(k, k + 1), v.t.at(k + 1, k), v.t.at(k + 1, k + 1))
+    let turn = Matrix.identity(n)
+    put(mut turn, k, k, matrix2(s.cs, -s.sn, s.sn, s.cs))
+    v.t = v.t.mul(turn)
+    v.z = v.z.mul(turn)
+    put(mut v.t, k, k, matrix2(s.a, s.b, s.c, s.d))
+}
+
+priv fn matrix2(a: f64, b: f64, c: f64, d: f64) -> Matrix { Matrix { rows: 2, cols: 2, data: [a, b, c, d] } }
+
+/// The vectors an eigenvector for one pole may be: `basis` is orthonormal, and for a complex pole holds real
+/// parts above imaginary ones.
+priv struct Choices { basis: Matrix }
+
+priv fn choices(a: Matrix, still: Matrix, p: dblas.Complex) -> Choices {
+    let n = a.rows
+    // Inputs cannot act along `still`, so an eigenvector x has still^T * (a - p) * x = 0.
+    let held = still.transpose().mul(a.add(-p.re, Matrix.identity(n)))
+    if p.im != 0.0 {
+        let turned = still.transpose().scale(p.im)
+        held = blocks(held, turned, turned.scale(-1.0), held)
+    }
+    let (rows, k) = (held.cols, held.rows)
+    let (q, tau) = (Matrix.zeros(rows, rows), Vec.filled(k, 0.0f64))
+    put(mut q, 0, 0, held.transpose())
+    if k > 0 {
+        dlapack.dgeqrf(rows, k, mut q.data, rows, mut tau)
+        dlapack.dorgqr(rows, rows, k, mut q.data, rows, tau)
+    } else { q = Matrix.identity(rows) }
+    Choices { basis: part(q, 0, k, rows, rows - k) }
+}
+
+/// The part of `y` among the choices.
+priv fn Choices.among(c: Choices, y: [dblas.Complex]) -> Vec<dblas.Complex> {
+    let n = y.len()
+    let complex = c.basis.rows > n
+    let flat_y = Matrix.zeros(1, c.basis.rows)
+    for i in 0..n {
+        flat_y.data[i] = y[i].re
+        if complex { flat_y.data[n + i] = y[i].im }
+    }
+    let x = flat_y.mul(c.basis).mul(c.basis.transpose())
+    [dblas.Complex { re: x.data[i], im: if complex { x.data[n + i] } else { 0.0 } } for i in 0..n]
+}
+
+/// The unit vector among the choices that, with its conjugate for a complex pole, spans the largest volume
+/// with the eigenvectors that `y` is at right angles to. None if there is none.
+priv fn Choices.toward(c: Choices, y: [dblas.Complex]) -> Option<Vec<dblas.Complex>> {
+    let x = c.among(y)
+    let least = EPS * across_sum(y, y).re.sqrt()
+    if c.basis.rows > y.len() {
+        // The volume is |g^H x|^2 - |k^H x|^2, up to a factor. The best x is an eigenvector in the span of g and k.
+        let mirrored: Vec<dblas.Complex> = [v.conj() for v in y]
+        let (g, k) = (x.clone(), c.among(mirrored))
+        let (gg, kk, gk) = (across_sum(g, g).re, across_sum(k, k).re, across_sum(g, k))
+        if !((gg + kk).sqrt() > least) { return .None }
+        let root = (std.num.max((gg + kk) * (gg + kk) - 4.0 * gk.abs() * gk.abs(), 0.0)).sqrt()
+        let main = dblas.Complex { re: 0.5 * (gg + kk + root), im: 0.0 }
+        let (s, t) = if gg >= kk { (main, gk.conj().neg()) } else { (gk, main.neg()) }
+        least = 0.0
+        x = [g[i].mul(s).add(k[i].mul(t)) for i in 0..y.len()]
+    }
+    let size = across_sum(x, x).re.sqrt()
+    if !(size > least) { return .None }
+    .Some([v.scale(1.0 / size) for v in x])
+}
+
+/// `a^H * b`.
+priv fn across_sum(a: [dblas.Complex], b: [dblas.Complex]) -> dblas.Complex {
+    let sum = dblas.Complex.zero()
+    for i in 0..a.len() { sum = sum.add(a[i].conj().mul(b[i])) }
+    sum
+}
+
+/// Chooses an eigenvector for each pole, a pair at a time, each time the one that stands most apart from all the
+/// others, and reads the gain from the closed loop they give.
+priv fn from_vectors(a: Matrix, b: Matrix, poles: [dblas.Complex], rank: u64) -> Matrix fails { Error } {
+    let (n, m) = (a.rows, b.cols)
+    let k = std.num.min(n, m)
+    let (u, vt, values) = (Matrix.zeros(n, n), Matrix.zeros(k, m), Vec.filled(k, 0.0f64))
+    if !dlapack.dgesvd(.Full, .Thin, n, m, b.data, ld(b), mut values, mut u.data, n, mut vt.data, m) { fail .NotConverged }
+    let still = part(u, 0, rank, n, n - rank)
+    let open = [choices(a, still, p) for p in poles]
+    let x = Vec.filled(n * n, dblas.Complex.zero())
+    for j in 0..n {
+        if poles[j].im < 0.0 { continue }
+        let start = [dblas.Complex { re: std.f64.sin((3 * i + 7 * j + i * j + 1).to_f64()), im: std.f64.sin((5 * i + 2 * j + 2).to_f64()) } for i in 0..n]
+        let .Some(v) = open[j].toward(start) else { fail .Uncontrollable }
+        set_vector(mut x, n, j, v, poles[j].im != 0.0)
+    }
+    let (best, least, last) = (x.clone(), std.f64.INFINITY, std.f64.INFINITY)
+    for _ in 0..VECTOR_ROUNDS {
+        for j in 0..n {
+            if poles[j].im < 0.0 { continue }
+            let .Some(y) = across(x, n, j) else { fail .Uncontrollable }
+            if open[j].toward(y) is .Some(v) { set_vector(mut x, n, j, v, poles[j].im != 0.0) }
+        }
+        let .Some(size) = inverse_size(x, n) else { break }
+        let settled = (size - last).abs() <= VECTOR_CHANGE * size
+        if size < least {
+            best = x.clone()
+            least = size
+        }
+        if settled { break }
+        last = size
+    }
+    // Vectors this close to dependent cannot give the loop back.
+    if !(least < 1.0 / EPS.sqrt()) { fail .Uncontrollable }
+    let .Some(closed_loop) = with_vectors(best, poles) else { fail .Uncontrollable }
+    let moved = part(u, 0, 0, n, rank).transpose().mul(a.add(-1.0, closed_loop))
+    for i in 0..rank { for j in 0..n { moved.data[i * n + j] /= values[i] } }
+    part(vt, 0, 0, rank, m).transpose().mul(moved)
+}
+
+priv fn set_vector(mut x: [dblas.Complex], n: u64, j: u64, v: [dblas.Complex], pair: bool) {
+    for i in 0..n {
+        x[i * n + j] = v[i]
+        if pair { x[i * n + j + 1] = v[i].conj() }
+    }
+}
+
+/// The direction at right angles to every column of `x` but column `j`.
+priv fn across(x: [dblas.Complex], n: u64, j: u64) -> Option<Vec<dblas.Complex>> {
+    let (lu, pivots, y) = (x.to_vec(), Vec.filled(n, 0u64), Vec.filled(n, dblas.Complex.zero()))
+    if !dlapack.zgetrf(n, n, mut lu, n, mut pivots) { return .None }
+    y[j] = dblas.Complex.one()
+    dlapack.zgetrs(.ConjTrans, n, 1, lu, n, pivots, mut y, 1)
+    let size: f64 = 0.0
+    for v in y { size = std.num.max(size, v.abs()) }
+    if !size.is_finite() || size == 0.0 { return .None }
+    .Some([v.scale(1.0 / size) for v in y])
+}
+
+/// The Frobenius norm of the inverse. The columns have length 1, so this ranks the condition of `x`.
+priv fn inverse_size(x: [dblas.Complex], n: u64) -> Option<f64> {
+    let (lu, pivots, y) = (x.to_vec(), Vec.filled(n, 0u64), Vec.filled(n * n, dblas.Complex.zero()))
+    if !dlapack.zgetrf(n, n, mut lu, n, mut pivots) { return .None }
+    for i in 0..n { y[i * n + i] = dblas.Complex.one() }
+    dlapack.zgetrs(.NoTrans, n, n, lu, n, pivots, mut y, n)
+    let size: f64 = 0.0
+    for v in y { size = std.f64.hypot(size, v.abs()) }
+    if size.is_finite() { .Some(size) } else { .None }
+}
+
+/// The real matrix with these eigenvectors and eigenvalues.
+priv fn with_vectors(x: [dblas.Complex], poles: [dblas.Complex]) -> Option<Matrix> {
+    let n = poles.len()
+    let (lu, pivots) = (x.to_vec(), Vec.filled(n, 0u64))
+    if !dlapack.zgetrf(n, n, mut lu, n, mut pivots) { return .None }
+    let turned = Vec.filled(n * n, dblas.Complex.zero())
+    for i in 0..n { for j in 0..n { turned[j * n + i] = x[i * n + j].mul(poles[j]) } }
+    // M * X = X * P, so X^T * M^T = (X * P)^T.
+    dlapack.zgetrs(.Trans, n, n, lu, n, pivots, mut turned, n)
+    let out = Matrix.zeros(n, n)
+    for i in 0..n { for j in 0..n { out.data[j * n + i] = turned[i * n + j].re } }
+    if out.is_finite() { .Some(out) } else { .None }
+}
+
+/// The least `e` such that each pole in `got` can be paired with one in `want` within `e` of its size.
+priv fn worst_match(got: [dblas.Complex], want: [dblas.Complex], size: f64) -> f64 {
+    let n = want.len()
+    let zero: f64 = 0.0
+    for p in want { zero = std.num.max(zero, p.abs()) }
+    if zero == 0.0 { zero = if size > 0.0 { size } else { 1.0 } }
+    let gaps: Vec<f64> = []
+    for p in want { for g in got { gaps.push(g.sub(p).abs() / (if p.abs() > 0.0 { p.abs() } else { zero })) } }
+    let sorted = gaps.clone()
+    sorted.sort()
+    let (low, high) = (0u64, sorted.len() - 1)
+    while low < high {
+        let middle = (low + high) / 2
+        if can_pair(gaps, n, sorted[middle]) { high = middle } else { low = middle + 1 }
+    }
+    sorted[low]
+}
+
+priv fn can_pair(gaps: [f64], n: u64, most: f64) -> bool {
+    let owner = Vec.filled(n, n)
+    for j in 0..n {
+        let seen = Vec.filled(n, false)
+        if !finds_partner(gaps, n, most, j, mut owner, mut seen) { return false }
+    }
+    true
+}
+
+priv fn finds_partner(gaps: [f64], n: u64, most: f64, j: u64, mut owner: [u64], mut seen: [bool]) -> bool {
+    for i in 0..n {
+        if seen[i] || !(gaps[j * n + i] <= most) { continue }
+        seen[i] = true
+        if owner[i] == n || finds_partner(gaps, n, most, owner[i], mut owner, mut seen) {
+            owner[i] = j
+            return true
+        }
+    }
+    false
+}
+
+/// Whether the inputs can move every pole that is not stable. A pole that rounding cannot tell from one they
+/// cannot move counts as one. Go controlsys `IsStabilizable`.
+pub fn System.is_stabilizable(s: System) -> bool fails { Error } {
+    if s.has_internal_delay() { fail .DelayUnsupported }
+    let (n, m) = (s.states(), s.inputs())
+    if n == 0 { return true }
+    let h = between(Matrix.identity(s.outputs()), opened(s)?.h, input_scale(opened(s)?.h))?
+    let floor = 10.0 * (n + m).to_f64() * EPS * norm1(beside(h.a, h.b))
+    for p in s.poles()? {
+        if is_clear(s, p) || p.im < 0.0 { continue }
+        // An input moves p unless [A - p, B] loses rank.
+        let near = h.a.add(-p.re, Matrix.identity(n))
+        let least = if p.im == 0.0 { least_singular(beside(near, h.b))? } else {
+            let turn = beside(Matrix.identity(n).scale(p.im), Matrix.zeros(n, m))
+            let all = beside(near, h.b)
+            least_singular(blocks(all, turn, turn.scale(-1.0), all))?
+        }
+        if !(least > floor) { return false }
+    }
+    true
+}
+
+/// Whether the outputs show every pole that is not stable. Go controlsys `IsDetectable`.
+pub fn System.is_detectable(s: System) -> bool fails { Error } { transposed(s)?.is_stabilizable()? }
+
+/// The least of the singular values, for a matrix no taller than wide.
+priv fn least_singular(m: Matrix) -> f64 fails { Error } {
+    let (_, values) = left_vectors(m)?
+    if values.len() < m.rows { return 0.0 }
+    values[values.len() - 1]
+}

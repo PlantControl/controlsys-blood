@@ -44,6 +44,12 @@ pub enum Error {
     NotInvertible,
     /// A frequency that is negative, NaN or infinite, or beyond what the sample time allows.
     InvalidFrequency,
+    /// A pole that has to move and that no input moves.
+    Uncontrollable,
+    /// A pole asked for more often than the inputs can give it.
+    RepeatedPoles,
+    /// A complex pole without its conjugate.
+    Unpaired,
     /// A model that must be stable is not.
     Unstable,
     NegativeDelay,

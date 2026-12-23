@@ -32,12 +32,14 @@ pub fn System.poles(s: System) -> Vec<dblas.Complex> fails { Error } { eigenvalu
 /// Models with internal delays are refused, because `poles` does not settle their stability.
 pub fn System.is_stable(s: System) -> bool fails { Error } {
     if s.has_internal_delay() { fail .DelayUnsupported }
-    for p in s.poles()? {
-        let margin = STABILITY_MARGIN * std.num.max(1.0, p.abs())
-        let inside = if s.is_continuous() { -p.re } else { 1.0 - p.abs() }
-        if !(inside > margin) { return false }
-    }
+    for p in s.poles()? { if !is_clear(s, p) { return false } }
     true
+}
+
+/// Whether the pole is on the stable side of the boundary by more than rounding.
+priv fn is_clear(s: System, p: dblas.Complex) -> bool {
+    let inside = if s.is_continuous() { -p.re } else { 1.0 - p.abs() }
+    inside > STABILITY_MARGIN * std.num.max(1.0, p.abs())
 }
 
 /// The steady output for a constant unit input. A pole at DC fails, even where a zero cancels it.

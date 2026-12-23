@@ -153,18 +153,23 @@ pub fn System.minimal_realization(s: System) -> System fails { Error } {
     rebuilt(s, l, h)?
 }
 
-/// Inputs are scaled to the size of `A` first, so that small ones still count.
-priv fn controllable_part(h: System) -> System fails { Error } {
+/// A power of two for each input that brings it to the size of `A`, so that small inputs still count.
+priv fn input_scale(h: System) -> Matrix {
     let (n, m) = (h.states(), h.inputs())
     let size = dlapack.dlange(.Frobenius, n, n, h.a.data, ld(h.a))
-    let (scale, undo) = (Matrix.zeros(m, m), Matrix.zeros(m, m))
+    let scale = Matrix.zeros(m, m)
     for j in 0..m {
         let own = norm1(part(h.b, 0, j, n, 1))
         let by = if own > 0.0 { (std.num.max(size, 1e-300) / own).log2().round().exp2() } else { 1.0f64 }
-        if !by.is_finite() || by == 0.0 { by = 1.0 }
-        scale.data[j * m + j] = by
-        undo.data[j * m + j] = 1.0 / by
+        scale.data[j * m + j] = if by.is_finite() && by > 0.0 { by } else { 1.0 }
     }
+    scale
+}
+
+priv fn controllable_part(h: System) -> System fails { Error } {
+    let (n, scale) = (h.states(), input_scale(h))
+    let undo = scale.clone()
+    for j in 0..undo.cols { undo.data[j * undo.cols + j] = 1.0 / scale.at(j, j) }
     let f = between(Matrix.identity(h.outputs()), h, scale)?.controllable_form(0.0)?
     let count: u64 = 0
     for k in f.steps { count += k }

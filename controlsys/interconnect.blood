@@ -97,14 +97,14 @@ pub fn sum_block(formula: str, width: u64, dt: f64) -> System fails { Error } {
     let sums = Formula { text: [b for b in std.bytes.of_str(formula)], at: 0 }.sums()?
     let (outputs, inputs): (Vec<str>, Vec<str>) = ([], [])
     for s in sums {
-        if place(outputs, s.output) is .Some(_) { fail .InvalidFormula }
+        if index_of(outputs, s.output) is .Some(_) { fail .InvalidFormula }
         outputs.push(s.output.clone())
-        for t in s.terms { if place(inputs, t.signal) == .None { inputs.push(t.signal.clone()) } }
+        for t in s.terms { if index_of(inputs, t.signal) == .None { inputs.push(t.signal.clone()) } }
     }
     let d = Matrix.zeros(outputs.len() * width, inputs.len() * width)
     for i in 0..sums.len() {
         for t in sums[i].terms {
-            let j = place(inputs, t.signal) ?? 0
+            let j = index_of(inputs, t.signal) ?? 0
             for k in 0..width { d.data[(i * width + k) * d.cols + j * width + k] += t.gain }
         }
     }
@@ -114,7 +114,7 @@ pub fn sum_block(formula: str, width: u64, dt: f64) -> System fails { Error } {
     out
 }
 
-priv fn place(names: [str], name: str) -> Option<u64> {
+priv fn index_of(names: [str], name: str) -> Option<u64> {
     for i in 0..names.len() { if names[i] == name { return .Some(i) } }
     .None
 }

@@ -1,0 +1,84 @@
+namespace controlsys
+
+priv fn at(re: f64, im: f64) -> dblas.Complex { dblas.Complex { re, im } }
+
+/// How far poles move for a small change of `A`, relative to it: the largest over a few changes.
+priv fn unrest(a: Matrix, b: Matrix, gain: Matrix, poles: [dblas.Complex]) -> f64 fails { Error } {
+    let worst: f64 = 0.0
+    for seed in 1u64..6 {
+        let change = noise(a.rows, a.cols, seed.to_f64()).scale(1e-7)
+        let moved = eigenvalues(a.add(-1.0, b.mul(gain)).add(1.0, change))?
+        worst = std.num.max(worst, worst_match(moved, poles, 1.0) / norm1(change))
+    }
+    worst
+}
+
+test "placed poles are the ones asked for, with Go's gain where it is unique and no more unrest elsewhere" {
+    for t in placed_fixtures() {
+        let (a, b) = (matrix(t.n, t.n, t.a), matrix(t.n, t.m, t.b))
+        let poles = [at(t.poles[2 * i], t.poles[2 * i + 1]) for i in 0..t.n]
+        let found = place(a, b, poles)?
+        // Rounding in the gain moves the poles as far as they are easily moved.
+        assert found.error <= 1e-12 * std.num.max(unrest(a, b, found.gain, poles)?, 1.0)
+        if t.m == 1 {
+            assert off(found.gain, t.gain) <= 1e-13
+            assert off(acker(a, b, poles)?.gain, t.gain) <= 1e-13
+        } else {
+            assert unrest(a, b, found.gain, poles)? <= 1.5 * unrest(a, b, matrix(t.m, t.n, t.gain), poles)?
+        }
+    }
+}
+
+test "a double integrator takes its textbook gain, with repeated poles too" {
+    let (a, b) = (matrix(2, 2, [0.0, 1.0, 0.0, 0.0]), matrix(2, 1, [0.0, 1.0]))
+    assert off(place(a, b, [at(-1.0, 2.0), at(-1.0, -2.0)])?.gain, [5.0, 2.0]) <= 1e-15
+    assert off(acker(a, b, [at(-3.0, 0.0), at(-3.0, 0.0)])?.gain, [9.0, 6.0]) <= 1e-15
+    assert off(acker(a, b.scale(1e-9), [at(0.0, 0.0), at(0.0, 0.0)])?.gain.scale(1e-9), [0.0, 0.0]) <= 1e-15
+    assert (try { let _ = place(a, b, [at(-3.0, 0.0), at(-3.0, 0.0)])?; false } catch { e => e == Error.RepeatedPoles })
+    // Two parallel inputs are one.
+    let two = place(a, matrix(2, 2, [0.0, 0.0, 1.0, 3.0]), [at(-1.0, 0.0), at(-2.0, 0.0)])?
+    assert off(two.gain, [0.2, 0.3, 0.6, 0.9]) <= 1e-15
+    // Two inputs give a pole twice without coupling the states.
+    let free = place(Matrix.identity(2), Matrix.identity(2), [at(-3.0, 0.0), at(-3.0, 0.0)])?
+    assert off(free.gain, [4.0, 0.0, 0.0, 4.0]) <= 1e-14
+}
+
+test "repeated poles that leave too few eigenvectors are placed all the same" {
+    // One input reaches three states in a chain, so no pole can have two eigenvectors unless three differ.
+    let a = matrix(4, 4, [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 1.0, 0.0, 0.0, 2.0])
+    let b = matrix(4, 2, [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0])
+    let found = place(a, b, [at(-1.0, 0.0), at(-1.0, 0.0), at(-2.0, 0.0), at(-2.0, 0.0)])?
+    assert found.error <= 1e-6
+}
+
+test "a pole no input can move may only stay" {
+    let (a, b) = (matrix(3, 3, [-5.0, 0.0, 0.0, 1.0, 2.0, 1.0, 0.0, 1.0, 1.0]), matrix(3, 1, [0.0, 1.0, 0.0]))
+    let found = place(a, b, [at(-1.0, 1.0), at(-5.0, 0.0), at(-1.0, -1.0)])?
+    assert found.error <= 1e-13
+    assert (try { let _ = place(a, b, [at(-1.0, 1.0), at(-4.9, 0.0), at(-1.0, -1.0)])?; false } catch { e => e == Error.Uncontrollable })
+    assert (try { let _ = place(a, Matrix.zeros(3, 1), [at(-1.0, 1.0), at(-4.0, 0.0), at(-1.0, -1.0)])?; false } catch { e => e == Error.Uncontrollable })
+    let (s, seen) = (System.of(a.clone(), b.clone(), matrix(1, 3, [0.0, 0.0, 1.0]), Matrix.zeros(1, 1), 0.0)?, matrix(1, 3, [1.0, 0.0, 0.0]))
+    assert s.is_stabilizable()? && s.is_detectable()?
+    assert !System.of(a.clone(), b.clone(), move seen, Matrix.zeros(1, 1), 0.0)?.is_detectable()?
+    // The same model turned, so that no zeros give it away, and with the lost pole unstable.
+    let turn = matrix(3, 3, [0.6, 0.8, 0.0, -0.48, 0.36, 0.8, 0.64, -0.48, 0.6])
+    for (pole, good) in [(-5.0f64, true), (0.5, false), (0.0, false)] {
+        let lost = a.clone()
+        lost.data[0] = pole
+        let t = System.of(turn.mul(lost).mul(turn.transpose()), turn.mul(b).scale(1e-6), Matrix.zeros(1, 3), Matrix.zeros(1, 1), 0.0)?
+        assert t.is_stabilizable()? == good
+        assert System.of(t.a.clone(), beside(t.b, turn.mul(matrix(3, 1, [1e-6, 0.0, 0.0]))), Matrix.zeros(1, 3), Matrix.zeros(1, 2), 0.0)?.is_stabilizable()?
+    }
+    // An unstable complex pair that nothing drives.
+    let pair = System.of(matrix(3, 3, [0.1, 3.0, 0.0, -3.0, 0.1, 0.0, 0.0, 0.0, 1.0]), matrix(3, 1, [0.0, 0.0, 1.0]), Matrix.zeros(1, 3), Matrix.zeros(1, 1), 0.0)?
+    assert !pair.is_stabilizable()?
+}
+
+test "poles that make no sense are refused" {
+    let (a, b) = (Matrix.identity(2), Matrix.identity(2))
+    assert (try { let _ = place(a, b, [at(-1.0, 1.0), at(-2.0, 0.0)])?; false } catch { e => e == Error.Unpaired })
+    assert (try { let _ = place(a, b, [at(-1.0, 1.0), at(-1.0, -1.5)])?; false } catch { e => e == Error.Unpaired })
+    assert (try { let _ = place(a, b, [at(-1.0, 0.0)])?; false } catch { e => e == Error.DimensionMismatch })
+    assert (try { let _ = place(a, b, [at(std.f64.NAN, 0.0), at(-1.0, 0.0)])?; false } catch { e => e == Error.NotFinite })
+    assert (try { let _ = acker(a, b, [at(-1.0, 0.0), at(-2.0, 0.0)])?; false } catch { e => e == Error.NotSingleLoop })
+}
