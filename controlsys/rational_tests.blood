@@ -1,0 +1,117 @@
+namespace controlsys
+
+priv fn poly(terms: [f64]) -> Poly fails { Error } { Poly.of(terms)? }
+
+test "polynomials add, multiply, differentiate and drop leading zeros" {
+    let (p, q) = (poly([0.0, 1.0, 2.0, 3.0])?, poly([1.0, -1.0])?)
+    assert p.degree() == 2
+    assert p.mul(q).coefficients() == [1.0, 1.0, 1.0, -3.0]
+    assert p.add(-1.0, poly([1.0, 0.0, 0.0])?).coefficients() == [2.0, 3.0]
+    assert p.derivative().coefficients() == [2.0, 2.0]
+    assert p.at(at(1.0, 1.0)) == at(5.0, 4.0)
+    assert p.mul(poly([])?).is_zero()
+    assert p.scale(0.0).is_zero()
+    assert (try { let _ = poly([])?.roots()?; false } catch { e => e == Error.ZeroPolynomial })
+}
+
+test "roots of a polynomial return it, and roots at 0 are exact" {
+    let roots = [at(-1.0, 2.0), at(-1.0, -2.0), at(3.0, 0.0), at(0.0, 0.0), at(0.0, 0.0)]
+    let p = Poly.from_roots(roots)?
+    assert p.coefficients() == [1.0, -1.0, -1.0, -15.0, 0.0, 0.0]
+    let found = p.roots()?
+    assert found.len() == 5
+    assert worst_match(found, roots, 1.0) <= 1e-14
+    assert found[4] == dblas.Complex.zero()
+    assert (try { let _ = Poly.from_roots([at(1.0, 1.0)])?; false } catch { e => e == Error.Unpaired })
+}
+
+test "transfer functions of single channels match Go controlsys" {
+    for t in rational_fixtures() {
+        let s = System.of(matrix(t.n, t.n, t.a), matrix(t.n, 1, t.b), matrix(1, t.n, t.c), matrix(1, 1, t.d), t.dt)?
+        let f = s.transfer_function()?.channel(0, 0)
+        assert off(Matrix { rows: 1, cols: f.den.terms.len(), data: f.den.coefficients() }, t.den) <= 1e-12
+        assert off(Matrix { rows: 1, cols: f.num.terms.len(), data: f.num.coefficients() }, t.num) <= 1e-11
+        assert (s.zpk()?.channel(0, 0).gain / t.gain - 1.0).abs() <= 1e-10
+    }
+}
+
+/// Two outputs and three inputs, with delays.
+priv fn wide_model(dt: f64) -> System fails { Error } {
+    let a = noise(5, 5, 0.4).scale(0.3).add(if dt == 0.0 { -1.5 } else { 0.0 }, Matrix.identity(5))
+    let s = System.of(a, noise(5, 3, 1.1), noise(2, 5, 2.2), noise(2, 3, 3.3), dt)?
+    s.set_path_delay(if dt == 0.0 { matrix(2, 3, [0.0, 0.5, 1.0, 0.2, 0.0, 0.0]) } else { matrix(2, 3, [0.0, 5.0, 1.0, 2.0, 0.0, 0.0]) })?
+    s
+}
+
+test "every form of a model with delays keeps its frequency response" {
+    let omega = [0.01f64, 0.3, 1.0, 4.0, 30.0]
+    for dt in [0.0f64, 0.1] {
+        let s = wide_model(dt)?
+        let want = flat(s.frequency_response(omega)?.values).data
+        let (f, z) = (s.transfer_function()?, s.zpk()?)
+        assert off(flat(f.frequency_response(omega)?.values), want) <= 1e-11
+        assert off(flat(z.frequency_response(omega)?.values), want) <= 1e-11
+        assert differ(f.system()?, s, omega)? <= 1e-11
+        assert differ(z.system()?, s, omega)? <= 1e-11
+        assert off(flat(z.transfer_function()?.zpk()?.frequency_response(omega)?.values), want) <= 1e-10
+        assert f.system()?.minimal_realization()?.states() == 5
+    }
+}
+
+test "channels with one denominator share states by output or by input" {
+    let (below, other) = (poly([1.0, 3.0, 2.0])?, poly([2.0, 6.0, 4.0])?)
+    let channels: Vec<Fraction> = [
+        Fraction { num: poly([1.0])?, den: below.clone() }, Fraction { num: poly([4.0, 0.0])?, den: other.clone() },
+        Fraction { num: poly([1.0, 0.0, 1.0])?, den: below.clone() },
+    ]
+    let across = TransferFunction.of(1, 3, channels.clone(), 0.0)?.system()?
+    let down = TransferFunction.of(3, 1, channels.clone(), 0.0)?.system()?
+    assert across.states() == 2
+    assert down.states() == 2
+    let y = down.response_at(at(1.0, 0.0))?
+    assert off(flat(y), [1.0 / 6.0, 0.0, 1.0 / 3.0, 0.0, 1.0 / 3.0, 0.0]) <= 1e-15
+    assert off(flat(across.response_at(at(1.0, 0.0))?), flat(y).data) <= 1e-15
+}
+
+test "repeated poles and zeros stay as they are in a chain" {
+    let slow = Roots { zeros: [at(-2.0, 1.0), at(-2.0, -1.0), at(4.0, 0.0)], poles: [slow_pole(), slow_pole(), slow_pole(), slow_pole(), slow_pole()], gain: 3.0 }
+    let z = Zpk.of(1, 1, [slow], 0.0)?
+    let s = z.system()?
+    assert s.states() == 5
+    let omega = [0.0f64, 0.1, 1.0, 10.0]
+    assert off(flat(s.frequency_response(omega)?.values), flat(z.frequency_response(omega)?.values).data) <= 1e-14
+    for i in 0..5u64 { assert s.a.at(i, i) == -1.0 }
+}
+
+priv fn slow_pole() -> dblas.Complex { at(-1.0, 0.0) }
+
+test "zeros and poles that cancel leave the transfer function" {
+    // The second state is not reached, and the third is not shown.
+    let s = System.of(
+        matrix(3, 3, [-1.0, 0.0, 0.0, 0.0, -2.0, 0.0, 0.0, 0.0, -3.0]), matrix(3, 1, [1.0, 0.0, 1.0]), matrix(1, 3, [2.0, 1.0, 0.0]), matrix(1, 1, [0.0]), 0.0,
+    )?
+    let f = s.transfer_function()?.channel(0, 0)
+    assert f.den.degree() == 1
+    assert (f.num.coefficients()[0] - 2.0).abs() <= 1e-14
+    let none = System.of(s.a.clone(), s.b.clone(), Matrix.zeros(1, 3), Matrix.zeros(1, 1), 0.0)?
+    assert none.zpk()?.channel(0, 0).gain == 0.0
+    assert none.transfer_function()?.channel(0, 0).num.is_zero()
+}
+
+test "improper, unpaired and malformed transfer functions are refused" {
+    let lead = TransferFunction.single([1.0, 0.0, 0.0], [1.0, 1.0], 0.0)?
+    assert !lead.is_proper()
+    assert (try { let _ = lead.system()?; false } catch { e => e == Error.Improper })
+    assert (try { let _ = lead.zpk()?.system()?; false } catch { e => e == Error.Improper })
+    assert (try { let _ = TransferFunction.single([1.0], [0.0], 0.0)?; false } catch { e => e == Error.ZeroPolynomial })
+    assert (try { let _ = TransferFunction.single([1.0], [1.0], -1.0)?; false } catch { e => e == Error.InvalidSampleTime })
+    assert (try { let _ = Zpk.of(1, 1, [Roots { zeros: [], poles: [at(0.0, 1.0)], gain: 1.0 }], 0.0)?; false } catch { e => e == Error.Unpaired })
+    let f = TransferFunction.single([1.0], [1.0, 1.0], 0.0)?
+    assert (try { f.set_delay(matrix(1, 1, [-1.0]))?; false } catch { e => e == Error.NegativeDelay })
+    assert (try { let _ = f.response_at(at(-1.0, 0.0))?; false } catch { e => e == Error.AtPole })
+}
+
+test "a fraction far from the origin overflows only if its value does" {
+    let f = TransferFunction.single([2.0, 0.0, 0.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0, 1.0], 0.0)?
+    assert (f.response_at(at(1e200, 0.0))?[0].re - 2.0).abs() <= 1e-15
+}

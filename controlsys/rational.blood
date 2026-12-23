@@ -1,0 +1,415 @@
+/// Transfer functions, as fractions of polynomials and as zeros, poles and gains.
+namespace controlsys
+
+/// One channel of a transfer function.
+@derive(std.Eq, std.Show)
+pub struct Fraction { pub num: Poly, pub den: Poly }
+
+/// One fraction in `s` or `z` for each input and output, each with its delay. Go controlsys `TransferFunc`, which
+/// keeps one denominator for a whole output.
+@derive(std.Eq, std.Show)
+pub struct TransferFunction { priv outputs: u64, priv inputs: u64, priv dt: f64, priv channels: Vec<Fraction>, priv delay: Matrix }
+
+/// One channel as `gain * (s - zeros[0]) ... / (s - poles[0]) ...`.
+@derive(std.Eq, std.Show)
+pub struct Roots { pub zeros: Vec<dblas.Complex>, pub poles: Vec<dblas.Complex>, pub gain: f64 }
+
+/// Zeros, poles and a gain for each input and output, each with its delay. Go controlsys `ZPK`.
+@derive(std.Eq, std.Show)
+pub struct Zpk { priv outputs: u64, priv inputs: u64, priv dt: f64, priv channels: Vec<Roots>, priv delay: Matrix }
+
+/// The largest relative error in the response that a model may gain when it is turned into a transfer function.
+pub const CONVERSION_ACCURACY: f64 = 1e-6
+
+/// `channels` holds the fractions by rows, one row for each output.
+pub fn TransferFunction.of(outputs: u64, inputs: u64, move channels: Vec<Fraction>, dt: f64) -> TransferFunction fails { Error } {
+    if !dt.is_finite() || dt < 0.0 { fail .InvalidSampleTime }
+    if channels.len() != outputs * inputs { fail .DimensionMismatch }
+    for c in channels { if c.den.is_zero() { fail .ZeroPolynomial } }
+    TransferFunction { outputs, inputs, dt, channels, delay: Matrix.zeros(outputs, inputs) }
+}
+
+/// A transfer function with one input and one output, from coefficients with the highest power first.
+pub fn TransferFunction.single(num: [f64], den: [f64], dt: f64) -> TransferFunction fails { Error } {
+    let only = Fraction { num: Poly.of(num)?, den: Poly.of(den)? }
+    TransferFunction.of(1, 1, [only], dt)?
+}
+
+/// `channels` holds them by rows, one row for each output. Complex roots must come in pairs.
+pub fn Zpk.of(outputs: u64, inputs: u64, move channels: Vec<Roots>, dt: f64) -> Zpk fails { Error } {
+    if !dt.is_finite() || dt < 0.0 { fail .InvalidSampleTime }
+    if channels.len() != outputs * inputs { fail .DimensionMismatch }
+    for c in channels {
+        if !c.gain.is_finite() { fail .NotFinite }
+        let _ = grouped(c.zeros)?
+        let _ = grouped(c.poles)?
+    }
+    Zpk { outputs, inputs, dt, channels, delay: Matrix.zeros(outputs, inputs) }
+}
+
+pub fn TransferFunction.inputs(f: TransferFunction) -> u64 { f.inputs }
+pub fn TransferFunction.outputs(f: TransferFunction) -> u64 { f.outputs }
+pub fn TransferFunction.channel(f: TransferFunction, i: u64, j: u64) -> Fraction
+    requires i < f.outputs && j < f.inputs { f.channels[i * f.inputs + j].clone() }
+pub fn TransferFunction.delay(f: TransferFunction) -> Matrix { f.delay.clone() }
+pub fn Zpk.inputs(f: Zpk) -> u64 { f.inputs }
+pub fn Zpk.outputs(f: Zpk) -> u64 { f.outputs }
+pub fn Zpk.channel(f: Zpk, i: u64, j: u64) -> Roots requires i < f.outputs && j < f.inputs { f.channels[i * f.inputs + j].clone() }
+pub fn Zpk.delay(f: Zpk) -> Matrix { f.delay.clone() }
+
+/// Sets the delay of each channel, in units of time, or for a discrete one in samples.
+pub fn TransferFunction.set_delay(mut f: TransferFunction, delay: Matrix) fails { Error } {
+    check_channel_delay(delay, f.outputs, f.inputs, f.dt)?
+    f.delay = delay.clone()
+}
+
+/// Sets the delay of each channel, in units of time, or for a discrete one in samples.
+pub fn Zpk.set_delay(mut f: Zpk, delay: Matrix) fails { Error } {
+    check_channel_delay(delay, f.outputs, f.inputs, f.dt)?
+    f.delay = delay.clone()
+}
+
+/// Leaves the checks to the model that will carry the delays.
+priv fn check_channel_delay(delay: Matrix, p: u64, m: u64, dt: f64) fails { Error } {
+    let carrier = System.gain(Matrix.zeros(p, m), dt)?
+    carrier.set_path_delay(delay)?
+}
+
+/// Whether no channel has more zeros than poles.
+pub fn TransferFunction.is_proper(f: TransferFunction) -> bool {
+    for c in f.channels { if c.num.degree() > c.den.degree() { return false } }
+    true
+}
+
+pub fn TransferFunction.frequency_response(f: TransferFunction, omega: [f64]) -> FrequencyResponse fails { Error } {
+    let values: Vec<dblas.Complex> = []
+    for w in omega { for v in f.evaluate(on_axis(f.dt, w)?)? { values.push(v) } }
+    FrequencyResponse { omega: omega.to_vec(), outputs: f.outputs, inputs: f.inputs, values }
+}
+
+/// The response at one point `s`, or `z` for a discrete model, by rows.
+pub fn TransferFunction.response_at(f: TransferFunction, point: dblas.Complex) -> Vec<dblas.Complex> fails { Error } {
+    f.evaluate(at_point(f.dt, point)?)?
+}
+
+priv fn TransferFunction.evaluate(f: TransferFunction, at: Point) -> Vec<dblas.Complex> fails { Error } {
+    let z = dblas.Complex { re: at.from_dc.re + at.dc, im: at.from_dc.im }
+    let out: Vec<dblas.Complex> = []
+    for k in 0..f.channels.len() {
+        let v = quotient(f.channels[k], z)?.mul(delay_factor(at, f.delay.data[k])?)
+        if !v.abs1().is_finite() { fail .Overflow }
+        out.push(v)
+    }
+    out
+}
+
+/// Works in powers of `1 / z` for large `z`, so that only the answer can overflow.
+priv fn quotient(c: Fraction, z: dblas.Complex) -> dblas.Complex fails { Error } {
+    if c.num.is_zero() { return dblas.Complex.zero() }
+    if z.abs() <= 1.0 {
+        let below = c.den.at(z)
+        if below.abs1() == 0.0 { fail .AtPole }
+        return c.num.at(z).div(below)
+    }
+    let w = dblas.Complex.one().div(z)
+    let below = reversed(c.den).at(w)
+    if below.abs1() == 0.0 { fail .AtPole }
+    let out = reversed(c.num).at(w).div(below)
+    let (n, d) = (c.num.degree(), c.den.degree())
+    for _ in d..n { out = out.mul(z) }
+    for _ in n..d { out = out.mul(w) }
+    out
+}
+
+priv fn reversed(p: Poly) -> Poly {
+    let n = p.terms.len()
+    Poly { terms: [p.terms[n - 1 - i] for i in 0..n] }
+}
+
+pub fn Zpk.frequency_response(f: Zpk, omega: [f64]) -> FrequencyResponse fails { Error } {
+    let values: Vec<dblas.Complex> = []
+    for w in omega { for v in f.evaluate(on_axis(f.dt, w)?)? { values.push(v) } }
+    FrequencyResponse { omega: omega.to_vec(), outputs: f.outputs, inputs: f.inputs, values }
+}
+
+/// The response at one point `s`, or `z` for a discrete model, by rows.
+pub fn Zpk.response_at(f: Zpk, point: dblas.Complex) -> Vec<dblas.Complex> fails { Error } {
+    f.evaluate(at_point(f.dt, point)?)?
+}
+
+priv fn Zpk.evaluate(f: Zpk, at: Point) -> Vec<dblas.Complex> fails { Error } {
+    let out: Vec<dblas.Complex> = []
+    for k in 0..f.channels.len() {
+        let v = f.channels[k].shape(at)?.scale(f.channels[k].gain).mul(delay_factor(at, f.delay.data[k])?)
+        if !v.abs1().is_finite() { fail .Overflow }
+        out.push(v)
+    }
+    out
+}
+
+/// The product over zeros and poles, without the gain. Takes them in turn, to stay in range.
+priv fn Roots.shape(c: Roots, at: Point) -> dblas.Complex fails { Error } {
+    let out = dblas.Complex.one()
+    for k in 0..std.num.max(c.zeros.len(), c.poles.len()) {
+        if k < c.zeros.len() { out = out.mul(from_root(at, c.zeros[k])) }
+        if k < c.poles.len() {
+            let below = from_root(at, c.poles[k])
+            if below.abs1() == 0.0 { fail .AtPole }
+            out = out.div(below)
+        }
+    }
+    out
+}
+
+priv fn from_root(at: Point, r: dblas.Complex) -> dblas.Complex {
+    dblas.Complex { re: at.from_dc.re + (at.dc - r.re), im: at.from_dc.im - r.im }
+}
+
+/// Multiplies out the zeros and the poles.
+pub fn Zpk.transfer_function(f: Zpk) -> TransferFunction fails { Error } {
+    let channels: Vec<Fraction> = []
+    for c in f.channels { channels.push(Fraction { num: expanded(c.gain, grouped(c.zeros)?)?, den: expanded(1.0, grouped(c.poles)?)? }) }
+    TransferFunction { outputs: f.outputs, inputs: f.inputs, dt: f.dt, channels, delay: f.delay.clone() }
+}
+
+/// Finds the zeros and the poles. Those met several times spread out by rounding, as roots of polynomials do.
+pub fn TransferFunction.zpk(f: TransferFunction) -> Zpk fails { Error } {
+    let channels: Vec<Roots> = []
+    for c in f.channels {
+        if c.num.is_zero() {
+            channels.push(Roots { zeros: [], poles: [], gain: 0.0 })
+            continue
+        }
+        let gain = c.num.terms[0] / c.den.terms[0]
+        if !gain.is_finite() { fail .Overflow }
+        channels.push(Roots { zeros: c.num.roots()?, poles: c.den.roots()?, gain })
+    }
+    Zpk { outputs: f.outputs, inputs: f.inputs, dt: f.dt, channels, delay: f.delay.clone() }
+}
+
+/// The zeros, poles and gain of each channel, without the states that channel does not need. Checks them against
+/// the response of the model. Models with delays inside have no such form.
+pub fn System.zpk(s: System) -> Zpk fails { Error } {
+    if s.has_internal_delay() { fail .DelayUnsupported }
+    let (p, m) = (s.outputs(), s.inputs())
+    let bare = System.of(s.a.clone(), s.b.clone(), s.c.clone(), s.d.clone(), s.dt)?
+    let channels: Vec<Roots> = []
+    for i in 0..p { for j in 0..m { channels.push(factored(bare.select_by_index([j], [i])?)?) } }
+    Zpk { outputs: p, inputs: m, dt: s.dt, channels, delay: s.total_delay()? }
+}
+
+/// `zpk` multiplied out, and checked again against the response of the model.
+pub fn System.transfer_function(s: System) -> TransferFunction fails { Error } {
+    let z = s.zpk()?
+    let f = z.transfer_function()?
+    let bare = System.of(s.a.clone(), s.b.clone(), s.c.clone(), s.d.clone(), s.dt)?
+    for i in 0..f.outputs {
+        for j in 0..f.inputs {
+            let k = i * f.inputs + j
+            let one = bare.select_by_index([j], [i])?
+            for at in landmarks(s.dt, z.channels[k])? {
+                let want = channel_at(one, at)?
+                if !want.abs1().is_finite() { continue }
+                let got = quotient(f.channels[k], dblas.Complex { re: at.from_dc.re + at.dc, im: at.from_dc.im })?
+                let gap = relative(got.sub(want).abs(), want.abs())
+                if !(gap <= CONVERSION_ACCURACY) { fail .Inaccurate { estimate: gap } }
+            }
+        }
+    }
+    f
+}
+
+/// Points on the axis around the size of each zero and pole.
+priv fn landmarks(dt: f64, c: Roots) -> Vec<Point> fails { Error } {
+    let sizes: Vec<f64> = []
+    let unit = if dt == 0.0 { 1.0 } else { dt }
+    let top = if dt == 0.0 { std.f64.INFINITY } else { std.f64.PI / dt }
+    let roots: Vec<dblas.Complex> = c.poles.clone()
+    for z in c.zeros { roots.push(z) }
+    for r in roots {
+        let size = if dt == 0.0 { r.abs() } else { std.f64.hypot(std.f64.ln(r.abs()), std.f64.atan2(r.im, r.re)) / unit }
+        // Off the size of the root itself, where a root on the axis would be met.
+        for by in [0.3f64, 1.1, 3.0] { if size > 0.0 && size.is_finite() && size * by < top { sizes.push(size * by) } }
+    }
+    if sizes.is_empty() { sizes.push(0.7 / unit) }
+    let out: Vec<Point> = []
+    for w in sizes { out.push(on_axis(dt, w)?) }
+    out
+}
+
+/// The response of a channel without delays, or infinity where it cannot be told.
+priv fn channel_at(s: System, at: Point) -> dblas.Complex fails { Error } {
+    try { respond(s, opened(s)?, at, .None)?[0] } catch {
+        Error.AtPole => real(std.f64.INFINITY),
+        Error.Inaccurate { .. } => real(std.f64.INFINITY),
+        e => fail e,
+    }
+}
+
+priv fn factored(s: System) -> Roots fails { Error } {
+    // A state that may or may not matter stays, with a zero beside its pole.
+    let core = try { s.minimal_realization()? } catch { Error.NotMinimal => s.clone(), e => fail e }
+    let found = core.zeros()?
+    if found.rank == 0 { return Roots { zeros: [], poles: [], gain: 0.0 } }
+    let out = Roots { zeros: found.finite.clone(), poles: core.poles()?, gain: 1.0 }
+    if out.zeros.len() > out.poles.len() { fail .Inaccurate { estimate: 1.0 } }
+    let (gains, wants, shapes): (Vec<f64>, Vec<dblas.Complex>, Vec<dblas.Complex>) = ([], [], [])
+    for at in landmarks(s.dt, out)? {
+        let want = channel_at(s, at)?
+        let shape = out.shape(at)?
+        if !want.abs1().is_finite() || !(shape.abs1() > 0.0) || !shape.abs1().is_finite() { continue }
+        gains.push(want.div(shape).re)
+        wants.push(want)
+        shapes.push(shape)
+    }
+    if gains.is_empty() { fail .Inaccurate { estimate: 1.0 } }
+    gains.sort_by(|a: f64, b: f64| -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+    out.gain = gains[gains.len() / 2]
+    for k in 0..wants.len() {
+        let gap = relative(shapes[k].scale(out.gain).sub(wants[k]).abs(), wants[k].abs())
+        if !(gap <= CONVERSION_ACCURACY) { fail .Inaccurate { estimate: gap } }
+    }
+    out
+}
+
+/// A chain of first- and second-order parts for each channel, which keeps repeated roots as they are. Channels
+/// share no states; `minimal_realization` joins what they have in common.
+pub fn Zpk.system(f: Zpk) -> System fails { Error } {
+    let parts: Vec<System> = []
+    for c in f.channels { parts.push(sections(c, f.dt)?) }
+    let (reads, adds) = (Matrix.zeros(parts.len(), f.inputs), Matrix.zeros(f.outputs, parts.len()))
+    for i in 0..f.outputs {
+        for j in 0..f.inputs {
+            reads.data[(i * f.inputs + j) * f.inputs + j] = 1.0
+            adds.data[i * parts.len() + i * f.inputs + j] = 1.0
+        }
+    }
+    if parts.is_empty() { return System.gain(Matrix.zeros(f.outputs, f.inputs), f.dt)? }
+    let out = series(series(System.gain(move reads, f.dt)?, append(parts)?)?, System.gain(move adds, f.dt)?)?
+    out.set_path_delay(f.delay)?
+    out
+}
+
+priv fn sections(c: Roots, dt: f64) -> System fails { Error } {
+    if c.gain == 0.0 { return System.gain(Matrix.zeros(1, 1), dt)? }
+    if c.zeros.len() > c.poles.len() { fail .Improper }
+    let (above, below) = (grouped(c.zeros)?, grouped(c.poles)?)
+    let out = System.gain(Matrix { rows: 1, cols: 1, data: [c.gain] }, dt)?
+    let taken = Vec.filled(above.len(), false)
+    let pairs_left: u64 = 0
+    for z in above { if z.second is .Some(_) { pairs_left += 1 } }
+    for i in 0..below.len() {
+        let p = below[i]
+        let places: u64 = 0
+        for q in below[i..below.len()] { if q.second is .Some(_) { places += 1 } }
+        // Each part takes the zeros nearest to its poles, which keeps its gain even.
+        let (best, near) = (std.f64.INFINITY, above.len())
+        for k in 0..above.len() {
+            let gap = above[k].first.sub(p.first).abs()
+            // A lone zero must leave room for the pairs.
+            let fits = if above[k].second is .Some(_) { p.second is .Some(_) } else { p.second is .None || places > pairs_left }
+            if !taken[k] && gap < best && fits {
+                best = gap
+                near = k
+            }
+        }
+        let zeros: Option<Factor> = .None
+        if near < above.len() {
+            taken[near] = true
+            zeros = .Some(above[near])
+            if above[near].second is .Some(_) { pairs_left -= 1 }
+        }
+        out = series(out, link(p, zeros, dt)?)?
+    }
+    out
+}
+
+/// One part of a chain: a real pole, or a pair, with up to as many zeros.
+priv fn link(p: Factor, zeros: Option<Factor>, dt: f64) -> System fails { Error } {
+    let one = Matrix.identity(1)
+    let .Some(q) = p.second else {
+        let c = if zeros is .Some(z) { p.first.re - z.first.re } else { 1.0 }
+        let d = if zeros is .Some(_) { 1.0 } else { 0.0 }
+        return System.of(Matrix { rows: 1, cols: 1, data: [p.first.re] }, one, Matrix { rows: 1, cols: 1, data: [c] }, Matrix { rows: 1, cols: 1, data: [d] }, dt)?
+    }
+    let (sum, twist) = (p.first.re + q.re, p.first.im)
+    // The numerator is d (s - p)(s - q) + c1 (s - q) + c2 for real poles, and with s - Re p in place of s - q for a pair.
+    let (d, c1, c2) = (0.0f64, 0.0f64, 1.0f64)
+    if zeros is .Some(z) {
+        let gap = real(q.re).sub(z.first)
+        if z.second is .Some(other) {
+            d = 1.0
+            c1 = sum - z.first.re - other.re
+            c2 = gap.mul(real(q.re).sub(other)).re - twist * twist
+        } else {
+            c1 = 1.0
+            c2 = gap.re
+        }
+    }
+    let a = if twist == 0.0 { matrix2(p.first.re, 0.0, 1.0, q.re) } else { matrix2(q.re, -twist, twist, q.re) }
+    let shown = if twist == 0.0 { c2 } else { c2 / twist }
+    System.of(a, Matrix { rows: 2, cols: 1, data: [1.0, 0.0] }, Matrix { rows: 1, cols: 2, data: [c1, shown] }, Matrix { rows: 1, cols: 1, data: [d] }, dt)?
+}
+
+/// A model with these responses. Channels of one output, or of one input, share states where their denominators are
+/// the same, whichever saves more. States that still have no effect are left to `minimal_realization`.
+pub fn TransferFunction.system(f: TransferFunction) -> System fails { Error } {
+    if !f.is_proper() { fail .Improper }
+    let turned = Vec<Fraction>.new()
+    for j in 0..f.inputs { for i in 0..f.outputs { turned.push(f.channels[i * f.inputs + j].clone()) } }
+    let by_row = companions(f.outputs, f.inputs, f.channels, f.dt)?
+    let by_column = companions(f.inputs, f.outputs, turned, f.dt)?
+    let out = if by_row.states() <= by_column.states() { by_row } else { transposed(by_column)? }
+    out.set_path_delay(f.delay)?
+    out
+}
+
+/// Shares states among channels of a row with the same denominator.
+priv fn companions(p: u64, m: u64, channels: [Fraction], dt: f64) -> System fails { Error } {
+    let parts: Vec<System> = []
+    let from: Vec<u64> = []
+    for i in 0..p {
+        let done = Vec.filled(m, false)
+        for j in 0..m {
+            let lead = channels[i * m + j]
+            if done[j] || lead.num.is_zero() { continue }
+            let below = monic(lead.den, lead.den)?
+            let n = below.len() - 1
+            let (a, b, c, d) = (Matrix.zeros(n, n), Matrix.zeros(n, m), Matrix.zeros(1, n), Matrix.zeros(1, m))
+            for r in 0..n {
+                a.data[r * n] = -below[r + 1]
+                if r + 1 < n { a.data[r * n + r + 1] = 1.0 }
+            }
+            if n > 0 { c.data[0] = 1.0 }
+            for k in j..m {
+                let other = channels[i * m + k]
+                if done[k] || other.num.is_zero() || monic(other.den, other.den)? != below { continue }
+                done[k] = true
+                let above = monic(other.num, other.den)?
+                let skip = n + 1 - above.len()
+                if skip == 0 { d.data[k] = above[0] }
+                for r in 0..n {
+                    let term = if r + 1 >= skip { above[r + 1 - skip] } else { 0.0 }
+                    b.data[r * m + k] = term - d.data[k] * below[r + 1]
+                }
+            }
+            let even = in_even_states(computed(move a, move b, move c, move d, dt)?)
+            parts.push(computed(even.a.clone(), even.b.clone(), even.c.clone(), even.d.clone(), dt)?)
+            from.push(i)
+        }
+    }
+    if parts.is_empty() { return System.gain(Matrix.zeros(p, m), dt)? }
+    let (reads, adds) = (Matrix.zeros(parts.len() * m, m), Matrix.zeros(p, parts.len()))
+    for k in 0..parts.len() {
+        for j in 0..m { reads.data[(k * m + j) * m + j] = 1.0 }
+        adds.data[from[k] * parts.len() + k] = 1.0
+    }
+    series(series(System.gain(move reads, dt)?, append(parts)?)?, System.gain(move adds, dt)?)?
+}
+
+/// The coefficients of `p`, divided by the first of `by`.
+priv fn monic(p: Poly, by: Poly) -> Vec<f64> fails { Error } {
+    let out = [v / by.terms[0] for v in p.terms]
+    for v in out { if !v.is_finite() { fail .Overflow } }
+    out
+}

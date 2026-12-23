@@ -1,0 +1,125 @@
+/// Polynomials with real coefficients.
+namespace controlsys
+
+/// A polynomial by its coefficients, highest power first, without leading zeros. None stand for zero.
+@derive(std.Eq, std.Show)
+pub struct Poly { priv terms: Vec<f64> }
+
+pub fn Poly.of(coefficients: [f64]) -> Poly fails { Error } {
+    for v in coefficients { if !v.is_finite() { fail .NotFinite } }
+    trimmed(coefficients)
+}
+
+priv fn trimmed(terms: [f64]) -> Poly {
+    let first: u64 = 0
+    while first < terms.len() && terms[first] == 0.0 { first += 1 }
+    Poly { terms: terms[first..terms.len()].to_vec() }
+}
+
+/// The polynomial with a leading coefficient of 1 and these roots, complex ones in pairs, as Go controlsys takes them.
+pub fn Poly.from_roots(roots: [dblas.Complex]) -> Poly fails { Error } { expanded(1.0, grouped(roots)?)? }
+
+pub fn Poly.coefficients(p: Poly) -> Vec<f64> { p.terms.clone() }
+pub fn Poly.is_zero(p: Poly) -> bool { p.terms.is_empty() }
+
+/// The highest power, and 0 for the zero polynomial too.
+pub fn Poly.degree(p: Poly) -> u64 { if p.terms.is_empty() { 0 } else { p.terms.len() - 1 } }
+
+pub fn Poly.at(p: Poly, x: dblas.Complex) -> dblas.Complex {
+    let sum = dblas.Complex.zero()
+    for v in p.terms { sum = sum.mul(x).add(real(v)) }
+    sum
+}
+
+/// `p * q`.
+pub fn Poly.mul(p: Poly, q: Poly) -> Poly {
+    if p.is_zero() || q.is_zero() { return Poly { terms: [] } }
+    let out = Vec.filled(p.terms.len() + q.terms.len() - 1, 0.0f64)
+    for i in 0..p.terms.len() { for j in 0..q.terms.len() { out[i + j] += p.terms[i] * q.terms[j] } }
+    trimmed(out)
+}
+
+/// `p + factor * q`.
+pub fn Poly.add(p: Poly, factor: f64, q: Poly) -> Poly {
+    let size = std.num.max(p.terms.len(), q.terms.len())
+    let out = Vec.filled(size, 0.0f64)
+    for i in 0..p.terms.len() { out[size - p.terms.len() + i] = p.terms[i] }
+    for i in 0..q.terms.len() { out[size - q.terms.len() + i] += factor * q.terms[i] }
+    trimmed(out)
+}
+
+pub fn Poly.scale(p: Poly, by: f64) -> Poly {
+    let out = [by * v for v in p.terms]
+    trimmed(out)
+}
+
+pub fn Poly.derivative(p: Poly) -> Poly {
+    let n = p.degree()
+    let out = [p.terms[i] * (n - i).to_f64() for i in 0..n]
+    trimmed(out)
+}
+
+/// Roots of 0 come out as exactly 0. The others are those of a polynomial within rounding of this one.
+pub fn Poly.roots(p: Poly) -> Vec<dblas.Complex> fails { Error } {
+    if p.is_zero() { fail .ZeroPolynomial }
+    let end = p.terms.len()
+    while p.terms[end - 1] == 0.0 { end -= 1 }
+    let n = end - 1
+    let companion = Matrix.zeros(n, n)
+    for j in 0..n {
+        companion.data[j] = -p.terms[j + 1] / p.terms[0]
+        if j + 1 < n { companion.data[(j + 1) * n + j] = 1.0 }
+    }
+    if !companion.is_finite() { fail .Overflow }
+    let out = eigenvalues(companion)?
+    for _ in end..p.terms.len() { out.push(dblas.Complex.zero()) }
+    out
+}
+
+/// One or two roots that make a real factor: a real one, a pair of real ones, or a complex pair.
+@derive(Copy)
+priv struct Factor { first: dblas.Complex, second: Option<dblas.Complex> }
+
+/// Joins roots two by two, with at most one real root left alone, which comes last.
+priv fn grouped(roots: [dblas.Complex]) -> Vec<Factor> fails { Error } {
+    let out: Vec<Factor> = []
+    let (above, below): (Vec<dblas.Complex>, Vec<dblas.Complex>) = ([], [])
+    let alone: Option<dblas.Complex> = .None
+    for r in roots {
+        if !r.re.is_finite() || !r.im.is_finite() { fail .NotFinite }
+        if r.im > 0.0 { above.push(r) } else if r.im < 0.0 { below.push(r) } else if alone is .Some(other) {
+            out.push(Factor { first: other, second: .Some(r) })
+            alone = .None
+        } else { alone = .Some(r) }
+    }
+    if above.len() != below.len() { fail .Unpaired }
+    let used = Vec.filled(below.len(), false)
+    for r in above {
+        let (best, near) = (std.f64.INFINITY, 0u64)
+        for k in 0..below.len() {
+            let gap = below[k].conj().sub(r).abs()
+            if !used[k] && gap < best {
+                best = gap
+                near = k
+            }
+        }
+        if !(best <= 1e-10 * r.abs()) { fail .Unpaired }
+        used[near] = true
+        out.push(Factor { first: r, second: .Some(r.conj()) })
+    }
+    if alone is .Some(r) { out.push(Factor { first: r, second: .None }) }
+    out
+}
+
+/// `gain` times the product of the factors.
+priv fn expanded(gain: f64, factors: [Factor]) -> Poly fails { Error } {
+    let out: Vec<f64> = [gain]
+    for f in factors {
+        let by: Vec<f64> = if f.second is .Some(second) { [1.0, -(f.first.re + second.re), f.first.mul(second).re] } else { [1.0, -f.first.re] }
+        let next = Vec.filled(out.len() + by.len() - 1, 0.0f64)
+        for i in 0..out.len() { for j in 0..by.len() { next[i + j] += out[i] * by[j] } }
+        out = move next
+    }
+    for v in out { if !v.is_finite() { fail .Overflow } }
+    trimmed(out)
+}

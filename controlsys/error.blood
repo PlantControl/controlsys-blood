@@ -57,6 +57,10 @@ pub enum Error {
     FractionalDelay,
     /// A model with delays where the operation allows none.
     DelayUnsupported,
+    /// A polynomial that is zero where it must not be, as a denominator or where roots are asked for.
+    ZeroPolynomial,
+    /// A transfer function with more zeros than poles, which no model with states has.
+    Improper,
     /// An approximation of an order it does not have.
     InvalidOrder,
     /// A result that would need more states than allowed.

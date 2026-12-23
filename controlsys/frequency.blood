@@ -21,27 +21,27 @@ priv fn exact_product(a: f64, b: f64) -> (f64, f64) {
     (p, std.simd.f64x2.lane(e, 0))
 }
 
-priv fn on_axis(s: System, omega: f64) -> Point fails { Error } {
+priv fn on_axis(dt: f64, omega: f64) -> Point fails { Error } {
     if !omega.is_finite() { fail .NotFinite }
-    if s.is_continuous() {
+    if dt == 0.0 {
         return Point { from_dc: dblas.Complex { re: 0.0, im: omega }, dc: 0.0, growth: 0.0, angle: omega, angle_rest: 0.0 }
     }
-    let (angle, angle_rest) = exact_product(omega, s.dt)
+    let (angle, angle_rest) = exact_product(omega, dt)
     if !angle.is_finite() { fail .Overflow }
     let half = std.f64.sin(0.5 * angle)
     let from_dc = dblas.Complex { re: -2.0 * half * half, im: std.f64.sin(angle) }
     Point { from_dc, dc: 1.0, growth: 0.0, angle, angle_rest }
 }
 
-priv fn at_point(s: System, z: dblas.Complex) -> Point fails { Error } {
+priv fn at_point(dt: f64, z: dblas.Complex) -> Point fails { Error } {
     if !z.re.is_finite() || !z.im.is_finite() { fail .NotFinite }
-    if s.is_continuous() { return Point { from_dc: z, dc: 0.0, growth: z.re, angle: z.im, angle_rest: 0.0 } }
+    if dt == 0.0 { return Point { from_dc: z, dc: 0.0, growth: z.re, angle: z.im, angle_rest: 0.0 } }
     let from_dc = dblas.Complex { re: z.re - 1.0, im: z.im }
     Point { from_dc, dc: 1.0, growth: std.f64.ln(z.abs()), angle: std.f64.atan2(z.im, z.re), angle_rest: 0.0 }
 }
 
 /// `e^(-s t)`, or `z^-t`. Splitting the angle keeps the phase right after many turns.
-priv fn Point.delay(at: Point, t: f64) -> dblas.Complex fails { Error } {
+priv fn delay_factor(at: Point, t: f64) -> dblas.Complex fails { Error } {
     if t == 0.0 { return dblas.Complex.one() }
     let (angle, rest) = exact_product(at.angle, t)
     let size = if at.growth == 0.0 { 1.0f64 } else { std.f64.exp(-at.growth * t) }
@@ -62,13 +62,13 @@ pub fn System.frequency_response(s: System, omega: [f64]) -> FrequencyResponse f
     let l = opened(s)?
     let values: Vec<dblas.Complex> = []
     let ready: Option<Hessenberg> = if omega.len() >= SWEEP_POINTS && s.states() >= SWEEP_STATES { hessenberg(l.h) } else { .None }
-    for w in omega { for v in respond(s, l, on_axis(s, w)?, ready)? { values.push(v) } }
+    for w in omega { for v in respond(s, l, on_axis(s.dt, w)?, ready)? { values.push(v) } }
     FrequencyResponse { omega: [w for w in omega], outputs: s.outputs(), inputs: s.inputs(), values }
 }
 
 /// The response at one point `s`, or `z` for a discrete model, by rows. Fails as `frequency_response`.
 pub fn System.response_at(s: System, point: dblas.Complex) -> Vec<dblas.Complex> fails { Error } {
-    respond(s, opened(s)?, at_point(s, point)?, .None)?
+    respond(s, opened(s)?, at_point(s.dt, point)?, .None)?
 }
 
 priv fn real(x: f64) -> dblas.Complex { dblas.Complex { re: x, im: 0.0 } }
@@ -86,7 +86,7 @@ priv fn equations(l: Looped, at: Point) -> Equations fails { Error } {
     let (n, q) = (l.h.states(), l.tau.len())
     let (m, p, k) = (l.h.inputs() - q, l.h.outputs() - q, n + q)
     let back: Vec<dblas.Complex> = []
-    for t in l.tau { back.push(at.delay(t)?) }
+    for t in l.tau { back.push(delay_factor(at, t)?) }
     // [zI - A, -B2 w; -C2, I - D22 w] and, scaled alike, [B; D21]. Each row is scaled to about 1.
     let (lhs, rhs) = (Vec.filled(k * k, dblas.Complex.zero()), Vec.filled(k * m, dblas.Complex.zero()))
     let sizes = Vec.filled(k, 0.0f64)
@@ -142,7 +142,7 @@ priv fn respond(s: System, l: Looped, at: Point, ready: Option<Hessenberg>) -> V
     }
     for i in 0..p {
         for j in 0..m {
-            let outside = at.delay(s.delays.input[j])?.mul(at.delay(s.delays.output[i])?).mul(at.delay(s.delays.path.at(i, j))?)
+            let outside = delay_factor(at, s.delays.input[j])?.mul(delay_factor(at, s.delays.output[i])?).mul(delay_factor(at, s.delays.path.at(i, j))?)
             y[i * m + j] = y[i * m + j].mul(outside)
             if !y[i * m + j].abs1().is_finite() { fail .Overflow }
         }
