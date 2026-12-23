@@ -1,0 +1,142 @@
+/// Transmission zeros and the damping of poles.
+namespace controlsys
+
+/// Finite zeros, and the rank of the response at almost every point.
+@derive(std.Eq, std.Show)
+pub struct Zeros { pub finite: Vec<dblas.Complex>, pub rank: u64 }
+
+/// `[a b; c d]` on its way to a square, invertible `d`.
+priv struct Block { a: Matrix, b: Matrix, c: Matrix, d: Matrix }
+
+priv fn flipped(s: Block) -> Block {
+    Block { a: s.a.transpose(), b: s.c.transpose(), c: s.b.transpose(), d: s.d.transpose() }
+}
+
+/// The finite points where `[A - s I, B; C, D]` loses rank, as Go controlsys `Zeros`: for a model with
+/// states that no input reaches or no output shows, these include some of its poles. Delays are taken as
+/// zero, which changes nothing if they are outside the model. The zeros are those of a model within
+/// rounding of this one; no finite zeros gives none, not huge ones.
+pub fn System.zeros(s: System) -> Zeros fails { Error } {
+    let h = s.zero_delay_approx()?
+    let start = evened(h)
+    let least = 10.0 * (h.states() + h.inputs() + h.outputs()).to_f64() * EPS * size_of(start)
+    let across = compressed(start, least)?
+    let core = flipped(compressed(flipped(across), least)?)
+    let (n, r) = (core.a.rows, core.d.rows)
+    if n == 0 { return Zeros { finite: [], rank: r } }
+
+    // Turning the last columns so that [C D] = [0 *] leaves a pencil of order n with the same zeros.
+    let (turn, _) = left_vectors(beside(core.c, core.d).transpose())?
+    let keep = part(turn, 0, r, n + r, n)
+    let a = beside(core.a, core.b).mul(keep)
+    let b = part(keep, 0, 0, n, n)
+    let (re, im, beta) = (Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64))
+    let none: [f64; 0] = []
+    let unused: [f64; 0] = []
+    if !dlapack.dggev(.Omit, .Omit, n, a.data, n, b.data, n, mut re, mut im, mut beta, mut none, 1, mut unused, 1) { fail .NotConverged }
+    let finite: Vec<dblas.Complex> = []
+    for i in 0..n {
+        let z = dblas.Complex { re: re[i] / beta[i], im: im[i] / beta[i] }
+        if beta[i] == 0.0 || !z.abs1().is_finite() { fail .Overflow }
+        finite.push(z)
+    }
+    Zeros { finite, rank: r }
+}
+
+priv fn size_of(s: Block) -> f64 {
+    let all = blocks(s.a, s.b, s.c, s.d)
+    dlapack.dlange(.Frobenius, all.rows, all.cols, all.data, ld(all))
+}
+
+/// Scales states, inputs and outputs by powers of two so that rank decisions do not depend on units.
+priv fn evened(h: System) -> Block {
+    let (n, m, p) = (h.states(), h.inputs(), h.outputs())
+    let (a, b, c, d) = (h.a.clone(), h.b.clone(), h.c.clone(), h.d.clone())
+    if n > 0 {
+        let scale = Vec.filled(n, 0.0f64)
+        dlapack.dgebal(.Scale, n, mut a.data, n, mut scale)
+        for i in 0..n {
+            for j in 0..m { b.data[i * m + j] /= scale[i] }
+            for j in 0..p { c.data[j * n + i] *= scale[i] }
+        }
+    }
+    let size = norm1(a)
+    let target = if size > 0.0 { size } else { 1.0 }
+    for j in 0..m {
+        let by = toward(target, norm1(part(if n > 0 { b } else { d }, 0, j, if n > 0 { n } else { p }, 1)))
+        for i in 0..n { b.data[i * m + j] *= by }
+        for i in 0..p { d.data[i * m + j] *= by }
+    }
+    for i in 0..p {
+        let by = toward(target, norm1(part(if n > 0 { c } else { d }, i, 0, 1, if n > 0 { n } else { m }).transpose()))
+        for j in 0..n { c.data[i * n + j] *= by }
+        for j in 0..m { d.data[i * m + j] *= by }
+    }
+    Block { a, b, c, d }
+}
+
+/// The power of two that brings `size` near `target`, or 1 if there is none.
+priv fn toward(target: f64, size: f64) -> f64 {
+    if size == 0.0 { return 1.0 }
+    let by = (target / size).log2().round().exp2()
+    if by.is_finite() && by > 0.0 { by } else { 1.0 }
+}
+
+priv fn rank_of(values: [f64], least: f64) -> u64 {
+    let rank: u64 = 0
+    for v in values { if v > least { rank += 1 } }
+    rank
+}
+
+/// Reduces a block, without changing its finite zeros, until the rows of `d` are independent.
+priv fn compressed(move s: Block, least: f64) -> Block fails { Error } {
+    loop {
+        let (n, m, p) = (s.a.rows, s.d.cols, s.d.rows)
+        let (u, values) = left_vectors(s.d)?
+        let full = rank_of(values, least)
+        if full == p { return s }
+        let (c, d) = (u.transpose().mul(s.c), u.transpose().mul(s.d))
+        // The outputs below row `full` see only states.
+        let (v, seen) = left_vectors(part(c, full, 0, p - full, n).transpose())?
+        let hidden = rank_of(seen, least)
+        let top = part(d, 0, 0, full, m)
+        if hidden == 0 { return Block { a: s.a.clone(), b: s.b.clone(), c: part(c, 0, 0, full, n), d: top } }
+        let (a, b, shown) = (v.transpose().mul(s.a).mul(v), v.transpose().mul(s.b), part(c, 0, 0, full, n).mul(v))
+        // States those outputs hold at zero turn into outputs of the rest.
+        let rest = n - hidden
+        s = Block {
+            a: part(a, hidden, hidden, rest, rest), b: part(b, hidden, 0, rest, m),
+            c: stacked(part(a, 0, hidden, hidden, rest), part(shown, 0, hidden, full, rest)), d: stacked(part(b, 0, 0, hidden, m), top),
+        }
+    }
+}
+
+/// How one pole moves. For a discrete model the numbers describe `ln(z) / dt`.
+@derive(std.Eq, std.Show, Copy)
+pub struct Damping {
+    pub pole: dblas.Complex,
+    /// Natural frequency.
+    pub frequency: f64,
+    /// 1 for a pole that decays without ringing, 0 on the stability boundary, negative if it grows. A pole
+    /// at DC counts as -1, as in MATLAB.
+    pub ratio: f64,
+    /// The time in which it decays by `e`: negative if it grows, infinite on the stability boundary.
+    pub time_constant: f64,
+}
+
+pub fn System.damping(s: System) -> Vec<Damping> fails { Error } {
+    let out: Vec<Damping> = []
+    for p in s.poles()? {
+        let rate = pole_rate(s, p)
+        let size = rate.abs()
+        let ratio = if size == 0.0 { -1.0 } else if size.is_finite() { -rate.re / size } else { 1.0 }
+        out.push(Damping { pole: p, frequency: size, ratio, time_constant: if rate.re == 0.0 { std.f64.INFINITY } else { -1.0 / rate.re } })
+    }
+    out
+}
+
+/// The pole or zero `p` as a point `s`.
+priv fn pole_rate(s: System, p: dblas.Complex) -> dblas.Complex {
+    if s.is_continuous() { return p }
+    dblas.Complex { re: std.f64.ln(p.abs()) / s.dt, im: std.f64.atan2(p.im, p.re) / s.dt }
+}

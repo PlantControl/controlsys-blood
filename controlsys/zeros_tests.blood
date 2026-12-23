@@ -1,0 +1,93 @@
+namespace controlsys
+
+/// The largest distance from a wanted point to the nearest one not yet taken; infinite if the counts differ.
+priv fn unmatched(got: [dblas.Complex], want: [f64]) -> f64 {
+    if want.len() != 2 * got.len() { return std.f64.INFINITY }
+    let taken = Vec.filled(got.len(), false)
+    let worst: f64 = 0.0
+    for k in 0..got.len() {
+        let w = dblas.Complex { re: want[2 * k], im: want[2 * k + 1] }
+        let (best, near) = (0u64, std.f64.INFINITY)
+        for i in 0..got.len() {
+            let gap = got[i].sub(w).abs() / std.num.max(1.0, w.abs())
+            if !taken[i] && gap < near {
+                best = i
+                near = gap
+            }
+        }
+        if near == std.f64.INFINITY { return near }
+        taken[best] = true
+        worst = std.num.max(worst, near)
+    }
+    worst
+}
+
+test "zeros, ranks and damping match Go controlsys" {
+    for t in zeroset_fixtures() {
+        let s = System.of(matrix(5, 5, t.a), matrix(5, t.m, t.b), matrix(t.p, 5, t.c), matrix(t.p, t.m, t.d), t.dt)?
+        let z = s.zeros()?
+        assert z.rank == t.rank
+        assert unmatched(z.finite, t.zeros) <= 1e-10
+        let ways = s.damping()?
+        let poles = [w.pole for w in ways]
+        assert unmatched(poles, t.poles) <= 1e-12
+        for w in ways {
+            let nearest: f64 = 1.0
+            for k in 0..5 {
+                if w.pole.sub(dblas.Complex { re: t.poles[2 * k], im: t.poles[2 * k + 1] }).abs() > 1e-10 { continue }
+                nearest = off(matrix(1, 3, [w.frequency, w.ratio, w.time_constant]), part(matrix(5, 3, t.damping), k, 0, 1, 3).data)
+            }
+            assert nearest <= 1e-10
+        }
+    }
+}
+
+/// `(s^2 + b1 s + b0) / (s^3 + a2 s^2 + a1 s + a0)`, times `gain`.
+priv fn third_order(gain: f64) -> System fails { Error } {
+    System.of(
+        matrix(3, 3, [0.0, 1.0, 0.0, 0.0, 0.0, 1.0, -6.0, -11.0, -6.0]), matrix(3, 1, [0.0, 0.0, 1.0]),
+        matrix(1, 3, [5.0 * gain, 2.0 * gain, gain]), Matrix.zeros(1, 1), 0.0,
+    )?
+}
+
+test "zeros of known models" {
+    assert unmatched(third_order(1.0)?.zeros()?.finite, [-1.0, 2.0, -1.0, -2.0]) <= 1e-14
+    // A chain of integrators has none, and must not report huge ones.
+    let chain = System.of(
+        matrix(4, 4, [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]), matrix(4, 1, [0.0, 0.0, 0.0, 1.0]),
+        matrix(1, 4, [1.0, 0.0, 0.0, 0.0]), Matrix.zeros(1, 1), 0.0,
+    )?
+    assert chain.zeros()? == Zeros { finite: [], rank: 1 }
+    // A state the input does not reach counts, and so does one of a model that answers nothing.
+    let hidden = System.of(matrix(2, 2, [-1.0, 0.0, 0.0, -7.0]), matrix(2, 1, [1.0, 0.0]), matrix(1, 2, [1.0, 1.0]), Matrix.zeros(1, 1), 0.0)?
+    assert unmatched(hidden.zeros()?.finite, [-7.0, 0.0]) <= 1e-14
+    let dead = System.of(matrix(2, 2, [-1.0, 0.0, 0.0, -7.0]), matrix(2, 1, [1.0, 0.0]), matrix(1, 2, [0.0, 1.0]), Matrix.zeros(1, 1), 0.0)?
+    assert dead.zeros()?.rank == 0
+    // Two equal outputs have rank one.
+    let twice = System.of(matrix(1, 1, [-1.0]), matrix(1, 2, [1.0, 1.0]), matrix(2, 1, [1.0, 1.0]), Matrix.zeros(2, 2), 0.0)?
+    assert twice.zeros()? == Zeros { finite: [], rank: 1 }
+    assert System.gain(matrix(2, 2, [1.0, 2.0, 2.0, 4.0]), 0.0)?.zeros()? == Zeros { finite: [], rank: 1 }
+}
+
+test "zeros do not depend on units or outer delays" {
+    let s = third_order(1e-150)?
+    s.b = s.b.scale(1e120)
+    s.set_input_delay([0.7])?
+    assert unmatched(s.zeros()?.finite, [-1.0, 2.0, -1.0, -2.0]) <= 1e-14
+    let units = Matrix.zeros(3, 3)
+    let back = Matrix.zeros(3, 3)
+    for i in 0..3 {
+        units.data[4 * i] = [1.0f64, 1048576.0, 0.0009765625][i]
+        back.data[4 * i] = 1.0 / units.data[4 * i]
+    }
+    assert unmatched(in_coordinates(third_order(1.0)?, units, back)?.zeros()?.finite, [-1.0, 2.0, -1.0, -2.0]) <= 1e-12
+}
+
+test "damping at the edges" {
+    let w = integrator()?.damping()?[0]
+    assert w.frequency == 0.0 && w.ratio == -1.0 && w.time_constant == std.f64.INFINITY
+    let dead_beat = scalar(0.0, 1.0, 1.0, 0.0, 0.1)?.damping()?[0]
+    assert dead_beat.frequency == std.f64.INFINITY && dead_beat.ratio == 1.0 && dead_beat.time_constant == 0.0
+    let grows = scalar(3.0, 1.0, 1.0, 0.0, 0.0)?.damping()?[0]
+    assert grows.ratio == -1.0 && (grows.time_constant + 1.0 / 3.0).abs() <= 1e-16
+}
