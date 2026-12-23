@@ -1,0 +1,166 @@
+namespace dlapack
+
+test "dgeqp3 pivots as gonum does and factors the matrix" {
+    provide { blas.Ref } {
+        for t in rank_fixtures() {
+            let (m, n) = (t.m, t.n)
+            let k = smaller(m, n)
+            let qr = t.a.clone()
+            let (jpvt, tau) = (Vec.filled(n, 0u64), Vec.filled(k, 0.0f64))
+            dgeqp3(m, n, mut qr, n, mut jpvt, mut tau)
+            let size = dlange(.One, m, n, t.a, n)
+            for i in 0..t.rank {
+                assert jpvt[i] == t.jpvt[i]
+                assert near(qr[i * n + i], t.diagonal[i], 1e-10)
+            }
+            let r = Vec.filled(m * n, 0.0f64)
+            for i in 0..k { for j in i..n { r[i * n + j] = qr[i * n + j] } }
+            dormqr(.Left, .NoTrans, m, n, k, qr, n, tau, mut r, n)
+            dlapmt(.Backward, m, n, mut r, n, jpvt)
+            assert worst_difference(m, n, r, n, t.a, n) <= 1e-14 * size
+        }
+    }
+}
+
+test "dgeqp3 recomputes column norms that have cancelled away" {
+    // In a turned basis, columns 0 to 2 are the pivots, and what is left of 3 and 4 is tiny but unequal.
+    let n: u64 = 5
+    let (q, tau) = (random(n * n, 9), Vec.filled(n, 0.0f64))
+    dgeqrf(n, n, mut q, n, mut tau)
+    dorgqr(n, n, n, mut q, n, tau)
+    for step in [1e-3f64, 2e-3, 5e-4, 3e-4, 1e-5] {
+        let c = Vec.filled(n * n, 0.0f64)
+        let size: f64 = 1.0
+        for i in 0..3 {
+            c[i * n + i] = 2.0 * size
+            c[i * n + 3] = size
+            c[i * n + 4] = size
+            size *= if step == 1e-5 && i == 1 { 1.0 } else { step }
+        }
+        c[3 * n + 3] = size
+        c[3 * n + 4] = 3.0 * size
+        let a = Vec.filled(n * n, 0.0f64)
+        dblas.dgemm(.NoTrans, .NoTrans, n, n, n, 1.0, q, n, c, n, 0.0, mut a, n)
+        let jpvt = Vec.filled(n, 0u64)
+        dgeqp3(n, n, mut a, n, mut jpvt, mut tau)
+        assert jpvt[3] == 4
+        assert near(a[3 * n + 3].abs(), 3.0 * size, 1e-5)
+    }
+}
+
+test "dlaic1 finds gonum's numerical rank and bounds the extreme singular values" {
+    for t in rank_fixtures() {
+        let n = t.n
+        let k = smaller(t.m, n)
+        let qr = t.a.clone()
+        let (jpvt, tau) = (Vec.filled(n, 0u64), Vec.filled(k, 0.0f64))
+        dgeqp3(t.m, n, mut qr, n, mut jpvt, mut tau)
+        let (low, high): (Vec<f64>, Vec<f64>) = ([1.0], [1.0])
+        let (least, most) = (qr[0].abs(), qr[0].abs())
+        let rank: u64 = 1
+        while rank < k {
+            let w = [qr[i * n + rank] for i in 0..rank]
+            let gamma = qr[rank * n + rank]
+            let (small, large) = (dlaic1(.Smallest, low, least, w, gamma), dlaic1(.Largest, high, most, w, gamma))
+            if large.estimate * 1e-12 > small.estimate { break }
+            for i in 0..rank {
+                low[i] *= small.s
+                high[i] *= large.s
+            }
+            low.push(small.c)
+            high.push(large.c)
+            least = small.estimate
+            most = large.estimate
+            rank += 1
+        }
+        assert rank == t.rank
+        assert near(most, t.largest, 1e-12)
+        assert near(least, t.smallest, 1e-9)
+    }
+}
+
+/// The norm of the grown triangle `[estimate 0; w gamma]` times the grown vector `(s, c)`.
+priv fn grown_norm(g: Grown, estimate: f64, w: f64, gamma: f64) -> f64 { dlapy2(g.s * estimate, g.s * w + g.c * gamma) }
+
+test "dlaic1 is exact for a second row in every branch" {
+    for estimate in [0.0f64, 1.0, 1e-20, 3.0] {
+        for w in [0.0f64, -2.0, 1e-18, 1.0, 1e18] {
+            for gamma in [0.0f64, 1.0, -4.0, 1e-18, 1e18] {
+                // The 2x2 triangle [estimate 0; w gamma] has the singular values to be found.
+                let exact = dlasv2(estimate, w, gamma)
+                let x: [f64; 1] = [1.0]
+                let row: [f64; 1] = [w]
+                let (large, small) = (dlaic1(.Largest, x, estimate, row, gamma), dlaic1(.Smallest, x, estimate, row, gamma))
+                assert near(large.estimate, exact.large.abs(), 1e-14)
+                assert (small.estimate - exact.small.abs()).abs() <= 1e-14 * std.num.max(estimate, small.estimate)
+                assert (large.s * large.s + large.c * large.c - 1.0).abs() <= 1e-14
+                assert (small.s * small.s + small.c * small.c - 1.0).abs() <= 1e-14
+                assert (grown_norm(large, estimate, w, gamma) - large.estimate).abs() <= 1e-13 * large.estimate
+                assert (grown_norm(small, estimate, w, gamma) - small.estimate).abs() <= 1e-13 * large.estimate
+            }
+        }
+    }
+}
+
+test "dtzrzf and dormrz fold a trapezoid into a triangle and back" {
+    provide { blas.Ref } {
+        for (m, n) in [(1u64, 1u64), (1, 4), (3, 3), (3, 5), (4, 9)] {
+            let a = random(m * n, m * 10 + n)
+            for i in 0..m { for j in 0..i { a[i * n + j] = 0.0 } }
+            let f = a.clone()
+            let tau = Vec.filled(m, 0.0f64)
+            dtzrzf(m, n, mut f, n, mut tau)
+            let c = Vec.filled(m * n, 0.0f64)
+            for i in 0..m { for j in i..m { c[i * n + j] = f[i * n + j] } }
+            dormrz(.Right, .NoTrans, m, n, m, n - m, f, n, tau, mut c, n)
+            assert worst_difference(m, n, c, n, a, n) <= 1e-14
+
+            // All four ways to apply Z agree with each other.
+            let z = identity(n)
+            dormrz(.Right, .NoTrans, n, n, m, n - m, f, n, tau, mut z, n)
+            assert orthogonality_error(n, z)? <= 1e-14
+            let (tall, product) = (random(n * 2, n), Vec.filled(n * 2, 0.0f64))
+            blas.Blas.dgemm(.NoTrans, .NoTrans, n, 2, n, 1.0, z, n, tall, 2, 0.0, mut product, 2)?
+            dormrz(.Left, .NoTrans, n, 2, m, n - m, f, n, tau, mut tall, 2)
+            assert worst_difference(n, 2, tall, 2, product, 2) <= 1e-13
+            let other = identity(n)
+            dormrz(.Left, .NoTrans, n, n, m, n - m, f, n, tau, mut other, n)
+            assert worst_difference(n, n, z, n, other, n) <= 1e-14
+            dormrz(.Left, .Trans, n, n, m, n - m, f, n, tau, mut other, n)
+            assert worst_difference(n, n, other, n, identity(n), n) <= 1e-14
+            dormrz(.Right, .Trans, n, n, m, n - m, f, n, tau, mut z, n)
+            assert worst_difference(n, n, z, n, identity(n), n) <= 1e-14
+        }
+    }
+}
+
+test "dormr2 applies the product of its reflectors, whose stored ones and zeros it ignores" {
+    // One row: H = I - tau * v * v^T with v = (0.5, 1, 0).
+    let a: [f64; 6] = [0.5, 9.0, 9.0, 0.25, -0.5, 9.0]
+    let tau: [f64; 2] = [1.6, 1.0]
+    let q = identity(3)
+    dormr2(.Left, .NoTrans, 3, 3, 2, a, 3, tau, mut q, 3)
+    let (v0, v1): ([f64; 3], [f64; 3]) = ([0.5, 1.0, 0.0], [0.25, -0.5, 1.0])
+    let want = identity(3)
+    dblas.dger(3, 3, -tau[1], v1, 1, v1, 1, mut want, 3)
+    let work = Vec.filled(3, 0.0f64)
+    dlarf(.Left, 3, 3, v0, tau[0], mut want, 3, mut work)
+    assert close(q, want, 1e-15)
+    let right = identity(3)
+    dormr2(.Right, .NoTrans, 3, 3, 2, a, 3, tau, mut right, 3)
+    assert close(right, want, 1e-15)
+    let (left_t, right_t) = (identity(3), identity(3))
+    dormr2(.Left, .Trans, 3, 3, 2, a, 3, tau, mut left_t, 3)
+    dormr2(.Right, .Trans, 3, 3, 2, a, 3, tau, mut right_t, 3)
+    assert close(left_t, right_t, 1e-15)
+    for i in 0..3 { for j in 0..3 { assert (left_t[i * 3 + j] - want[j * 3 + i]).abs() <= 1e-15 } }
+}
+
+test "dlapmt moves columns each way" {
+    let x: [f64; 8] = [1.0, 2.0, 3.0, -1.0, 4.0, 5.0, 6.0, -1.0]
+    let k: [u64; 3] = [2, 0, 1]
+    dlapmt(.Forward, 2, 3, mut x, 4, k)
+    assert x == [3.0, 1.0, 2.0, -1.0, 6.0, 4.0, 5.0, -1.0]
+    dlapmt(.Backward, 2, 3, mut x, 4, k)
+    assert x == [1.0, 2.0, 3.0, -1.0, 4.0, 5.0, 6.0, -1.0]
+}

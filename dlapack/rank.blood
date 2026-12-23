@@ -1,0 +1,209 @@
+/// Tools for finding the numerical rank of a matrix.
+namespace dlapack
+
+/// QR factorization with column pivoting, `A * P = Q * R`, laid out as by `dgeqr2`. Column `j` of
+/// `A * P` is column `jpvt[j]` of `A`, and the diagonal of `R` does not grow.
+///
+/// Every column is free to move; gonum can also pin some to the front. Unblocked, as gonum's `Dlaqp2`.
+pub fn dgeqp3(m: u64, n: u64, mut a: [f64], lda: u64, mut jpvt: [u64], mut tau: [f64])
+    requires dblas.fits_matrix(m, n, lda, a.len()) && jpvt.len() == n && tau.len() == smaller(m, n) {
+    for j in 0..n { jpvt[j] = j }
+    if m == 0 || n == 0 { return }
+    let len = a.len()
+    // Column norms below the current row: downdated as rows leave, and as last computed afresh.
+    let norm = [dblas.dnrm2(m, a[j..len], lda) for j in 0..n]
+    let fresh = norm.clone()
+    let (v, work) = (Vec.filled(m, 0.0f64), Vec.filled(n, 0.0f64))
+    for i in 0..tau.len() {
+        let p = i
+        for j in i + 1..n { if norm[j] > norm[p] { p = j } }
+        if p != i {
+            dblas.dswap_in(m, mut a, p, lda, i, lda)
+            let t = jpvt[p]
+            jpvt[p] = jpvt[i]
+            jpvt[i] = t
+            norm[p] = norm[i]
+            fresh[p] = fresh[i]
+        }
+        let below = std.num.min(i + 1, m - 1) * lda + i
+        let (beta, t) = dlarfg(m - i, a[i * lda + i], mut a[below..len], lda)
+        a[i * lda + i] = beta
+        tau[i] = t
+        if i + 1 == n { continue }
+        v[0] = 1.0
+        for r in i + 1..m { v[r - i] = a[r * lda + i] }
+        dlarf(.Left, m - i, n - i - 1, v[0..m - i], t, mut a[i * lda + i + 1..len], lda, mut work)
+        for j in i + 1..n {
+            if norm[j] == 0.0 { continue }
+            let r = a[i * lda + j].abs() / norm[j]
+            let left = std.num.max(0.0, 1.0 - r * r)
+            let drift = norm[j] / fresh[j]
+            if left * drift * drift < (EPS / 2.0).sqrt() {
+                // Too much has cancelled to trust the downdate.
+                norm[j] = if i + 1 < m { dblas.dnrm2(m - i - 1, a[(i + 1) * lda + j..len], lda) } else { 0.0 }
+                fresh[j] = norm[j]
+            } else {
+                norm[j] *= left.sqrt()
+            }
+        }
+    }
+}
+
+/// Which singular value an estimate follows.
+@derive(std.Eq, std.Show, Copy)
+pub enum Extreme { Largest, Smallest }
+
+/// A grown singular value estimate, and the unit `(s, c)` for which `(s * x, c)` is its vector.
+@derive(Copy)
+pub struct Grown { pub estimate: f64, pub s: f64, pub c: f64 }
+
+/// Updates an estimate of an extreme singular value when a triangular matrix gains a row. `x` is the
+/// unit vector with `||L * x|| = estimate`, and the new row is `(w, gamma)`.
+pub fn dlaic1(which: Extreme, x: [f64], estimate: f64, w: [f64], gamma: f64) -> Grown requires x.len() == w.len() {
+    let alpha = dblas.dot(x, w)
+    let (a, g, old) = (alpha.abs(), gamma.abs(), estimate.abs())
+    let unit = EPS / 2.0
+    if which == .Largest {
+        if old == 0.0 {
+            let top = std.num.max(g, a)
+            return if top == 0.0 { Grown { estimate: 0.0, s: 0.0, c: 1.0 } } else { grown(alpha / top, gamma / top, top) }
+        }
+        if g <= unit * old { return Grown { estimate: dlapy2(old, a), s: 1.0, c: 0.0 } }
+        if a <= unit * old {
+            return if g <= old { Grown { estimate: old, s: 1.0, c: 0.0 } } else { Grown { estimate: g, s: 0.0, c: 1.0 } }
+        }
+        if old <= unit * a || old <= unit * g {
+            let top = std.num.max(g, a)
+            return grown(alpha / top, gamma / top, top)
+        }
+        let (z1, z2) = (alpha / old, gamma / old)
+        let b = (1.0 - z1 * z1 - z2 * z2) * 0.5
+        let root = (b * b + z1 * z1).sqrt()
+        let t = if b > 0.0 { z1 * z1 / (b + root) } else { root - b }
+        let unit_vector = grown(-z1 / t, -z2 / (1.0 + t), 1.0)
+        return Grown { estimate: (t + 1.0).sqrt() * old, s: unit_vector.s, c: unit_vector.c }
+    }
+
+    if old == 0.0 {
+        let top = std.num.max(g, a)
+        if top == 0.0 { return Grown { estimate: 0.0, s: 1.0, c: 0.0 } }
+        let turned = grown(-gamma / top, alpha / top, 1.0)
+        return Grown { estimate: 0.0, s: turned.s, c: turned.c }
+    }
+    if g <= unit * old { return Grown { estimate: g, s: 0.0, c: 1.0 } }
+    if a <= unit * old {
+        return if g <= old { Grown { estimate: g, s: 0.0, c: 1.0 } } else { Grown { estimate: old, s: 1.0, c: 0.0 } }
+    }
+    if old <= unit * a || old <= unit * g {
+        let top = std.num.max(g, a)
+        let turned = grown(-gamma / top, alpha / top, 1.0)
+        return Grown { estimate: old * (g / top / turned.estimate), s: turned.s, c: turned.c }
+    }
+    let (z1, z2) = (alpha / old, gamma / old)
+    let cross = (z1 * z2).abs()
+    let slack = 4.0 * unit * unit * std.num.max(1.0 + z1 * z1 + cross, cross + z2 * z2)
+    if 1.0 + 2.0 * (z1 - z2) * (z1 + z2) >= 0.0 {
+        let b = (z1 * z1 + z2 * z2 + 1.0) * 0.5
+        let t = z2 * z2 / (b + (b * b - z2 * z2).abs().sqrt())
+        let turned = grown(z1 / (1.0 - t), -z2 / t, 1.0)
+        return Grown { estimate: (t + slack).sqrt() * old, s: turned.s, c: turned.c }
+    }
+    let b = (z2 * z2 + z1 * z1 - 1.0) * 0.5
+    let root = (b * b + z1 * z1).sqrt()
+    let t = if b >= 0.0 { -z1 * z1 / (b + root) } else { b - root }
+    let turned = grown(-z1 / t, -z2 / (1.0 + t), 1.0)
+    Grown { estimate: (1.0 + t + slack).sqrt() * old, s: turned.s, c: turned.c }
+}
+
+/// `(s, c)` made a unit vector, with `size` times its norm as the estimate.
+priv fn grown(s: f64, c: f64, size: f64) -> Grown {
+    let norm = (s * s + c * c).sqrt()
+    Grown { estimate: size * norm, s: s / norm, c: c / norm }
+}
+
+/// Reduces the `m x n` upper trapezoidal matrix `a`, with `m <= n`, to upper triangular form,
+/// `A = (R 0) * Z`. The reflectors that make up `Z` are left in columns `m..n` and in `tau`.
+pub fn dtzrzf(m: u64, n: u64, mut a: [f64], lda: u64, mut tau: [f64])
+    requires m <= n && dblas.fits_matrix(m, n, lda, a.len()) && tau.len() == m {
+    if m == n {
+        for i in 0..m { tau[i] = 0.0 }
+        return
+    }
+    for step in 0..m {
+        let i = m - 1 - step
+        let row = i * lda
+        let (beta, t) = dlarfg(n - m + 1, a[row + i], mut a[row + m..row + n], 1)
+        a[row + i] = beta
+        tau[i] = t
+        let v = [x for x in a[row + m..row + n]]
+        reflect_rows(i, i, m, v, t, mut a, lda)
+    }
+}
+
+/// Applies the reflector with a 1 at `one` and `v` from `at` on to `count` rows of `c`, from the right.
+priv fn reflect_rows(count: u64, one: u64, at: u64, v: [f64], tau: f64, mut c: [f64], ldc: u64) {
+    for r in 0..count {
+        let tail = r * ldc + at
+        let w = -tau * (c[r * ldc + one] + dblas.dot(c[tail..tail + v.len()], v))
+        c[r * ldc + one] += w
+        dblas.axpy(w, v, mut c[tail..tail + v.len()])
+    }
+}
+
+/// Multiplies the `m x n` matrix `c` by the `Z` whose `k` reflectors `dtzrzf` left in the last `l`
+/// columns of `a` and in `tau`.
+pub fn dormrz(
+    side: dblas.Side, trans: blas.Transpose, m: u64, n: u64, k: u64, l: u64, a: [f64], lda: u64,
+    tau: [f64], mut c: [f64], ldc: u64,
+) requires dblas.fits_matrix(m, n, ldc, c.len()) && tau.len() == k && k + l <= (if side == .Left { m } else { n })
+    && dblas.fits_matrix(k, if side == .Left { m } else { n }, lda, a.len()) {
+    if m == 0 || n == 0 { return }
+    let start = (if side == .Left { m } else { n }) - l
+    let len = c.len()
+    let forward = (side == .Left) != (trans is .NoTrans)
+    for step in 0..k {
+        let i = if forward { step } else { k - 1 - step }
+        let v = a[i * lda + start..i * lda + start + l]
+        if side == .Right {
+            reflect_rows(m, i, start, v, tau[i], mut c, ldc)
+            continue
+        }
+        let w = [x for x in c[i * ldc..i * ldc + n]]
+        if l > 0 { dblas.dgemv(.Trans, l, n, 1.0, c[start * ldc..len], ldc, v, 1, 1.0, mut w, 1) }
+        dblas.axpy(-tau[i], w, mut c[i * ldc..i * ldc + n])
+        if l > 0 { dblas.dger(l, n, -tau[i], v, 1, w, 1, mut c[start * ldc..len], ldc) }
+    }
+}
+
+/// Multiplies the `m x n` matrix `c` by the `Q = H_0 * ... * H_(k-1)` of an RQ factorization. Row `i`
+/// of `a` holds the vector of `H_i`, which ends with a 1 in the `k - i`th column from the right.
+pub fn dormr2(side: dblas.Side, trans: blas.Transpose, m: u64, n: u64, k: u64, a: [f64], lda: u64, tau: [f64], mut c: [f64], ldc: u64)
+    requires k <= (if side == .Left { m } else { n }) && tau.len() == k && dblas.fits_matrix(m, n, ldc, c.len())
+        && dblas.fits_matrix(k, if side == .Left { m } else { n }, lda, a.len()) {
+    if m == 0 || n == 0 { return }
+    let order = if side == .Left { m } else { n }
+    let work = Vec.filled(std.num.max(m, n), 0.0f64)
+    let forward = (side == .Left) != (trans is .NoTrans)
+    for step in 0..k {
+        let i = if forward { step } else { k - 1 - step }
+        let last = order - k + i
+        let v = [x for x in a[i * lda..i * lda + last + 1]]
+        v[last] = 1.0
+        let (rows, cols) = if side == .Left { (last + 1, n) } else { (m, last + 1) }
+        dlarf(side, rows, cols, v, tau[i], mut c, ldc, mut work)
+    }
+}
+
+/// Which way a permutation of columns goes.
+@derive(std.Eq, std.Show, Copy)
+pub enum Permute { Forward, Backward }
+
+/// Rearranges the columns of the `m x n` matrix `x`. `Forward` brings column `k[j]` to `j`, as
+/// `dgeqp3` reports it, and `Backward` takes column `j` to `k[j]`.
+pub fn dlapmt(way: Permute, m: u64, n: u64, mut x: [f64], ldx: u64, k: [u64])
+    requires dblas.fits_matrix(m, n, ldx, x.len()) && k.len() == n {
+    for i in 0..m {
+        let row = [v for v in x[i * ldx..i * ldx + n]]
+        for j in 0..n { if way == .Forward { x[i * ldx + j] = row[k[j]] } else { x[i * ldx + k[j]] = row[j] } }
+    }
+}

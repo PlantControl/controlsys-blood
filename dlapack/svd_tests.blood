@@ -1,0 +1,119 @@
+namespace dlapack
+
+/// How far the `count` rows of `v`, each of length `n`, are from orthonormal.
+priv fn row_orthogonality(count: u64, n: u64, v: [f64], ldv: u64) -> f64 needs { blas.Blas } fails { blas.Error } {
+    if count == 0 { return 0.0 }
+    let g = identity(count)
+    blas.Blas.dgemm(.NoTrans, .Trans, count, count, n, 1.0, v, ldv, v, ldv, -1.0, mut g, count)?
+    dlange(.One, count, count, g, count)
+}
+
+/// Checks every pair of jobs on `a`: order, agreement, residual and orthogonality.
+priv fn decomposes(m: u64, n: u64, a: [f64], want: [f64]) -> bool needs { blas.Blas } fails { blas.Error } {
+    let k = smaller(m, n)
+    let size = dlange(.One, m, n, a, n) + dlange(.Inf, m, n, a, n)
+    let room = 20.0 * (m + n).to_f64() * EPS
+    for left in [SingularVectors.Omit, SingularVectors.Thin, SingularVectors.Full] {
+        for right in [SingularVectors.Omit, SingularVectors.Thin, SingularVectors.Full] {
+            let (us, vs) = (left.count(m, k), right.count(n, k))
+            let (ldu, ldvt) = (us + 2, n + 3)
+            let (u, vt, s) = (Vec.filled(m * ldu, std.f64.NAN), Vec.filled(vs * ldvt, std.f64.NAN), Vec.filled(k, 0.0f64))
+            if !dgesvd(left, right, m, n, a, n, mut s, mut u, ldu, mut vt, ldvt) { return false }
+            for i in 0..k {
+                if !(s[i] >= 0.0) || (i > 0 && !(s[i] <= s[i - 1])) { return false }
+                if want.len() == k && !((s[i] - want[i]).abs() <= room * size) { return false }
+            }
+            if !u[us].is_nan() || (vs > 0 && !vt[n].is_nan()) { return false }
+            let ut = Vec.filled(us * m, 0.0f64)
+            for i in 0..m { for j in 0..us { ut[j * m + i] = u[i * ldu + j] } }
+            if !(row_orthogonality(us, m, ut, m)? <= room) || !(row_orthogonality(vs, n, vt, ldvt)? <= room) { return false }
+            if us == 0 || vs == 0 { continue }
+            let r = [x for x in a]
+            for i in 0..k { dblas.dscal(n, s[i], mut vt[i * ldvt..i * ldvt + n], 1) }
+            blas.Blas.dgemm(.NoTrans, .NoTrans, m, n, k, 1.0, u, ldu, vt, ldvt, -1.0, mut r, n)?
+            if !(dlange(.One, m, n, r, n) <= room * size) { return false }
+        }
+    }
+    true
+}
+
+test "dgesvd matches gonum and decomposes the matrix for every job" {
+    provide { blas.Ref } { for t in singular_fixtures() { assert decomposes(t.m, t.n, t.a, t.s)? } }
+}
+
+test "dgesvd holds its residual across the block edges, tall and wide" {
+    provide { blas.Ref } {
+        for (m, n) in [(33u64, 33u64), (32, 32), (70, 40), (40, 70), (50, 3), (2, 2), (2, 9)] {
+            assert decomposes(m, n, random(m * n, m + n), [])?
+        }
+    }
+}
+
+test "dbdsqr keeps the relative accuracy of tiny singular values" {
+    // Turning a bidiagonal matrix end for end transposes it, so both must give the same values.
+    let sizes: [f64; 6] = [1.0, 1e-8, 1e-16, 1e-24, 1e-32, 1e-40]
+    let (d, up) = ([x for x in sizes], [sizes[5 - i] for i in 0..6])
+    let (e, back) = ([sizes[i] for i in 0..5], [sizes[4 - i] for i in 0..5])
+    let (none, also): ([f64; 0], [f64; 0]) = ([], [])
+    assert dbdsqr(6, mut d, mut e, 0, mut none, 1, 0, mut also, 1)
+    assert dbdsqr(6, mut up, mut back, 0, mut none, 1, 0, mut also, 1)
+    // The scaled rows have a tridiagonal Gram matrix, 2 on its diagonal but for the last 1, and 1 beside it. Its
+    // leading minors are 2, 3, 4, 5, 6 and 1, and the values are the square roots of their ratios.
+    let ratios: [f64; 6] = [2.0, 1.5, 4.0 / 3.0, 1.25, 1.2, 1.0 / 6.0]
+    let want = [sizes[i] * ratios[i].sqrt() for i in 0..6]
+    for i in 0..6 {
+        assert near(d[i], want[i], 1e-13)
+        assert near(up[i], want[i], 1e-13)
+    }
+}
+
+test "dbdsqr finds the values of a matrix of ones on a bidiagonal" {
+    let n: u64 = 12
+    let (d, e) = (Vec.filled(n, 1.0f64), Vec.filled(n - 1, 1.0f64))
+    let (none, also): ([f64; 0], [f64; 0]) = ([], [])
+    assert dbdsqr(n, mut d, mut e, 0, mut none, 1, 0, mut also, 1)
+    for i in 0..n {
+        let angle = (i + 1).to_f64() * std.f64.PI / (2.0 * n.to_f64() + 1.0)
+        assert near(d[i], 2.0 * angle.cos(), 1e-14)
+    }
+}
+
+test "dlasv2 and dlas2 agree with the matrix for every sign and size" {
+    for f in [-3.0f64, 0.0, 1.0, 1e-200] {
+        for g in [-2.0f64, 0.0, 1e-9, 1e20] {
+            for h in [-5.0f64, 0.0, 1.0, 3.0] {
+                let s = dlasv2(f, g, h)
+                let size = std.num.max(f.abs(), std.num.max(g.abs(), h.abs()))
+                // The rows of the left vectors times the matrix are the scaled rows of the right ones.
+                assert (s.csl * f - s.large * s.csr).abs() <= 1e-15 * 4.0 * size
+                assert (s.csl * g + s.snl * h - s.large * s.snr).abs() <= 1e-15 * 4.0 * size
+                assert (-s.snl * f + s.small * s.snr).abs() <= 1e-15 * 4.0 * size
+                assert (-s.snl * g + s.csl * h - s.small * s.csr).abs() <= 1e-15 * 4.0 * size
+                assert near(dlas2(f, g, h), s.small.abs(), 1e-14)
+            }
+        }
+    }
+}
+
+test "dgesvd is safe near the ends of the range and refuses NaN" {
+    let a = random(20, 5)
+    let want = Vec.filled(4, 0.0f64)
+    let (none, also): ([f64; 0], [f64; 0]) = ([], [])
+    assert dgesvd(.Omit, .Omit, 5, 4, a, 4, mut want, mut none, 1, mut also, 1)
+    for scale in [1e-300f64, 1e-200, 1e200, 1e300] {
+        let b = [x * scale for x in a]
+        let s = Vec.filled(4, 0.0f64)
+        assert dgesvd(.Omit, .Omit, 5, 4, b, 4, mut s, mut none, 1, mut also, 1)
+        for i in 0..4 { assert near(s[i] / scale, want[i], 1e-13) }
+    }
+    a[7] = std.f64.NAN
+    assert !dgesvd(.Omit, .Omit, 5, 4, a, 4, mut want, mut none, 1, mut also, 1)
+}
+
+test "dgesvd accepts a matrix with no rows or no columns" {
+    let empty: [f64; 0] = []
+    let (s, none): ([f64; 0], [f64; 0]) = ([], [])
+    let vt = Vec.filled(9, 0.0f64)
+    assert dgesvd(.Omit, .Full, 0, 3, empty, 3, mut s, mut none, 1, mut vt, 3)
+    assert close(vt, identity(3), 0.0)
+}

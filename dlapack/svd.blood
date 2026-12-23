@@ -1,0 +1,368 @@
+/// Singular value decomposition `A = U * S * V^T`.
+namespace dlapack
+
+priv const BIDIAGONAL_BLOCK: u64 = 32
+priv const SVD_SWEEPS: u64 = 6
+/// About `eps^(7/8)`, the relative accuracy LAPACK asks of each singular value.
+priv const SVD_TOLERANCE: f64 = 1.1e-14
+
+/// Which singular vectors to compute: none, one for each singular value, or a whole orthonormal basis.
+@derive(std.Eq, std.Show, Copy)
+pub enum SingularVectors { Omit, Thin, Full }
+
+/// Reduces the `m x n` matrix `a`, with `m >= n`, to upper bidiagonal form `Q^T * A * P`, with
+/// diagonal `d` and superdiagonal `e`. The reflectors that make up `Q` stay below the diagonal, as
+/// `dgeqrf` leaves them, and those of `P` to the right of the superdiagonal, one per row.
+///
+/// Does the work of gonum's `Dgebd2` and `Dlabrd` as well. Factor the transpose of a wide matrix.
+pub fn dgebrd(m: u64, n: u64, mut a: [f64], lda: u64, mut d: [f64], mut e: [f64], mut tauq: [f64], mut taup: [f64])
+    requires m >= n && dblas.fits_matrix(m, n, lda, a.len()) && d.len() == n && tauq.len() == n
+        && e.len() == reflectors(n) && taup.len() == reflectors(n) {
+    let len = a.len()
+    let start: u64 = 0
+    while start < n {
+        let (rows, cols) = (m - start, n - start)
+        let nb = smaller(BIDIAGONAL_BLOCK, cols)
+        let (rl, cl) = (rows * nb, cols * nb)
+        // The trailing matrix still owes the update A - V * Y^T - X * U^T, made at the end of the block.
+        let (v, x) = (Vec.filled(rl, 0.0f64), Vec.filled(rl, 0.0f64))
+        let (u, y) = (Vec.filled(cl, 0.0f64), Vec.filled(cl, 0.0f64))
+        for j in 0..nb {
+            let k = start + j
+            let (below, row) = (rows - j, j * nb)
+            let column = Vec.filled(below, 0.0f64)
+            dblas.dcopy(below, a[k * lda + k..len], lda, mut column, 1)
+            dblas.dgemv(.NoTrans, below, j, -1.0, v[row..rl], nb, y[row..row + j], 1, 1.0, mut column, 1)
+            dblas.dgemv(.NoTrans, below, j, -1.0, x[row..rl], nb, u[row..row + j], 1, 1.0, mut column, 1)
+            let (beta, t) = dlarfg(below, column[0], mut column[smaller(1, below - 1)..below], 1)
+            d[k] = beta
+            tauq[k] = t
+            column[0] = 1.0
+            dblas.dcopy(below, column, 1, mut a[k * lda + k..len], lda)
+            a[k * lda + k] = beta
+            dblas.dcopy(below, column, 1, mut v[row + j..rl], nb)
+            if k + 1 == n { break }
+
+            let right = cols - j - 1
+            let next = row + nb
+            let short = Vec.filled(j + 1, 0.0f64)
+            let left = Vec.filled(right, 0.0f64)
+            dblas.dgemv(.Trans, below, right, 1.0, a[k * lda + k + 1..len], lda, column, 1, 0.0, mut left, 1)
+            dblas.dgemv(.Trans, below, j, 1.0, v[row..rl], nb, column, 1, 0.0, mut short, 1)
+            dblas.dgemv(.NoTrans, right, j, -1.0, y[next..cl], nb, short, 1, 1.0, mut left, 1)
+            dblas.dgemv(.Trans, below, j, 1.0, x[row..rl], nb, column, 1, 0.0, mut short, 1)
+            dblas.dgemv(.NoTrans, right, j, -1.0, u[next..cl], nb, short, 1, 1.0, mut left, 1)
+            dblas.dscal(right, t, mut left, 1)
+            dblas.dcopy(right, left, 1, mut y[next + j..cl], nb)
+
+            let across = Vec.filled(right, 0.0f64)
+            dblas.dcopy(right, a[k * lda + k + 1..len], 1, mut across, 1)
+            dblas.dgemv(.NoTrans, right, j + 1, -1.0, y[next..cl], nb, v[row..row + j + 1], 1, 1.0, mut across, 1)
+            dblas.dgemv(.NoTrans, right, j, -1.0, u[next..cl], nb, x[row..row + j], 1, 1.0, mut across, 1)
+            let (gamma, s) = dlarfg(right, across[0], mut across[smaller(1, right - 1)..right], 1)
+            e[k] = gamma
+            taup[k] = s
+            across[0] = 1.0
+            dblas.dcopy(right, across, 1, mut a[k * lda + k + 1..len], 1)
+            a[k * lda + k + 1] = gamma
+            dblas.dcopy(right, across, 1, mut u[next + j..cl], nb)
+
+            let down = below - 1
+            let image = Vec.filled(down, 0.0f64)
+            dblas.dgemv(.NoTrans, down, right, 1.0, a[(k + 1) * lda + k + 1..len], lda, across, 1, 0.0, mut image, 1)
+            dblas.dgemv(.Trans, right, j + 1, 1.0, y[next..cl], nb, across, 1, 0.0, mut short, 1)
+            dblas.dgemv(.NoTrans, down, j + 1, -1.0, v[next..rl], nb, short, 1, 1.0, mut image, 1)
+            dblas.dgemv(.Trans, right, j, 1.0, u[next..cl], nb, across, 1, 0.0, mut short, 1)
+            dblas.dgemv(.NoTrans, down, j, -1.0, x[next..rl], nb, short, 1, 1.0, mut image, 1)
+            dblas.dscal(down, s, mut image, 1)
+            dblas.dcopy(down, image, 1, mut x[next + j..rl], nb)
+        }
+        let next = start + nb
+        if next < n {
+            let rest = nb * nb
+            dblas.dgemm(.NoTrans, .Trans, rows - nb, cols - nb, nb, -1.0, v[rest..rl], nb, y[rest..cl], nb, 1.0, mut a[next * lda + next..len], lda)
+            dblas.dgemm(.NoTrans, .Trans, rows - nb, cols - nb, nb, -1.0, x[rest..rl], nb, u[rest..cl], nb, 1.0, mut a[next * lda + next..len], lda)
+        }
+        start = next
+    }
+}
+
+/// The smaller singular value of `[f g; 0 h]`.
+pub fn dlas2(f: f64, g: f64, h: f64) -> f64 {
+    let (low, high) = (std.num.min(f.abs(), h.abs()), std.num.max(f.abs(), h.abs()))
+    let ga = g.abs()
+    if low == 0.0 { return 0.0 }
+    let (sum, gap) = (1.0 + low / high, (high - low) / high)
+    if ga < high {
+        let au = (ga / high) * (ga / high)
+        return low * (2.0 / ((sum * sum + au).sqrt() + (gap * gap + au).sqrt()))
+    }
+    let au = high / ga
+    if au == 0.0 { return low * high / ga }
+    let c = 1.0 / ((1.0 + (sum * au) * (sum * au)).sqrt() + (1.0 + (gap * au) * (gap * au)).sqrt())
+    2.0 * (low * c) * au
+}
+
+/// The singular values of `[f g; 0 h]`, signed, with its left and right singular vectors:
+/// `[csl snl; -snl csl] * [f g; 0 h] * [csr -snr; snr csr] = [large 0; 0 small]`.
+@derive(Copy)
+pub struct Triangle2 { pub small: f64, pub large: f64, pub csr: f64, pub snr: f64, pub csl: f64, pub snl: f64 }
+
+pub fn dlasv2(f: f64, g: f64, h: f64) -> Triangle2 {
+    let one: f64 = 1.0
+    let swapped = h.abs() > f.abs()
+    let (ft, ht) = if swapped { (h, f) } else { (f, h) }
+    let (fa, ha, ga) = (ft.abs(), ht.abs(), g.abs())
+    let (small, large) = (ha, fa)
+    let (cl, sl, cr, sr) = (1.0f64, 0.0f64, 1.0f64, 0.0f64)
+    let dominant = ga > fa
+    if dominant && fa / ga < EPS / 2.0 {
+        large = ga
+        small = if ha > 1.0 { fa / (ga / ha) } else { (fa / ga) * ha }
+        sl = ht / g
+        sr = 1.0
+        cr = ft / g
+    } else if ga != 0.0 {
+        let gap = fa - ha
+        let l = if gap == fa { 1.0 } else { gap / fa }
+        let m = g / ft
+        let t = 2.0 - l
+        let s = dlapy2(t, m)
+        let r = if l == 0.0 { m.abs() } else { dlapy2(l, m) }
+        let a = 0.5 * (s + r)
+        small = ha / a
+        large = fa * a
+        let tan = if m != 0.0 {
+            (m / (s + t) + m / (r + l)) * (1.0 + a)
+        } else if l == 0.0 {
+            (2.0f64).copysign(ft) * one.copysign(g)
+        } else {
+            g / gap.copysign(ft) + m / t
+        }
+        let norm = dlapy2(tan, 2.0)
+        cr = 2.0 / norm
+        sr = tan / norm
+        cl = (cr + sr * m) / a
+        sl = (ht / ft) * sr / a
+    }
+    let (csl, snl, csr, snr) = if swapped { (sr, cr, sl, cl) } else { (cl, sl, cr, sr) }
+    // The largest element of the triangle settles the signs.
+    let sign = if dominant {
+        one.copysign(snr) * one.copysign(csl) * one.copysign(g)
+    } else if swapped {
+        one.copysign(snr) * one.copysign(snl) * one.copysign(h)
+    } else {
+        one.copysign(csr) * one.copysign(csl) * one.copysign(f)
+    }
+    Triangle2 { small: small.copysign(sign * one.copysign(f) * one.copysign(h)), large: large.copysign(sign), csr, snr, csl, snl }
+}
+
+/// The `k`th index of `first..=last`, counted from its start going down and from its end going up.
+priv fn along(down: bool, first: u64, last: u64, k: u64) -> u64 { if down { first + k } else { last - k } }
+
+/// Finds the singular values of the upper bidiagonal matrix with diagonal `d` and superdiagonal `e`,
+/// each to high relative accuracy, and leaves them in `d` in descending order. The first `n` rows of
+/// `ut`, with `left` columns, are multiplied by the transposed left singular vectors, and those of
+/// `vt`, with `right` columns, by the transposed right ones. Returns false if the iteration did not
+/// converge.
+///
+/// Also finds singular values on their own, where gonum uses the `Dlasq1` family.
+pub fn dbdsqr(n: u64, mut d: [f64], mut e: [f64], left: u64, mut ut: [f64], ldut: u64, right: u64, mut vt: [f64], ldvt: u64) -> bool
+    requires d.len() == n && e.len() == reflectors(n)
+        && (left == 0 || dblas.fits_matrix(n, left, ldut, ut.len())) && (right == 0 || dblas.fits_matrix(n, right, ldvt, vt.len())) {
+    if n == 0 { return true }
+    let tol = SVD_TOLERANCE
+    let least = d[0].abs()
+    let mu = least
+    for i in 1..n {
+        if least == 0.0 { break }
+        mu = d[i].abs() * (mu / (mu + e[i - 1].abs()))
+        least = std.num.min(least, mu)
+    }
+    let limit = SVD_SWEEPS * n * n
+    let threshold = std.num.max(tol * (least / n.to_f64().sqrt()), limit.to_f64() * SAFE_MIN)
+
+    let steps: u64 = 0
+    let end = n
+    let down = true
+    let (old_first, old_end) = (n, 0u64)
+    while end > 1 {
+        if steps > limit { return false }
+        let last = end - 1
+        let first = last
+        let largest = d[last].abs()
+        while first > 0 && !(e[first - 1].abs() <= threshold) {
+            first -= 1
+            largest = worse(largest, worse(d[first].abs(), e[first].abs()))
+        }
+        if first > 0 { e[first - 1] = 0.0 }
+        if first == last {
+            end -= 1
+            continue
+        }
+        if first + 1 == last {
+            let s = dlasv2(d[first], e[first], d[last])
+            d[first] = s.large
+            d[last] = s.small
+            e[first] = 0.0
+            if right > 0 { dblas.drot_in(right, mut vt, first * ldvt, 1, last * ldvt, 1, s.csr, s.snr) }
+            if left > 0 { dblas.drot_in(left, mut ut, first * ldut, 1, last * ldut, 1, s.csl, s.snl) }
+            end -= 2
+            continue
+        }
+        // On a new block, chase from its larger end to its smaller.
+        if first >= old_end || last < old_first { down = d[first].abs() >= d[last].abs() }
+
+        let count = last - first
+        if e[along(down, first, last - 1, count - 1)].abs() <= tol * d[along(down, first, last, count)].abs() {
+            e[along(down, first, last - 1, count - 1)] = 0.0
+            continue
+        }
+        let bound = d[along(down, first, last, 0)].abs()
+        let smallest = bound
+        let split = for k in 0..count {
+            if e[along(down, first, last - 1, k)].abs() <= tol * bound {
+                e[along(down, first, last - 1, k)] = 0.0
+                break true
+            }
+            bound = d[along(down, first, last, k + 1)].abs() * (bound / (bound + e[along(down, first, last - 1, k)].abs()))
+            smallest = std.num.min(smallest, bound)
+        } else { false }
+        if split { continue }
+        old_first = first
+        old_end = end
+
+        // A shift that would spoil the relative accuracy of the smallest value is not worth having.
+        let head = d[along(down, first, last, 0)]
+        let shift: f64 = 0.0
+        if !(n.to_f64() * tol * (smallest / largest) <= std.num.max(EPS / 2.0, 0.01 * tol)) {
+            shift = dlas2(d[along(down, first, last, count - 1)], e[along(down, first, last - 1, count - 1)], d[along(down, first, last, count)])
+            if head != 0.0 && (shift / head) * (shift / head) < EPS / 2.0 { shift = 0.0 }
+        }
+        steps += count + 2
+
+        let (c, oc, os) = (1.0f64, 1.0f64, 0.0f64)
+        let (f, g) = (0.0f64, e[along(down, first, last - 1, 0)])
+        if shift != 0.0 { f = (head.abs() - shift) * ((1.0f64).copysign(head) + shift / head) }
+        for k in 0..count {
+            let (i, next, off) = (along(down, first, last, k), along(down, first, last, k + 1), along(down, first, last - 1, k))
+            let (one, two) = if shift == 0.0 {
+                let one = dlartg(d[i] * c, e[off])
+                if k > 0 { e[along(down, first, last - 1, k - 1)] = os * one.r }
+                let two = dlartg(oc * one.r, d[next] * one.sn)
+                d[i] = two.r
+                c = one.cs
+                oc = two.cs
+                os = two.sn
+                (one, two)
+            } else {
+                let one = dlartg(f, g)
+                if k > 0 { e[along(down, first, last - 1, k - 1)] = one.r }
+                f = one.cs * d[i] + one.sn * e[off]
+                e[off] = one.cs * e[off] - one.sn * d[i]
+                g = one.sn * d[next]
+                d[next] *= one.cs
+                let two = dlartg(f, g)
+                d[i] = two.r
+                f = two.cs * e[off] + two.sn * d[next]
+                d[next] = two.cs * d[next] - two.sn * e[off]
+                if k + 1 < count {
+                    g = two.sn * e[along(down, first, last - 1, k + 1)]
+                    e[along(down, first, last - 1, k + 1)] *= two.cs
+                }
+                (one, two)
+            }
+            // Going up, the matrix is in effect transposed, so the two sides change places.
+            let (r, l) = if down { (one, two) } else { (two, one) }
+            if right > 0 { dblas.drot_in(right, mut vt, i * ldvt, 1, next * ldvt, 1, r.cs, r.sn) }
+            if left > 0 { dblas.drot_in(left, mut ut, i * ldut, 1, next * ldut, 1, l.cs, l.sn) }
+        }
+        if shift == 0.0 {
+            let h = d[along(down, first, last, count)] * c
+            d[along(down, first, last, count)] = h * oc
+            f = h * os
+        }
+        e[along(down, first, last - 1, count - 1)] = if f.abs() <= threshold { 0.0 } else { f }
+    }
+
+    for i in 0..n {
+        if d[i] < 0.0 {
+            d[i] = -d[i]
+            if right > 0 { dblas.dscal(right, -1.0, mut vt[i * ldvt..i * ldvt + right], 1) }
+        }
+    }
+    for i in 0..n {
+        let top = i
+        for j in i + 1..n { if d[j] > d[top] { top = j } }
+        if top != i {
+            swap(mut d, i, top)
+            if right > 0 { dblas.dswap_in(right, mut vt, i * ldvt, 1, top * ldvt, 1) }
+            if left > 0 { dblas.dswap_in(left, mut ut, i * ldut, 1, top * ldut, 1) }
+        }
+    }
+    true
+}
+
+/// How many singular vectors of length `order` go with `k` singular values.
+pub fn SingularVectors.count(v: SingularVectors, order: u64, k: u64) -> u64 {
+    match v {
+        .Omit => 0
+        .Thin => k
+        .Full => order
+    }
+}
+
+/// Finds the singular values of the `m x n` matrix `a`, descending, in `s`, and as `left` and `right`
+/// ask, the left singular vectors as the columns of `u` and the right ones as the rows of `vt`. With
+/// `k` the smaller of `m` and `n`, `u` is `m x k` when thin and `m x m` when full, and `vt` is `k x n`
+/// or `n x n`. Leaves `a` alone, where gonum destroys it. Returns false if the iteration did not
+/// converge or the matrix holds NaN or infinity.
+pub fn dgesvd(
+    left: SingularVectors, right: SingularVectors, m: u64, n: u64, a: [f64], lda: u64, mut s: [f64],
+    mut u: [f64], ldu: u64, mut vt: [f64], ldvt: u64,
+) -> bool requires dblas.fits_matrix(m, n, lda, a.len()) && s.len() == smaller(m, n)
+    && (left is .Omit || dblas.fits_matrix(m, left.count(m, smaller(m, n)), ldu, u.len()))
+    && (right is .Omit || dblas.fits_matrix(right.count(n, smaller(m, n)), n, ldvt, vt.len())) {
+    let k = smaller(m, n)
+    let (us, vs) = (left.count(m, k), right.count(n, k))
+    let size = dlange(.MaxAbs, m, n, a, lda)
+    if !size.is_finite() { return false }
+    let low = SAFE_MIN.sqrt() / EPS
+    let target = if size > 0.0 && size < low { low } else if size > 1.0 / low { 1.0 / low } else { size }
+    let grow = if target == size { 1.0 } else { target / size }
+
+    // Work on whichever of A and A^T is tall. The sides change places with it.
+    let wide = m < n
+    let (rows, long, short) = if wide { (n, vs, us) } else { (m, us, vs) }
+    let ld = std.num.max(k, 1)
+    let b = Vec.filled(rows * k, 0.0f64)
+    for i in 0..m { for j in 0..n { b[if wide { j * k + i } else { i * k + j }] = grow * a[i * lda + j] } }
+    let (e, tauq, taup) = (Vec.filled(reflectors(k), 0.0f64), Vec.filled(k, 0.0f64), Vec.filled(reflectors(k), 0.0f64))
+    dgebrd(rows, k, mut b, ld, mut s, mut e, mut tauq, mut taup)
+
+    let qt = Vec.filled(long * rows, 0.0f64)
+    if long > 0 {
+        let q = Vec.filled(rows * long, 0.0f64)
+        dblas.dlacpy(rows, k, b, ld, mut q, long)
+        dorgqr(rows, long, k, mut q, long, tauq)
+        for i in 0..rows { for j in 0..long { qt[j * rows + i] = q[i * long + j] } }
+    }
+    let pt = Vec.filled(short * short, 0.0f64)
+    if short > 0 {
+        let p = Vec.filled(k * k, 0.0f64)
+        for i in 0..k { for j in i + 1..k { p[j * k + i] = b[i * k + j] } }
+        dorghr(k, 0, k, mut p, k, taup)
+        for i in 0..k { for j in 0..k { pt[j * k + i] = p[i * k + j] } }
+    }
+    let ok = dbdsqr(k, mut s, mut e, if long > 0 { rows } else { 0 }, mut qt, rows, short, mut pt, ld)
+    if target != size { dblas.dscal(k, size / target, mut s, 1) }
+
+    if wide {
+        for i in 0..us { for j in 0..us { u[i * ldu + j] = pt[j * k + i] } }
+        dblas.dlacpy(vs, n, qt, rows, mut vt, ldvt)
+    } else {
+        for i in 0..m { for j in 0..us { u[i * ldu + j] = qt[j * rows + i] } }
+        dblas.dlacpy(vs, vs, pt, ld, mut vt, ldvt)
+    }
+    ok
+}
