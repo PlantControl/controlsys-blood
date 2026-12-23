@@ -1,0 +1,153 @@
+namespace dblas
+
+/// Writes NaN over the strict triangle opposite `uplo`.
+fn hide(uplo: Uplo, n: u64, lda: u64, move a: Vec<f64>) -> Vec<f64> {
+    for i in 0..n {
+        for j in 0..n { if (uplo == .Upper && j < i) || (uplo == .Lower && j > i) { a[i * lda + j] = std.f64.NAN } }
+    }
+    a
+}
+
+/// Whole-number symmetric matrix.
+fn symmetric(n: u64, lda: u64, seed: u64) -> Vec<f64> {
+    let a = whole(n * lda, seed)
+    for i in 0..n { for j in 0..i { a[i * lda + j] = a[j * lda + i] } }
+    a
+}
+
+test "dot, ddot and dnrm2 are exact on whole numbers and safe at the extremes" {
+    for n in 0..=19u64 {
+        let x = whole(n * 2 + 1, 1)
+        let y = whole(n * 3 + 1, 2)
+        let plain: f64 = 0.0
+        let strided: f64 = 0.0
+        for i in 0..n {
+            plain += x[i] * y[i]
+            strided += x[i * 2] * y[i * 3]
+        }
+        assert dot(x[0..n], y[0..n]) == plain
+        assert ddot(n, x, 2, y, 3) == strided
+    }
+    assert dnrm2(2, [3.0, 4.0], 1) == 5.0
+    assert dnrm2(2, [3e300, 4e300], 1) == 5e300
+    assert (dnrm2(2, [3e-300, 4e-300], 1) / 5e-300 - 1.0).abs() < 1e-15
+    assert dnrm2(2, [std.f64.INFINITY, 1.0], 1) == std.f64.INFINITY
+    assert dnrm2(2, [1.0, std.f64.NAN], 1).is_nan()
+}
+
+test "dgemv equals a one-column product for both transposes and strides" {
+    provide { blas.Ref } {
+        for (m, n) in [(1u64, 1u64), (5, 3), (4, 9), (11, 10)] {
+            for trans in [blas.Transpose.NoTrans, blas.Transpose.Trans] {
+                let (rows, cols) = if trans is .NoTrans { (m, n) } else { (n, m) }
+                let a = whole(m * (n + 2), 1)
+                for (incx, incy) in [(1u64, 1u64), (2, 3)] {
+                    let x = whole(cols * incx, 2)
+                    let y = whole(rows * incy, 3)
+                    let want = y.clone()
+                    blas.Blas.dgemm(trans, .NoTrans, rows, 1, cols, 2.0, a, n + 2, x, incx, -1.0, mut want, incy)?
+                    dgemv(trans, m, n, 2.0, a, n + 2, x, incx, -1.0, mut y, incy)
+                    assert all_same(y, want)
+                }
+            }
+        }
+    }
+}
+
+test "dtrmm matches a full product for all 16 option sets without reading hidden entries" {
+    provide { blas.Ref } {
+        for side in [Side.Left, Side.Right] {
+            for uplo in [Uplo.Upper, Uplo.Lower] {
+                for trans in [blas.Transpose.NoTrans, blas.Transpose.Trans] {
+                    for diag in [Diag.NonUnit, Diag.Unit] {
+                        for m in [1u64, 2, 5, 9] {
+                            let n: u64 = 6
+                            let k = if side == .Left { m } else { n }
+                            let (lda, ldb) = (k + 2, n + 1)
+                            let full = spelled(diag, k, lda, triangle(uplo, diag, k, lda, 0.0))
+                            let b = whole(m * ldb, 4)
+                            let want = b.clone()
+                            if side == .Left {
+                                blas.Blas.dgemm(trans, .NoTrans, m, n, m, 3.0, full, lda, b, ldb, 0.0, mut want, ldb)?
+                            } else {
+                                blas.Blas.dgemm(.NoTrans, trans, m, n, n, 3.0, b, ldb, full, lda, 0.0, mut want, ldb)?
+                            }
+                            dtrmm(side, uplo, trans, diag, m, n, 3.0, triangle(uplo, diag, k, lda, std.f64.NAN), lda, mut b, ldb)
+                            assert all_same(b, want)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "dtrmv agrees with dtrmm on a strided vector" {
+    for uplo in [Uplo.Upper, Uplo.Lower] {
+        for trans in [blas.Transpose.NoTrans, blas.Transpose.Trans] {
+            for diag in [Diag.NonUnit, Diag.Unit] {
+                let a = triangle(uplo, diag, 7, 8, std.f64.NAN)
+                let x = whole(7 * 3, 5)
+                let want = x.clone()
+                dtrmm(.Left, uplo, trans, diag, 7, 1, 1.0, a, 8, mut want, 3)
+                dtrmv(uplo, trans, diag, 7, a, 8, mut x, 3)
+                assert all_same(x, want)
+            }
+        }
+    }
+}
+
+test "dsyrk and dsyr2k update one triangle exactly across block edges" {
+    provide { blas.Ref } {
+        for n in [1u64, 5, 31, 32, 33, 70] {
+            for k in [0u64, 1, 7] {
+                for uplo in [Uplo.Upper, Uplo.Lower] {
+                    for trans in [blas.Transpose.NoTrans, blas.Transpose.Trans] {
+                        let other: blas.Transpose = if trans is .NoTrans { .Trans } else { .NoTrans }
+                        let (rows, cols) = if trans is .NoTrans { (n, k) } else { (k, n) }
+                        let (ld, ldc) = (cols + 1, n + 2)
+                        let a = whole(rows * ld, 1)
+                        let b = whole(rows * ld, 2)
+                        let start = symmetric(n, ldc, 3)
+                        let want = start.clone()
+                        blas.Blas.dgemm(trans, other, n, n, k, 2.0, a, ld, a, ld, -3.0, mut want, ldc)?
+                        let c = hide(uplo, n, ldc, start.clone())
+                        dsyrk(uplo, trans, n, k, 2.0, a, ld, -3.0, mut c, ldc)
+                        assert all_same(c, hide(uplo, n, ldc, move want))
+
+                        let want = start.clone()
+                        blas.Blas.dgemm(trans, other, n, n, k, 2.0, a, ld, b, ld, -3.0, mut want, ldc)?
+                        blas.Blas.dgemm(trans, other, n, n, k, 2.0, b, ld, a, ld, 1.0, mut want, ldc)?
+                        let c = hide(uplo, n, ldc, move start)
+                        dsyr2k(uplo, trans, n, k, 2.0, a, ld, b, ld, -3.0, mut c, ldc)
+                        assert all_same(c, hide(uplo, n, ldc, move want))
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "dsymv and dsyr2 match their full-matrix forms" {
+    provide { blas.Ref } {
+        for n in [1u64, 2, 6, 9] {
+            for uplo in [Uplo.Upper, Uplo.Lower] {
+                let lda = n + 1
+                let full = symmetric(n, lda, 1)
+                let x = whole(n * 2, 2)
+                let y = whole(n * 3, 3)
+                let want = y.clone()
+                blas.Blas.dgemm(.NoTrans, .NoTrans, n, 1, n, 2.0, full, lda, x, 2, -1.0, mut want, 3)?
+                dsymv(uplo, n, 2.0, hide(uplo, n, lda, full.clone()), lda, x, 2, -1.0, mut y, 3)
+                assert all_same(y, want)
+
+                let want = full.clone()
+                blas.Blas.dgemm(.NoTrans, .Trans, n, n, 1, 2.0, x, 2, y, 3, 1.0, mut want, lda)?
+                blas.Blas.dgemm(.NoTrans, .Trans, n, n, 1, 2.0, y, 3, x, 2, 1.0, mut want, lda)?
+                let got = hide(uplo, n, lda, move full)
+                dsyr2(uplo, n, 2.0, x, 2, y, 3, mut got, lda)
+                assert all_same(got, hide(uplo, n, lda, move want))
+            }
+        }
+    }
+}

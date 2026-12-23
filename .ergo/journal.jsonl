@@ -41,3 +41,8 @@
 {"version":1,"task_id":"TH4AZP","kind":"done","at":"2026-12-23T07:05:52.837711Z","agent":"claude-opus-5-6@macbook","text":"dtrsm/dtrsv: all 16 option sets exact with NaN in unread entries."}
 {"version":1,"task_id":"HXPERD","kind":"done","at":"2026-12-23T07:05:52.86408Z","agent":"claude-opus-5-6@macbook","text":"oracle/ writes LU fixtures from gonum v0.20.27; regenerating gives identical bytes."}
 {"version":1,"task_id":"HZYWRP","kind":"done","at":"2026-12-23T07:05:52.890878Z","agent":"claude-opus-5-6@macbook","text":"dlaswp, dgetf2, dgetrf, dgetrs match gonum; residuals within bound across the block size; 6 planted bugs caught. gonum v0.20.27 Dgetf2 returns Inf/NaN for pivots below 2.2e-308 (loop ignores its index); fixed in the port."}
+{"version":1,"task_id":"F6P5LN","kind":"claim","at":"2026-12-23T07:11:57.27042Z","agent":"claude-opus-5-6@macbook"}
+{"version":1,"task_id":"YDNBOS","kind":"claim","at":"2026-12-23T07:11:57.291656Z","agent":"claude-opus-5-6@macbook"}
+{"version":1,"task_id":"EWCT6Q","kind":"claim","at":"2026-12-23T07:11:57.319073Z","agent":"claude-opus-5-6@macbook"}
+{"version":1,"task_id":"F6P5LN","kind":"done","at":"2026-12-23T07:13:01.732699Z","agent":"claude-opus-5-6@macbook","text":"dtrmm (16 option sets), dtrmv, dsyrk exact against blas.Ref, NaN in hidden triangles, sizes either side of the block. Also dot, ddot, dnrm2, dgemv."}
+{"version":1,"task_id":"YDNBOS","kind":"done","at":"2026-12-23T07:13:01.764714Z","agent":"claude-opus-5-6@macbook","text":"dsymv, dsyr2, dsyr2k exact against full-matrix dgemm, hidden triangle neither read nor written."}

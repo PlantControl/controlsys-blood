@@ -94,3 +94,8 @@
 {"type":"snapshot_dependency","from_id":"TH4AZP","to_id":"3KRWUA"}
 {"type":"snapshot_dependency","from_id":"YDNBOS","to_id":"3KRWUA"}
 {"type":"snapshot_dependency","from_id":"ZFDMNW","to_id":"A5T2UJ"}
+{"type":"transaction","version":1,"events":[{"type":"claim","ts":"2026-12-23T07:11:57.27042Z","data":{"id":"F6P5LN","agent_id":"claude-opus-5-6@macbook","ts":"2026-12-23T07:11:57.27042Z"}},{"type":"state","ts":"2026-12-23T07:11:57.27042Z","data":{"id":"F6P5LN","state":"doing","ts":"2026-12-23T07:11:57.27042Z"}}]}
+{"type":"transaction","version":1,"events":[{"type":"claim","ts":"2026-12-23T07:11:57.291656Z","data":{"id":"YDNBOS","agent_id":"claude-opus-5-6@macbook","ts":"2026-12-23T07:11:57.291656Z"}},{"type":"state","ts":"2026-12-23T07:11:57.291656Z","data":{"id":"YDNBOS","state":"doing","ts":"2026-12-23T07:11:57.291656Z"}}]}
+{"type":"transaction","version":1,"events":[{"type":"claim","ts":"2026-12-23T07:11:57.319073Z","data":{"id":"EWCT6Q","agent_id":"claude-opus-5-6@macbook","ts":"2026-12-23T07:11:57.319073Z"}},{"type":"state","ts":"2026-12-23T07:11:57.319073Z","data":{"id":"EWCT6Q","state":"doing","ts":"2026-12-23T07:11:57.319073Z"}}]}
+{"type":"transaction","version":1,"events":[{"type":"unclaim","ts":"2026-12-23T07:13:01.732699Z","data":{"id":"F6P5LN","ts":"2026-12-23T07:13:01.732699Z"}},{"type":"state","ts":"2026-12-23T07:13:01.732699Z","data":{"id":"F6P5LN","state":"done","ts":"2026-12-23T07:13:01.732699Z"}}]}
+{"type":"transaction","version":1,"events":[{"type":"unclaim","ts":"2026-12-23T07:13:01.764714Z","data":{"id":"YDNBOS","ts":"2026-12-23T07:13:01.764714Z"}},{"type":"state","ts":"2026-12-23T07:13:01.764714Z","data":{"id":"YDNBOS","state":"done","ts":"2026-12-23T07:13:01.764714Z"}}]}

@@ -1,0 +1,118 @@
+/// Dot products, norms, and matrix-vector routines.
+namespace dblas
+
+/// Dot product of two slices.
+@inline @overflow(wrap)
+pub fn dot(x: [f64], y: [f64]) -> f64 requires x.len() == y.len() {
+    let n = x.len()
+    let s0 = std.simd.f64x4.splat(0.0)
+    let s1 = std.simd.f64x4.splat(0.0)
+    let i: u64 = 0
+    while i + 8 <= n {
+        s0 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(x, i), std.simd.f64x4.load_slice(y, i), s0)
+        s1 = std.simd.f64x4.fma(std.simd.f64x4.load_slice(x, i + 4), std.simd.f64x4.load_slice(y, i + 4), s1)
+        i += 8
+    }
+    let sum = std.simd.f64x4.reduce_add(s0 + s1)
+    while i < n {
+        sum = x[i].fma(y[i], sum)
+        i += 1
+    }
+    sum
+}
+
+/// Strided dot product.
+pub fn ddot(n: u64, x: [f64], incx: u64, y: [f64], incy: u64) -> f64
+    requires fits(n, 0, incx, x.len()) && fits(n, 0, incy, y.len()) {
+    if incx == 1 && incy == 1 { return dot(x[0..n], y[0..n]) }
+    let sum: f64 = 0.0
+    for i in 0..n { sum += x[i * incx] * y[i * incy] }
+    sum
+}
+
+/// Euclidean norm, rescaled when the plain sum of squares would overflow or lose tiny values.
+pub fn dnrm2(n: u64, x: [f64], incx: u64) -> f64 requires fits(n, 0, incx, x.len()) {
+    if n == 0 { return 0.0 }
+    let sum = ddot(n, x, incx, x, incx)
+    if sum.is_nan() || (sum > 1e-280 && sum < std.f64.INFINITY) { return sum.sqrt() }
+    let top = x[idamax(n, x, incx) * incx].abs()
+    if top == 0.0 || top == std.f64.INFINITY { return top }
+    let scaled: f64 = 0.0
+    for i in 0..n {
+        let v = x[i * incx] / top
+        scaled += v * v
+    }
+    top * scaled.sqrt()
+}
+
+fn scale_vector(n: u64, beta: f64, mut y: [f64], incy: u64) {
+    if beta == 0.0 {
+        for i in 0..n { y[i * incy] = 0.0 }
+    } else if beta != 1.0 {
+        dscal(n, beta, mut y, incy)
+    }
+}
+
+/// `y := alpha * op(a) * x + beta * y` for an `m x n` matrix `a`.
+pub fn dgemv(
+    trans: blas.Transpose, m: u64, n: u64, alpha: f64, a: [f64], lda: u64,
+    x: [f64], incx: u64, beta: f64, mut y: [f64], incy: u64,
+) requires fits_matrix(m, n, lda, a.len())
+    && fits(if trans is .NoTrans { n } else { m }, 0, incx, x.len())
+    && fits(if trans is .NoTrans { m } else { n }, 0, incy, y.len()) {
+    scale_vector(if trans is .NoTrans { m } else { n }, beta, mut y, incy)
+    if alpha == 0.0 || m == 0 || n == 0 { return }
+    for i in 0..m {
+        let row = a[i * lda..i * lda + n]
+        if trans is .NoTrans {
+            y[i * incy] += alpha * ddot(n, row, 1, x, incx)
+        } else if incy == 1 {
+            axpy(alpha * x[i * incx], row, mut y[0..n])
+        } else {
+            let t = alpha * x[i * incx]
+            for j in 0..n { y[j * incy] += t * row[j] }
+        }
+    }
+}
+
+/// `x := op(a) * x` for a triangular `a`.
+pub fn dtrmv(uplo: Uplo, trans: blas.Transpose, diag: Diag, n: u64, a: [f64], lda: u64, mut x: [f64], incx: u64)
+    requires fits_matrix(n, n, lda, a.len()) && fits(n, 0, incx, x.len()) {
+    let t = view(trans, a, lda)
+    let upper = (uplo == .Upper) == (trans is .NoTrans)
+    for step in 0..n {
+        let i = if upper { step } else { n - 1 - step }
+        let (lo, hi) = if upper { (i + 1, n) } else { (0u64, i) }
+        let sum = if diag == .Unit { x[i * incx] } else { t.data[i * (lda + 1)] * x[i * incx] }
+        for k in lo..hi { sum += t.data[i * t.row + k * t.col] * x[k * incx] }
+        x[i * incx] = sum
+    }
+}
+
+/// `y := alpha * a * x + beta * y` for a symmetric `a` stored in one triangle.
+pub fn dsymv(uplo: Uplo, n: u64, alpha: f64, a: [f64], lda: u64, x: [f64], incx: u64, beta: f64, mut y: [f64], incy: u64)
+    requires fits_matrix(n, n, lda, a.len()) && fits(n, 0, incx, x.len()) && fits(n, 0, incy, y.len()) {
+    scale_vector(n, beta, mut y, incy)
+    if alpha == 0.0 { return }
+    for i in 0..n {
+        let (lo, hi) = if uplo == .Upper { (i + 1, n) } else { (0u64, i) }
+        let t = alpha * x[i * incx]
+        let sum: f64 = 0.0
+        for j in lo..hi {
+            sum += a[i * lda + j] * x[j * incx]
+            y[j * incy] += t * a[i * lda + j]
+        }
+        y[i * incy] += t * a[i * lda + i] + alpha * sum
+    }
+}
+
+/// `a += alpha * (x * y^T + y * x^T)` in one triangle of a symmetric `a`.
+pub fn dsyr2(uplo: Uplo, n: u64, alpha: f64, x: [f64], incx: u64, y: [f64], incy: u64, mut a: [f64], lda: u64)
+    requires fits_matrix(n, n, lda, a.len()) && fits(n, 0, incx, x.len()) && fits(n, 0, incy, y.len()) {
+    if alpha == 0.0 { return }
+    for i in 0..n {
+        let (lo, hi) = if uplo == .Upper { (i, n) } else { (0u64, i + 1) }
+        let (xi, yi) = (alpha * x[i * incx], alpha * y[i * incy])
+        for j in lo..hi { a[i * lda + j] += xi * y[j * incy] + yi * x[j * incx] }
+    }
+}

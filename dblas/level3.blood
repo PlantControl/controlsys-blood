@@ -1,0 +1,108 @@
+/// Triangular products and symmetric rank updates.
+namespace dblas
+
+const SYRK_BLOCK: u64 = 32
+
+/// `b := alpha * op(a) * b` (`Left`) or `b := alpha * b * op(a)` (`Right`) for a triangular `a`.
+/// The other triangle of `a` is not read, nor its diagonal for `Unit`.
+pub fn dtrmm(
+    side: Side, uplo: Uplo, trans: blas.Transpose, diag: Diag, m: u64, n: u64,
+    alpha: f64, a: [f64], lda: u64, mut b: [f64], ldb: u64,
+) requires fits_matrix(m, n, ldb, b.len())
+    && fits_matrix(if side == .Left { m } else { n }, if side == .Left { m } else { n }, lda, a.len()) {
+    if m == 0 || n == 0 { return }
+    scale_rows(m, n, alpha, mut b, ldb)
+    if alpha == 0.0 { return }
+    let t = view(trans, a, lda)
+    let upper = (uplo == .Upper) == (trans is .NoTrans)
+    if side == .Right {
+        for i in 0..m { multiply_row(t, upper, diag, mut b[i * ldb..i * ldb + n]) }
+        return
+    }
+    for step in 0..m {
+        let i = if upper { step } else { m - 1 - step }
+        let (lo, hi) = if upper { (i + 1, m) } else { (0u64, i) }
+        if diag == .NonUnit { dscal(n, t.data[i * (lda + 1)], mut b[i * ldb..i * ldb + n], 1) }
+        for k in lo..hi { daxpy_in(n, t.data[i * t.row + k * t.col], mut b, k * ldb, 1, i * ldb, 1) }
+    }
+}
+
+/// `x := x * op(a)` for one row, using whichever of `a`'s rows are contiguous.
+fn multiply_row(t: View, upper: bool, diag: Diag, mut x: [f64]) {
+    let n = x.len()
+    let ld = t.row + t.col
+    for step in 0..n {
+        let k = if upper { n - 1 - step } else { step }
+        let v = x[k]
+        if t.col == 1 {
+            let (lo, hi) = if upper { (k + 1, n) } else { (0u64, k) }
+            if diag == .NonUnit { x[k] = v * t.data[k * ld] }
+            axpy(v, t.data[k * t.row + lo..k * t.row + hi], mut x[lo..hi])
+        } else {
+            let (lo, hi) = if upper { (0u64, k) } else { (k + 1, n) }
+            let own = if diag == .NonUnit { v * t.data[k * ld] } else { v }
+            x[k] = own + dot(x[lo..hi], t.data[k * t.col + lo..k * t.col + hi])
+        }
+    }
+}
+
+/// `c := alpha * a * a^T + beta * c`, or with `a^T * a` for `Trans`, in one triangle of the
+/// `n x n` matrix `c`; `k` is the other dimension of `a`.
+pub fn dsyrk(uplo: Uplo, trans: blas.Transpose, n: u64, k: u64, alpha: f64, a: [f64], lda: u64, beta: f64, mut c: [f64], ldc: u64)
+    requires fits_matrix(n, n, ldc, c.len())
+        && fits_matrix(if trans is .NoTrans { n } else { k }, if trans is .NoTrans { k } else { n }, lda, a.len()) {
+    scale_triangle(uplo, n, beta, mut c, ldc)
+    if n == 0 || k == 0 || alpha == 0.0 { return }
+    add_product(uplo, trans, n, k, alpha, a, lda, a, lda, mut c, ldc)
+}
+
+/// `c := alpha * (a * b^T + b * a^T) + beta * c`, or with `a^T * b + b^T * a` for `Trans`, in one
+/// triangle of the `n x n` matrix `c`.
+pub fn dsyr2k(
+    uplo: Uplo, trans: blas.Transpose, n: u64, k: u64, alpha: f64, a: [f64], lda: u64,
+    b: [f64], ldb: u64, beta: f64, mut c: [f64], ldc: u64,
+) requires fits_matrix(n, n, ldc, c.len())
+    && fits_matrix(if trans is .NoTrans { n } else { k }, if trans is .NoTrans { k } else { n }, lda, a.len())
+    && fits_matrix(if trans is .NoTrans { n } else { k }, if trans is .NoTrans { k } else { n }, ldb, b.len()) {
+    scale_triangle(uplo, n, beta, mut c, ldc)
+    if n == 0 || k == 0 || alpha == 0.0 { return }
+    add_product(uplo, trans, n, k, alpha, a, lda, b, ldb, mut c, ldc)
+    add_product(uplo, trans, n, k, alpha, b, ldb, a, lda, mut c, ldc)
+}
+
+fn scale_triangle(uplo: Uplo, n: u64, beta: f64, mut c: [f64], ldc: u64) {
+    if beta == 1.0 { return }
+    for i in 0..n {
+        let (lo, hi) = if uplo == .Upper { (i, n) } else { (0u64, i + 1) }
+        scale_row(beta, mut c[i * ldc + lo..i * ldc + hi])
+    }
+}
+
+/// Adds `alpha * op(a) * op(b)^T` to one triangle: whole blocks go straight to `dgemm`, and
+/// diagonal blocks through a small square so the other triangle is never written.
+fn add_product(
+    uplo: Uplo, trans: blas.Transpose, n: u64, k: u64, alpha: f64, a: [f64], lda: u64,
+    b: [f64], ldb: u64, mut c: [f64], ldc: u64,
+) {
+    let other: blas.Transpose = if trans is .NoTrans { .Trans } else { .NoTrans }
+    let (step_a, step_b) = if trans is .NoTrans { (lda, ldb) } else { (1u64, 1u64) }
+    let len = c.len()
+    let square: [f64; 1024] = [0.0; 1024]
+    let i: u64 = 0
+    while i < n {
+        let nb = std.num.min(SYRK_BLOCK, n - i)
+        let row = a[i * step_a..a.len()]
+        dgemm(trans, other, nb, nb, k, alpha, row, lda, b[i * step_b..b.len()], ldb, 0.0, mut square, SYRK_BLOCK)
+        for r in 0..nb {
+            let (lo, hi) = if uplo == .Upper { (r, nb) } else { (0u64, r + 1) }
+            for q in lo..hi { c[(i + r) * ldc + i + q] += square[r * SYRK_BLOCK + q] }
+        }
+        let next = i + nb
+        if uplo == .Upper && next < n {
+            dgemm(trans, other, nb, n - next, k, alpha, row, lda, b[next * step_b..b.len()], ldb, 1.0, mut c[i * ldc + next..len], ldc)
+        } else if uplo == .Lower && i > 0 {
+            dgemm(trans, other, nb, i, k, alpha, row, lda, b, ldb, 1.0, mut c[i * ldc..len], ldc)
+        }
+        i = next
+    }
+}
