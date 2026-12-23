@@ -1,0 +1,111 @@
+namespace controlsys
+
+/// Improper or not, with every kind of delay or none, and a singular `E`.
+priv fn part_of(dt: f64, late: bool, improper: bool, seed: f64) -> Descriptor fails { Error } {
+    let s = if late { all_delayed(dt)? } else { explicit(dt)? }
+    s.d = s.d.add(0.3, noise(2, 2, seed))
+    let g = tangled_with_delays_or_not(s, noise(2, 2, seed + 1.0), if improper { noise(2, 2, seed + 2.0) } else { Matrix.zeros(2, 2) })?
+    // Equations in other units, so that no two parts have the same E.
+    g.e = g.e.scale(seed)
+    g.model.a = g.model.a.scale(seed)
+    g.model.b = g.model.b.scale(seed)
+    g.model.internal.b = g.model.internal.b.scale(seed)
+    g
+}
+
+priv fn tangled_with_delays_or_not(s: System, b: Matrix, c: Matrix) -> Descriptor fails { Error } {
+    if s.has_delay() { tangled_with_delays(s, rate_chain(2), b, c)? } else { tangled(s, rate_chain(2), b, c)? }
+}
+
+test "descriptor models answer together as their responses say, with and without delays" {
+    let omega = [0.2f64, 0.9, 2.3, 7.0]
+    for dt in [0.0f64, 0.1] {
+        for late in [(false, false), (true, false), (false, true), (true, true)] {
+            let (g, h) = (part_of(dt, late.0, true, 4.0)?, part_of(dt, late.1, true, 9.0)?)
+            let (a, b) = (g.frequency_response(omega)?, h.frequency_response(omega)?)
+            assert gap(series_descriptors(g, h)?, series_responses(a, b)?)? <= 1e-9
+            assert gap(parallel_descriptors(g, h)?, parallel_responses(a, b)?)? <= 1e-9
+            for sign in [Sign.Negative, Sign.Positive] {
+                assert gap(feedback_descriptors(g, h, sign)?, feedback_responses(a, b, sign)?)? <= 1e-9
+            }
+        }
+    }
+}
+
+test "explicit models connect alike in either form" {
+    let (s, t) = (known("p", 1.0)?, known("k", 1.0)?)
+    s.set_path_delay(matrix(2, 2, [0.0, 0.3, 0.1, 0.0]))?
+    t.set_input_delay([0.2, 0.0])?
+    let (g, h) = (s.descriptor(), t.descriptor())
+    assert series_descriptors(g, h)?.system()? == series(s, t)?
+    assert parallel_descriptors(g, h)?.system()? == parallel(s, t)?
+    assert feedback_descriptors(g, h, .Negative)?.system()? == feedback(s, t, .Negative)?
+    assert append_descriptors([g, h])?.system()? == append([s, t])?
+}
+
+test "an unfiltered derivative closes a loop around a double integrator" {
+    let k = Pid { p: 4.0, i: 0.0, d: 3.0 }.descriptor()?
+    let plant = series(integrator()?, integrator()?)?.descriptor()
+    let whole = feedback_descriptors(series_descriptors(k, plant)?, System.gain(matrix_of(1.0), 0.0)?.descriptor(), .Negative)?
+    let f = whole.system()?.transfer_function()?
+    // (3 s + 4) / (s^2 + 3 s + 4)
+    let w = TransferFunction.single([3.0, 4.0], [1.0, 3.0, 4.0], 0.0)?
+    let omega = [0.1f64, 1.0, 10.0]
+    assert off(flat(f.frequency_response(omega)?.values), flat(w.frequency_response(omega)?.values).data) <= 1e-13
+    assert worst_match(whole.poles()?, w.zpk()?.channel(0, 0).poles, 1.0) <= 1e-12
+}
+
+test "a loop that only the direct paths make algebraic is closed" {
+    // G = s - 1 around 1 gives (s - 1) / s, though the 1 and the -1 cancel.
+    let g = TransferFunction.single([1.0], [1.0], 0.0)?.descriptor()?
+    let rate = scalar(0.0, 1.0, 1.0, 0.0, 0.0)?.inverse()?
+    let plant = parallel_descriptors(rate, System.gain(matrix_of(-1.0), 0.0)?.descriptor())?
+    let one = System.gain(matrix_of(1.0), 0.0)?.descriptor()
+    let want = TransferFunction.single([1.0, -1.0], [1.0, 0.0], 0.0)?.frequency_response([0.3, 2.0])?
+    let whole = feedback_descriptors(plant, one, .Negative)?
+    assert gap(whole, want)? <= 1e-14
+    assert gap(plant.interconnect(matrix_of(-1.0), [0], [0])?, want)? <= 1e-14
+    let late = one.clone()
+    late.set_input_delay([0.5])?
+    let turned = feedback_responses(plant.frequency_response([0.3, 2.0])?, late.frequency_response([0.3, 2.0])?, .Negative)?
+    assert gap(feedback_descriptors(plant, late, .Negative)?, turned)? <= 1e-14
+    // -1 around 1 leaves nothing to settle the signals.
+    let minus = System.gain(matrix_of(-1.0), 0.0)?.descriptor()
+    assert (try { let _ = feedback_descriptors(minus, g, .Negative)?; false } catch { e => e == Error.AlgebraicLoop })
+    assert (try { let _ = minus.interconnect(matrix_of(-1.0), [0], [0])?; false } catch { e => e == Error.AlgebraicLoop })
+}
+
+test "direct paths next to a delay inside are kept when inputs become unknowns" {
+    let g = part_of(0.0, true, true, 4.0)?
+    let same = without_direct(g)
+    assert same.states() == g.states() + 2 && total(same.model.d) == 0.0 && total(same.model.internal.left) == 0.0
+    assert gap(same, g.frequency_response([0.2, 2.3])?)? <= 1e-10
+}
+
+test "descriptor models join by the names of their signals" {
+    let (g, h) = (part_of(0.0, true, true, 4.0)?, part_of(0.0, false, true, 9.0)?)
+    g.set_input_names(["u1", "u2"])?
+    g.set_output_names(["y1", "y2"])?
+    h.set_input_names(["e1", "e2"])?
+    h.set_output_names(["v1", "v2"])?
+    let links = [Link { from: "y1", to: "e1" }, Link { from: "y2", to: "e2" }, Link { from: "v1", to: "u1" }, Link { from: "v2", to: "u2" }]
+    let whole = connect_descriptors([g.clone(), h.clone()], links, ["u1", "u2"], ["y1", "y2"])?
+    assert whole.input_names() == ["u1", "u2"] && whole.output_names() == ["y1", "y2"]
+    let omega = [0.2f64, 2.3]
+    assert gap(whole, feedback_responses(g.frequency_response(omega)?, h.frequency_response(omega)?, .Positive)?)? <= 1e-9
+}
+
+test "descriptor models of other sizes or sample times are not joined" {
+    let (g, one) = (part_of(0.0, false, true, 4.0)?, System.gain(matrix_of(1.0), 0.0)?.descriptor())
+    assert (try { let _ = series_descriptors(g, one)?; false } catch { e => e == Error.DimensionMismatch })
+    assert (try { let _ = feedback_descriptors(g, one, .Negative)?; false } catch { e => e == Error.DimensionMismatch })
+    assert (try { let _ = parallel_descriptors(g, part_of(0.1, false, true, 4.0)?)?; false } catch { e => e == Error.DomainMismatch })
+}
+
+test "units far apart do not pass for an algebraic loop" {
+    // 1e9 / (s + 1e9) and 1 / (s + 1e-9), with states in units of 1e-12 and 1e12.
+    let s = System.of(matrix(2, 2, [-1e9, 0.0, 1e24, -1e-9]), matrix(2, 1, [1e-3, 0.0]), matrix(1, 2, [0.0, 1e-12]), matrix_of(0.0), 0.0)?
+    let one = System.gain(matrix_of(1.0), 0.0)?
+    let whole = feedback_descriptors(s.descriptor(), one.descriptor(), .Negative)?
+    assert gap(whole, feedback(s, one, .Negative)?.frequency_response([1e-3, 1.0, 1e8])?)? <= 1e-12
+}

@@ -1,0 +1,111 @@
+/// Connections of models with a matrix before their derivative, which need no explicit form.
+namespace controlsys
+
+/// `series` for descriptor models. Either may be improper.
+pub fn series_descriptors(first: Descriptor, second: Descriptor) -> Descriptor fails { Error } {
+    let model = series(first.model, second.model)?
+    Descriptor { e: both_e(first, second, model)?, model }
+}
+
+/// `parallel` for descriptor models. Either may be improper.
+pub fn parallel_descriptors(s: Descriptor, t: Descriptor) -> Descriptor fails { Error } {
+    let model = parallel(s.model, t.model)?
+    Descriptor { e: both_e(s, t, model)?, model }
+}
+
+/// `feedback` for descriptor models. Either may be improper. Where the direct paths alone would make an algebraic loop, the
+/// plant's inputs become unknowns after its states. Fails with `AlgebraicLoop` if the equations still settle nothing, which
+/// is not checked for models with delays inside: their response then fails.
+pub fn feedback_descriptors(plant: Descriptor, controller: Descriptor, sign: Sign) -> Descriptor fails { Error } {
+    let out = try { looped_back(plant, controller, sign)? } catch {
+        Error.AlgebraicLoop => looped_back(without_direct(plant), controller, sign)?,
+        e => fail e,
+    }
+    check_settled(out)?
+    out
+}
+
+priv fn looped_back(plant: Descriptor, controller: Descriptor, sign: Sign) -> Descriptor fails { Error } {
+    let model = feedback(plant.model, controller.model, sign)?
+    Descriptor { e: both_e(plant, controller, model)?, model }
+}
+
+/// `append` for descriptor models.
+pub fn append_descriptors(models: [Descriptor]) -> Descriptor fails { Error } {
+    let e = Matrix.zeros(0, 0)
+    for g in models { e = diagonal(e, g.e) }
+    let parts: Vec<System> = [g.model.clone() for g in models]
+    let model = append(parts)?
+    Descriptor { e, model }
+}
+
+/// `System.interconnect` for a descriptor model. Algebraic loops are treated as in `feedback_descriptors`.
+pub fn Descriptor.interconnect(g: Descriptor, links: Matrix, inputs: [u64], outputs: [u64]) -> Descriptor fails { Error } {
+    let out = try { linked(g, links, inputs, outputs)? } catch {
+        Error.AlgebraicLoop => linked(without_direct(g), links, inputs, outputs)?,
+        e => fail e,
+    }
+    check_settled(out)?
+    out
+}
+
+priv fn linked(g: Descriptor, links: Matrix, inputs: [u64], outputs: [u64]) -> Descriptor fails { Error } {
+    let model = g.model.interconnect(links, inputs, outputs)?
+    Descriptor { e: copied_e(g, model.states()), model }
+}
+
+/// `connect` for descriptor models.
+pub fn connect_descriptors(models: [Descriptor], links: [Link], inputs: [str], outputs: [str]) -> Descriptor fails { Error } {
+    let all = append_descriptors(models)?
+    all.interconnect(gains_of(links, all.model)?, found(inputs, all.input_names())?, found(outputs, all.output_names())?)?
+}
+
+/// The matrix before the derivative of a connection of `s` and `t`, whose states come in turn. Path delays may have taken
+/// copies of either's.
+priv fn both_e(s: Descriptor, t: Descriptor, out: System) -> Matrix fails { Error } {
+    if out.states() == s.states() + t.states() { return diagonal(s.e, t.e) }
+    let first = pulled(s.model)?.h.states()
+    diagonal(copied_e(s, first), copied_e(t, out.states() - first))
+}
+
+/// `E` once for each copy of the states among `states`.
+priv fn copied_e(g: Descriptor, states: u64) -> Matrix {
+    let e = Matrix.zeros(0, 0)
+    while e.rows < states { e = diagonal(e, g.e) }
+    e
+}
+
+/// The same model with its inputs as unknowns too, so that none reaches an output or a delay directly.
+priv fn without_direct(g: Descriptor) -> Descriptor {
+    let (n, m, p, s) = (g.states(), g.inputs(), g.outputs(), g.model.clone())
+    let (one, q) = (Matrix.identity(m), s.internal.tau.len())
+    let model = s.clone()
+    model.a = blocks(s.a, s.b, Matrix.zeros(m, n), one.scale(-1.0))
+    model.b = stacked(Matrix.zeros(n, m), one)
+    model.c = beside(s.c, s.d)
+    model.d = Matrix.zeros(p, m)
+    model.internal.b = stacked(s.internal.b, Matrix.zeros(m, q))
+    model.internal.c = beside(s.internal.c, s.internal.left)
+    model.internal.left = Matrix.zeros(q, m)
+    model.names.state = padded(s.names.state, n + m)
+    Descriptor { e: diagonal(g.e, Matrix.zeros(m, m)), model }
+}
+
+/// Fails if `s E - A` is singular for every `s`, as far as a few of them show.
+priv fn check_settled(g: Descriptor) fails { Error } {
+    let (n, a) = (g.states(), g.model.a.clone())
+    if n == 0 || g.has_internal_delay() { return }
+    let (es, size) = (norm1(g.e), norm1(a))
+    let unit = if es > 0.0 && size > 0.0 { power(size / es) } else { 1.0 }
+    for by in [1.0f64, -1.0, 0.4, -0.4, 2.7, -2.7] {
+        let at = a.scale(-1.0).add(by * unit, g.e)
+        let one = Vec.filled(n, 1.0f64)
+        let settled = try {
+            let rows = even_rows(at)?
+            let columns = even_rows(sided(rows, at, one).transpose())?
+            solve(sided(rows, at, columns), Matrix.identity(n)) is .Some(_)
+        } catch { Error.Singular => false, e => fail e }
+        if settled { return }
+    }
+    fail .AlgebraicLoop
+}

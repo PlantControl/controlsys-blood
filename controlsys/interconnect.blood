@@ -68,13 +68,18 @@ pub struct Link { pub from: str, pub to: str }
 /// that several signals share is refused. Go controlsys `ConnectByName`.
 pub fn connect(models: [System], links: [Link], inputs: [str], outputs: [str]) -> System fails { Error } {
     let all = append(models)?
+    all.interconnect(gains_of(links, all)?, found(inputs, all.names.input)?, found(outputs, all.names.output)?)?
+}
+
+/// The links as a matrix from the outputs of `all` to its inputs.
+priv fn gains_of(links: [Link], all: System) -> Matrix fails { Error } {
     let gains = Matrix.zeros(all.inputs(), all.outputs())
     for l in links {
         let (to, from) = (found([l.to.clone()], all.names.input)?[0], found([l.from.clone()], all.names.output)?[0])
         if gains.at(to, from) != 0.0 { fail .InvalidIndex }
         gains.data[to * gains.cols + from] = 1.0
     }
-    all.interconnect(gains, found(inputs, all.names.input)?, found(outputs, all.names.output)?)?
+    gains
 }
 
 /// `feedback` around some of the plant's signals: input `k` of the controller reads output `outputs[k]` of

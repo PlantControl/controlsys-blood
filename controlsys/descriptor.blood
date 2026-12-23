@@ -2,7 +2,8 @@
 namespace controlsys
 
 /// `E x' = A x + B u`, `y = C x + D u`, or `E x[k+1] = ...` when `dt > 0`. `E` may be singular. Delays are as in `System`.
-/// Everything else works on `System`, which `Descriptor.system` gives where there is one.
+/// Its connections are `series_descriptors` and the like. Everything else works on `System`, which `Descriptor.system` gives
+/// where there is one.
 @derive(std.Eq, std.Show)
 pub struct Descriptor {
     priv e: Matrix,
@@ -62,9 +63,7 @@ pub fn Descriptor.has_internal_delay(g: Descriptor) -> bool { g.model.has_intern
 pub fn Descriptor.delay_model(g: Descriptor) -> (Descriptor, Vec<f64>) fails { Error } {
     let (model, tau) = g.model.delay_model()?
     // Path delays may take copies of the states, each with the same equations.
-    let e = Matrix.zeros(0, 0)
-    while e.rows < model.states() { e = diagonal(e, g.e) }
-    (Descriptor { e, model }, tau)
+    (Descriptor { e: copied_e(g, model.states()), model }, tau)
 }
 
 /// `System.from_delay_model` for a model with an `E`.

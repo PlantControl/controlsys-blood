@@ -272,3 +272,6 @@
 {"version":1,"task_id":"UYTHJY","kind":"done","at":"2026-12-23T14:51:00.096344Z","agent":"coordinator@main","text":"care/dare take e; Descriptor has lqr, lqi, kalman, lqg, estimator, regulator; matches Go fixtures"}
 {"version":1,"task_id":"TVX6YD","kind":"claim","at":"2026-12-23T14:51:00.128092Z","agent":"coordinator@main"}
 {"version":1,"task_id":"TVX6YD","kind":"done","at":"2026-12-23T14:52:33.753445Z","agent":"coordinator@main","text":"names on TransferFunction, Zpk, FrequencyResponse and Descriptor; follow conversions and connections"}
+{"version":1,"task_id":"ZMX5SD","kind":"created","at":"2026-12-23T14:59:12.270809Z"}
+{"version":1,"task_id":"ZMX5SD","kind":"claim","at":"2026-12-23T14:59:12.304004Z","agent":"coordinator@main"}
+{"version":1,"task_id":"ZMX5SD","kind":"done","at":"2026-12-23T15:02:20.676696Z","agent":"coordinator@main","text":"series, parallel, feedback, append, interconnect, connect for Descriptor; 356 tests pass; 4 planted bugs caught"}
