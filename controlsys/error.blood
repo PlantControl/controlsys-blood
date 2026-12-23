@@ -5,6 +5,8 @@ namespace controlsys
 pub enum Error {
     /// Matrix or model sizes that do not fit together.
     DimensionMismatch,
+    /// A model with several inputs or outputs where one of each is needed.
+    NotSingleLoop,
     /// A number of an input, output or state that is too large, or that is given twice where once is meant.
     InvalidIndex,
     /// No signal has this name.
@@ -46,7 +48,7 @@ pub enum Error {
     DelayMismatch,
     /// A delay inside a model must be above zero.
     ZeroInternalDelay,
-    /// A tolerance that is negative or not finite.
+    /// A tolerance, or a drop in gain, that is negative or not finite.
     InvalidTolerance,
     /// A model with states that rounding cannot tell from ones without effect.
     NotMinimal,

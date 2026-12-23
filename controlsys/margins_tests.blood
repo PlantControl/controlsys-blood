@@ -1,0 +1,146 @@
+namespace controlsys
+
+priv fn single(n: u64, a: [f64], b: [f64], c: [f64], d: f64, dt: f64) -> System fails { Error } {
+    System.of(matrix(n, n, a), matrix(n, 1, b), matrix(1, n, c), matrix_of(d), dt)?
+}
+
+/// Whether the margins and frequencies agree, one by one.
+priv fn alike(got: [Crossover], margins: [f64], at: [f64]) -> bool {
+    if got.len() != margins.len() { return false }
+    for k in 0..got.len() {
+        if !((got[k].margin - margins[k]).abs() <= 1e-7 && (got[k].frequency - at[k]).abs() <= 1e-9 * at[k]) { return false }
+    }
+    true
+}
+
+priv fn disk_row(m: DiskMargin) -> Matrix { matrix(1, 6, [m.alpha, m.gain_low, m.gain_high, m.phase, m.frequency, m.sensitivity.gain]) }
+
+test "margins, bandwidths and disk margins match Go controlsys" {
+    for t in loop_fixtures() {
+        let s = single(6, t.a, t.b, t.c, 0.0, t.dt)?
+        let m = s.all_margins()?
+        assert alike(m.gain, t.gain, t.gain_at)
+        assert alike(m.phase, t.phase, t.phase_at)
+        assert m.stable == (t.stable[0] == 1.0)
+        assert s.bandwidth(3.0)? == t.bandwidth || (s.bandwidth(3.0)? / t.bandwidth - 1.0).abs() <= 1e-9
+        if !m.stable {
+            assert s.disk_margin(0.7)?.alpha == 0.0
+            continue
+        }
+        assert off(disk_row(s.disk_margin(0.0)?), t.disk) <= 1e-4 * t.disk[3]
+        assert off(disk_row(s.disk_margin(0.7)?), t.skewed) <= 1e-4 * t.skewed[3]
+        assert (s.disk_margin(0.7)?.alpha / t.skewed[0] - 1.0).abs() <= 1e-9
+    }
+}
+
+test "margins of k / (s + 1)^3" {
+    // The phase is -180 at sqrt(3), where the gain is k / 8.
+    let s = single(3, [-1.0, 1.0, 0.0, 0.0, -1.0, 1.0, 0.0, 0.0, -1.0], [0.0, 0.0, 4.0], [1.0, 0.0, 0.0], 0.0, 0.0)?
+    let m = s.margin()?
+    let (.Some(g), .Some(p)) = (m.gain, m.phase) else { fail Error.Singular }
+    assert (g.margin - 20.0 * std.f64.log10(2.0)).abs() <= 1e-12 && (g.frequency - std.f64.sqrt(3.0)).abs() <= 1e-13
+    let w = std.f64.sqrt(std.f64.pow(4.0, 2.0 / 3.0) - 1.0)
+    assert (p.frequency - w).abs() <= 1e-13
+    assert (p.margin - (180.0 - 3.0 * std.f64.atan2(w, 1.0) * 180.0 / std.f64.PI)).abs() <= 1e-12
+    assert m.stable
+    // Three times the gain is past the limit of 8.
+    s.b = s.b.scale(3.0)
+    let far = s.margin()?
+    assert !far.stable
+    let .Some(over) = far.gain else { fail Error.Singular }
+    assert (over.margin + 20.0 * std.f64.log10(1.5)).abs() <= 1e-12
+}
+
+test "loops without a crossover have no margin" {
+    let s = scalar(-1.0, 1.0, 0.5, 0.0, 0.0)?
+    assert s.margin()? == Margin { gain: .None, phase: .None, stable: true }
+    assert System.gain(matrix_of(0.5), 0.0)?.margin()? == Margin { gain: .None, phase: .None, stable: true }
+    // An all-pass loop (1 - s) / (1 + s) keeps its gain at 1, and 1 / s^2 its phase at -180.
+    assert scalar(-1.0, 1.0, 2.0, -0.5, 0.0)?.all_margins()?.gain == []
+    let double = single(2, [0.0, 1.0, 0.0, 0.0], [0.0, 1.0], [1.0, 0.0], 0.0, 0.0)?.all_margins()?
+    assert double.gain == [] && double.phase.len() == 1 && double.phase[0].margin.abs() <= 1e-12 && !double.stable
+}
+
+test "a phase that turns through a pole on the axis is no crossover" {
+    // 1 / ((s^2 + 1) (s + 1)) has phase -45 degrees below 1 rad/s and -225 above, and never passes -180.
+    let s = single(3, [0.0, 1.0, 0.0, -1.0, 0.0, 1.0, 0.0, 0.0, -1.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], 0.0, 0.0)?
+    assert s.all_margins()?.gain == []
+    // 1 / ((s^2 + 2) (s + 1)^4) passes -180 degrees at 1 rad/s, close below its pole at sqrt(2).
+    let near = single(
+        6, [
+            0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, -2.0, -8.0, -13.0, -12.0, -8.0, -4.0,
+        ],
+        [0.0, 0.0, 0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 0.0, 0.0, 0.0], 0.0, 0.0,
+    )?.all_margins()?.gain
+    assert near.len() == 1 && (near[0].frequency - 1.0).abs() <= 1e-13 && (near[0].margin - 20.0 * std.f64.log10(4.0)).abs() <= 1e-12
+}
+
+test "a phase that turns through a zero on the axis is no crossover" {
+    // (s^2 + 2) / (s + 1)^4 passes -180 degrees at 1 rad/s only.
+    let s = single(
+        4, [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, -1.0, -4.0, -6.0, -4.0], [0.0, 0.0, 0.0, 1.0],
+        [2.0, 0.0, 1.0, 0.0], 0.0, 0.0,
+    )?
+    let found = s.all_margins()?.gain
+    assert found.len() == 1 && (found[0].frequency - 1.0).abs() <= 1e-13 && (found[0].margin - 20.0 * std.f64.log10(4.0)).abs() <= 1e-12
+}
+
+test "a gain that only touches 1 counts once" {
+    // The peak of 2z sqrt(1 - z^2) / (s^2 + 2 z s + 1) is 1.
+    let z: f64 = 0.25
+    let m = resonance(z, 2.0 * z * std.f64.sqrt(1.0 - z * z))?.all_margins()?
+    assert m.phase.len() == 1 && (m.phase[0].frequency - std.f64.sqrt(1.0 - 2.0 * z * z)).abs() <= 1e-6
+}
+
+test "a discrete loop has a gain margin at half the sampling frequency" {
+    // 0.5 / (z - 0.2) is -0.5 / 1.2 at z = -1.
+    let m = scalar(0.2, 0.5, 1.0, 0.0, 0.1)?.margin()?
+    let .Some(g) = m.gain else { fail Error.Singular }
+    assert (g.margin - 20.0 * std.f64.log10(2.4)).abs() <= 1e-13 && g.frequency == std.f64.PI / 0.1
+}
+
+test "bandwidth of a lag, and of models that never fall" {
+    let s = scalar(-2.0, 3.0, 1.0, 0.0, 0.0)?
+    s.set_input_delay([1.0])?
+    assert (s.bandwidth(20.0 * std.f64.log10(2.0))? - 2.0 * std.f64.sqrt(3.0)).abs() <= 1e-13
+    assert scalar(-2.0, 1.0, 1.0, 1.0, 0.0)?.bandwidth(20.0)? == std.f64.INFINITY
+    // s / (s + 2) starts from nothing.
+    assert scalar(-2.0, 1.0, -2.0, 1.0, 0.0)?.bandwidth(3.0)? == std.f64.INFINITY
+    assert (try { let _ = integrator()?.bandwidth(3.0)?; false } catch { e => e == Error.PoleAtDc })
+    assert (try { let _ = s.bandwidth(-3.0)?; false } catch { e => e == Error.InvalidTolerance })
+}
+
+test "disk margins of an integrator" {
+    // S - 1/2 = (s - 1) / (2 (s + 1)) has gain 1/2 everywhere, so alpha is 2.
+    let m = integrator()?.disk_margin(0.0)?
+    assert (m.alpha - 2.0).abs() <= 1e-14 && m.gain_low <= 1e-14 && m.gain_high >= 1e14 && (m.phase - 90.0).abs() <= 1e-12
+    // S = s / (s + 1) rises to 1.
+    let one = integrator()?.disk_margin(1.0)?
+    assert (one.alpha - 1.0).abs() <= 1e-14 && (one.gain_low - 0.5).abs() <= 1e-14 && (one.phase - 60.0).abs() <= 1e-12
+    assert one.frequency == std.f64.INFINITY && one.sensitivity == Peak { gain: 1.0 / one.alpha, frequency: std.f64.INFINITY }
+    let lost = scalar(1.0, 1.0, 0.5, 0.0, 0.0)?.disk_margin(0.0)?
+    assert lost.alpha == 0.0 && lost.gain_low == 1.0 && lost.gain_high == 1.0
+}
+
+test "sensitivities add up to one" {
+    for t in response_fixtures() {
+        let (plant, controller) = (dressed(t, false)?, dressed(t, true)?)
+        let s = sensitivities(plant, controller)?
+        let one = System.gain(Matrix.identity(2), t.dt)?
+        assert differ(parallel(s.output, s.output_complement)?, one, t.omega)? <= 1e-12
+        assert differ(parallel(s.input, s.input_complement)?, one, t.omega)? <= 1e-12
+        // S P = P Si.
+        assert differ(series(plant, s.output)?, series(s.input, plant)?, t.omega)? <= 1e-12
+        assert differ(series(plant, s.output)?, feedback(plant, controller, .Negative)?, t.omega)? <= 1e-12
+    }
+}
+
+test "margins refuse several signals and delays" {
+    let s = System.gain(Matrix.identity(2), 0.0)?
+    assert (try { let _ = s.margin()?; false } catch { e => e == Error.NotSingleLoop })
+    let late = integrator()?
+    late.set_input_delay([1.0])?
+    assert (try { let _ = late.margin()?; false } catch { e => e == Error.DelayUnsupported })
+    assert (try { let _ = late.disk_margin(0.0)?; false } catch { e => e == Error.DelayUnsupported })
+}

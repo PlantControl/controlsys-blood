@@ -1,0 +1,226 @@
+/// How far a feedback loop is from instability.
+namespace controlsys
+
+/// How near together two crossings, relative to their frequency, are taken as one.
+priv const SAME_CROSSING: f64 = 1e-7
+/// How near a level the response must come, relative to its size, to touch it without crossing.
+priv const TOUCHING: f64 = 1e-10
+
+/// A margin, and the frequency at which it is measured.
+@derive(Copy, std.Eq, std.Show)
+pub struct Crossover { pub margin: f64, pub frequency: f64 }
+
+/// Every margin of a loop closed by negative feedback, by rising frequency.
+@derive(std.Eq, std.Show)
+pub struct Margins {
+    /// Gain margins in decibels, where the phase passes -180 degrees.
+    pub gain: Vec<Crossover>,
+    /// Phase margins in degrees, above -180 and at most 180, where the gain passes 1.
+    pub phase: Vec<Crossover>,
+    /// Whether the closed loop is stable. If not, the margins say how far to go, not how much is left.
+    pub stable: bool,
+}
+
+/// The margins of the loop `s` that are nearest zero, if it has any.
+@derive(Copy, std.Eq, std.Show)
+pub struct Margin { pub gain: Option<Crossover>, pub phase: Option<Crossover>, pub stable: bool }
+
+priv fn check_loop(s: System) fails { Error } {
+    if s.inputs() != 1 || s.outputs() != 1 { fail .NotSingleLoop }
+}
+
+/// Finds every crossover, however close together, because they come from the model itself and not from a
+/// grid of frequencies. Frequency 0 is never one, and a gain or phase that stays at its limit has none.
+/// Models with delays are refused. Go controlsys `AllMargin`.
+pub fn System.all_margins(s: System) -> Margins fails { Error } {
+    check_loop(s)?
+    if s.has_delay() { fail .DelayUnsupported }
+    let stable = feedback(s, System.gain(Matrix.identity(1), s.dt)?, .Negative)?.is_stable()?
+    let (even, continuous) = (in_even_states(s), s.is_continuous())
+    let gain: Vec<Crossover> = []
+    let phase: Vec<Crossover> = []
+    if s.states() == 0 { return Margins { gain, phase, stable } }
+    for w in passes(s, crossings(even, continuous, 1.0)?, .Gain { level: 1.0 })? {
+        phase.push(Crossover { margin: phase_margin(s.frequency_response([w])?.at(0, 0, 0)), frequency: w })
+    }
+    for w in passes(s, real_points(even, continuous)?, .Phase)? {
+        let l = s.frequency_response([w])?.at(0, 0, 0)
+        if l.re < 0.0 { gain.push(Crossover { margin: -20.0 * std.f64.log10(l.abs()), frequency: w }) }
+    }
+    if !continuous {
+        // The response is real at half the sampling frequency, where the frequencies end.
+        let end = std.f64.PI / s.dt
+        let last = if gain.is_empty() { 0.0 } else { gain[gain.len() - 1].frequency }
+        let l = s.response_at(dblas.Complex { re: -1.0, im: 0.0 })?[0]
+        if l.re < 0.0 && end - last > SAME_CROSSING * end { gain.push(Crossover { margin: -20.0 * std.f64.log10(l.abs()), frequency: end }) }
+    }
+    Margins { gain, phase, stable }
+}
+
+/// The angle from -1 to `l`.
+priv fn phase_margin(l: dblas.Complex) -> f64 {
+    let angle = std.f64.atan2(-l.im, -l.re) * 180.0 / std.f64.PI
+    if angle == -180.0 { 180.0 } else { angle }
+}
+
+/// The gain margin nearest 0 dB and the phase margin nearest 0 degrees of `all_margins`. Go controlsys
+/// `Margin`.
+pub fn System.margin(s: System) -> Margin fails { Error } {
+    let all = s.all_margins()?
+    Margin { gain: least(all.gain), phase: least(all.phase), stable: all.stable }
+}
+
+priv fn least(all: [Crossover]) -> Option<Crossover> {
+    let best: Option<Crossover> = .None
+    for c in all {
+        if best is .Some(b) { if c.margin.abs() >= b.margin.abs() { continue } }
+        best = .Some(c)
+    }
+    best
+}
+
+@derive(Copy)
+priv enum Limit { Gain { level: f64 }, Phase }
+
+/// Above zero on one side of the limit and below on the other; zero if too near to tell. Nothing at a pole.
+priv fn side(s: System, limit: Limit, w: f64) -> Option<f64> fails { Error } {
+    let l = try { s.frequency_response([w])?.at(0, 0, 0) } catch {
+        Error.AtPole => return .None,
+        Error.Inaccurate { .. } => return .None,
+        e => fail e,
+    }
+    let off = match limit {
+        .Gain { level } => l.abs() / level - 1.0,
+        .Phase => if l.abs() == 0.0 { 0.0 } else { l.im / l.abs() },
+    }
+    .Some(if off.abs() <= 64.0 * EPS { 0.0 } else { off })
+}
+
+/// The frequencies above 0 where the response passes or touches a limit, given points near all of them.
+/// Those points only divide the axis: what happens between two of them is read from the response.
+priv fn passes(s: System, points: [dblas.Complex], limit: Limit) -> Vec<f64> fails { Error } {
+    let marks = [axis_frequency(s, z) for z in points]
+    ascend(mut marks)
+    let end = if s.is_continuous() { std.f64.INFINITY } else { std.f64.PI / s.dt }
+    let apart: Vec<f64> = []
+    for w in marks {
+        if w == 0.0 || w >= end * (1.0 - SAME_CROSSING) { continue }
+        if apart.is_empty() || w - apart[apart.len() - 1] > SAME_CROSSING * w { apart.push(w) }
+    }
+    if apart.is_empty() { return [] }
+
+    let out: Vec<f64> = []
+    let from = 0.5 * apart[0]
+    let before = side(s, limit, from)? ?? 0.0
+    for k in 0..apart.len() {
+        let to = if k + 1 < apart.len() { 0.5 * (apart[k] + apart[k + 1]) } else if end.is_finite() { 0.5 * (apart[k] + end) } else { 2.0 * apart[k] }
+        let after = side(s, limit, to)? ?? 0.0
+        if before * after < 0.0 {
+            if narrowed(s, limit, from, to, before)? is .Some(w) { out.push(w) }
+        } else if before != 0.0 && after != 0.0 {
+            let here = side(s, limit, apart[k])? ?? std.f64.INFINITY
+            if here.abs() <= TOUCHING && std.num.min(before.abs(), after.abs()) > TOUCHING { out.push(apart[k]) }
+        }
+        if after != 0.0 {
+            before = after
+            from = to
+        }
+    }
+    out
+}
+
+/// Halves the interval down to the crossing in it, or to nothing if that is a zero or a pole.
+priv fn narrowed(s: System, limit: Limit, from: f64, to: f64, before: f64) -> Option<f64> fails { Error } {
+    let (low, high) = (from, to)
+    let last: f64 = 1.0
+    loop {
+        let middle = 0.5 * (low + high)
+        if middle <= low || middle >= high { break }
+        let .Some(v) = side(s, limit, middle)? else { return .None }
+        if v == 0.0 { return .Some(middle) }
+        last = v
+        if v * before > 0.0 { low = middle } else { high = middle }
+    }
+    // At a crossing the response comes near its limit; through a zero or a pole its phase jumps past.
+    if last.abs() < 0.5 { .Some(low) } else { .None }
+}
+
+/// The first frequency at which the gain falls `drop` decibels below its value at DC, usually 3. Infinite if
+/// it never does. Delays inside the model are refused. Go controlsys `Bandwidth`.
+pub fn System.bandwidth(s: System, drop: f64) -> f64 fails { Error } {
+    check_loop(s)?
+    if !drop.is_finite() || drop <= 0.0 { fail .InvalidTolerance }
+    if s.has_internal_delay() { fail .DelayUnsupported }
+    let dc = s.dc_gain()?.at(0, 0).abs()
+    if dc == 0.0 || s.states() == 0 { return std.f64.INFINITY }
+    let level = dc * std.f64.pow(10.0, -drop / 20.0)
+    let found = passes(s, crossings(in_even_states(s), s.is_continuous(), level)?, .Gain { level })?
+    if found.is_empty() { std.f64.INFINITY } else { found[0] }
+}
+
+/// What a loop can take when its gain and phase change together.
+@derive(Copy, std.Eq, std.Show)
+pub struct DiskMargin {
+    /// The size of the largest disk of changes that leaves the loop stable; 0 if it is unstable to begin with.
+    pub alpha: f64,
+    /// The least and the largest factor by which the gain alone may change.
+    pub gain_low: f64,
+    pub gain_high: f64,
+    /// How far the phase alone may turn, in degrees, either way.
+    pub phase: f64,
+    /// Where the margin is least.
+    pub frequency: f64,
+    /// The largest gain of the sensitivity `1 / (1 + L)`.
+    pub sensitivity: Peak,
+}
+
+/// `skew` favours an increase of the gain when above 0 and a decrease when below; 0 treats both alike, and
+/// 1 gives the margin that the sensitivity alone implies. Models with delays are refused. Go controlsys
+/// `DiskMarginSkew`.
+pub fn System.disk_margin(s: System, skew: f64) -> DiskMargin fails { Error } {
+    check_loop(s)?
+    if !skew.is_finite() { fail .NotFinite }
+    if s.has_delay() { fail .DelayUnsupported }
+    let sensitivity = feedback(System.gain(Matrix.identity(1), s.dt)?, s, .Negative)?
+    let peak = sensitivity.hinf_norm()?
+    if peak.gain == std.f64.INFINITY {
+        return DiskMargin { alpha: 0.0, gain_low: 1.0, gain_high: 1.0, phase: 0.0, frequency: peak.frequency, sensitivity: peak }
+    }
+    let worst = if skew == 1.0 { peak } else {
+        parallel(sensitivity, System.gain(matrix_of(0.5 * (skew - 1.0)), s.dt)?)?.hinf_norm()?
+    }
+    // The disk is (1 + a d) / (1 - b d) for |d| < 1.
+    let alpha = 1.0 / worst.gain
+    if !alpha.is_finite() { return DiskMargin { alpha, gain_low: 0.0, gain_high: alpha, phase: 180.0, frequency: worst.frequency, sensitivity: peak } }
+    let (a, b) = (0.5 * alpha * (1.0 - skew), 0.5 * alpha * (1.0 + skew))
+    let half = if 1.0 + a * b > 0.0 { 0.5 * alpha / std.f64.sqrt(1.0 + a * b) } else { 1.0 }
+    DiskMargin {
+        alpha, gain_low: if b > -1.0 { std.num.max((1.0 - a) / (1.0 + b), 0.0) } else { 0.0 },
+        gain_high: if b < 1.0 { (1.0 + a) / (1.0 - b) } else { std.f64.INFINITY },
+        phase: 2.0 * std.f64.asin(std.num.min(half, 1.0)) * 180.0 / std.f64.PI, frequency: worst.frequency, sensitivity: peak,
+    }
+}
+
+priv fn matrix_of(x: f64) -> Matrix { Matrix { rows: 1, cols: 1, data: [x] } }
+
+/// The sensitivities of the loop `u = -controller * y`, `y = plant * u`.
+@derive(std.Eq, std.Show)
+pub struct Sensitivities {
+    /// `(I + P C)^-1` at the plant's output, and `P C (I + P C)^-1`.
+    pub output: System,
+    pub output_complement: System,
+    /// `(I + C P)^-1` at the plant's input, and `C P (I + C P)^-1`.
+    pub input: System,
+    pub input_complement: System,
+}
+
+/// Go controlsys `Loopsens`.
+pub fn sensitivities(plant: System, controller: System) -> Sensitivities fails { Error } {
+    if plant.outputs() != controller.inputs() || plant.inputs() != controller.outputs() { fail .DimensionMismatch }
+    let (at_output, at_input) = (series(controller, plant)?, series(plant, controller)?)
+    let (outer, inner) = (System.gain(Matrix.identity(plant.outputs()), plant.dt)?, System.gain(Matrix.identity(plant.inputs()), plant.dt)?)
+    Sensitivities {
+        output: feedback(outer, at_output, .Negative)?, output_complement: feedback(at_output, outer, .Negative)?,
+        input: feedback(inner, at_input, .Negative)?, input_complement: feedback(at_input, inner, .Negative)?,
+    }
+}

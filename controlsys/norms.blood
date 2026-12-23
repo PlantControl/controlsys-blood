@@ -105,13 +105,17 @@ pub fn System.peak_gain(s: System) -> Peak fails { Error } {
         // is left out for lying off the axis: near a peak, rounding alone moves them.
         let level = best.gain * (1.0 + PEAK_TOLERANCE)
         let at = [axis_frequency(h, z) for z in crossings(even, h.is_continuous(), level)?]
-        at.sort_by(|a: f64, b: f64| -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+        ascend(mut at)
         for i in 1..at.len() { at.push(0.5 * (at[i - 1] + at[i])) }
         let next = highest(h, at, best)?
         if next.gain <= level { return next }
         best = next
     }
     fail .NotConverged
+}
+
+priv fn ascend(mut w: Vec<f64>) {
+    w.sort_by(|a: f64, b: f64| -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } })
 }
 
 /// The frequency nearest a point `s` or `z`, without its sign.
@@ -136,30 +140,63 @@ priv fn highest(h: System, omega: [f64], start: Peak) -> Peak fails { Error } {
 /// its accuracy when `level` is near a singular value of `D`.
 priv fn crossings(s: Block, continuous: bool, level: f64) -> Vec<dblas.Complex> fails { Error } {
     let (n, m, p) = (s.a.rows, s.d.cols, s.d.rows)
+    let e = even_gains(s, level)
+    let (left, right) = with_adjoint(e, continuous, m, p)
+    put(mut left, 2 * n, 0, e.c)
+    put(mut left, 2 * n, 2 * n, e.d)
+    put(mut left, 2 * n, 2 * n + m, Matrix.identity(p).scale(-1.0))
+    put(mut left, 2 * n + p, n, e.b.transpose())
+    put(mut left, 2 * n + p, 2 * n, Matrix.identity(m).scale(-1.0))
+    put(mut left, 2 * n + p, 2 * n + m, e.d.transpose())
+    pencil_values(left, right)?
+}
+
+/// The same, for a model of one input and output, where the response equals that of its adjoint: on the
+/// stability boundary, where it is real.
+priv fn real_points(s: Block, continuous: bool) -> Vec<dblas.Complex> fails { Error } {
+    let n = s.a.rows
+    let e = even_gains(s, 1.0)
+    let (left, right) = with_adjoint(e, continuous, 1, 0)
+    // The adjoint is driven by the input itself.
+    let drive = if continuous { e.c.transpose().scale(-1.0) } else { e.c.transpose() }
+    if continuous { put(mut left, n, 2 * n, drive) } else { put(mut right, n, 2 * n, drive) }
+    put(mut left, 2 * n, 0, e.c)
+    put(mut left, 2 * n, n, e.b.transpose().scale(-1.0))
+    pencil_values(left, right)?
+}
+
+/// The response divided by `level`, with `b` and `c` about equal in size.
+priv fn even_gains(s: Block, level: f64) -> Block {
     let (enter, leave) = (norm1(s.b), norm1(s.c) / level)
     let by = toward(std.f64.sqrt(enter) * std.f64.sqrt(leave), enter)
-    let (b, c, d) = (s.b.scale(by), s.c.scale(1.0 / level).scale(1.0 / by), s.d.scale(1.0 / level))
+    Block { a: s.a.clone(), b: s.b.scale(by), c: s.c.scale(1.0 / level).scale(1.0 / by), d: s.d.scale(1.0 / level) }
+}
+
+/// The rows of `left - z * right` that hold the states of a model driven by `m` signals, and those of its
+/// adjoint driven by the `p` signals after them. The rows for the signals are left zero.
+priv fn with_adjoint(s: Block, continuous: bool, m: u64, p: u64) -> (Matrix, Matrix) {
+    let n = s.a.rows
     let k = 2 * n + m + p
     let (left, right) = (Matrix.zeros(k, k), Matrix.zeros(k, k))
     put(mut left, 0, 0, s.a)
-    put(mut left, 0, 2 * n, b)
+    put(mut left, 0, 2 * n, s.b)
     put(mut right, 0, 0, Matrix.identity(n))
     if continuous {
         put(mut left, n, n, s.a.transpose().scale(-1.0))
-        put(mut left, n, 2 * n + m, c.transpose().scale(-1.0))
         put(mut right, n, n, Matrix.identity(n))
+        if p > 0 { put(mut left, n, 2 * n + m, s.c.transpose().scale(-1.0)) }
     } else {
         put(mut left, n, n, Matrix.identity(n))
         put(mut right, n, n, s.a.transpose())
-        put(mut right, n, 2 * n + m, c.transpose())
+        if p > 0 { put(mut right, n, 2 * n + m, s.c.transpose()) }
     }
-    put(mut left, 2 * n, 0, c)
-    put(mut left, 2 * n, 2 * n, d)
-    put(mut left, 2 * n, 2 * n + m, Matrix.identity(p).scale(-1.0))
-    put(mut left, 2 * n + p, n, b.transpose())
-    put(mut left, 2 * n + p, 2 * n, Matrix.identity(m).scale(-1.0))
-    put(mut left, 2 * n + p, 2 * n + m, d.transpose())
-    if !left.is_finite() { fail .Overflow }
+    (left, right)
+}
+
+/// The finite eigenvalues of `left - z * right`.
+priv fn pencil_values(left: Matrix, right: Matrix) -> Vec<dblas.Complex> fails { Error } {
+    let k = left.rows
+    if !left.is_finite() || !right.is_finite() { fail .Overflow }
     let (re, im, beta) = (Vec.filled(k, 0.0f64), Vec.filled(k, 0.0f64), Vec.filled(k, 0.0f64))
     let none: [f64; 0] = []
     let unused: [f64; 0] = []
