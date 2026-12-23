@@ -1,0 +1,96 @@
+/// What a step response looks like in numbers.
+namespace controlsys
+
+/// Which parts of a step the numbers are about, as fractions of its size.
+@derive(Copy, std.Eq, std.Show)
+pub struct StepLimits {
+    /// The rise is timed from `low` to `high`.
+    pub low: f64,
+    pub high: f64,
+    /// The response has settled once it stays this near its steady value.
+    pub band: f64,
+}
+
+/// From 10% to 90%, and within 2%.
+pub fn StepLimits.usual() -> StepLimits { StepLimits { low: 0.1, high: 0.9, band: 0.02 } }
+
+/// Times are between samples for the rise, and at a sample otherwise.
+@derive(std.Eq, std.Show)
+pub struct StepInfo {
+    /// Nothing if the response does not pass both limits.
+    pub rise_time: Option<f64>,
+    /// Nothing if the response has not settled by the last sample; ask for a longer one.
+    pub settling_time: Option<f64>,
+    /// How far it goes past its steady value, in percent of the step.
+    pub overshoot: f64,
+    /// How far it first goes the wrong way, in percent of the step.
+    pub undershoot: f64,
+    /// The value furthest in the direction of the step, and when it first occurs.
+    pub peak: f64,
+    pub peak_time: f64,
+    pub steady: f64,
+}
+
+priv fn is_limits(v: StepLimits) -> bool { v.low >= 0.0 && v.low < v.high && v.high <= 1.0 && v.band > 0.0 && v.band < 1.0 }
+
+/// The numbers of the response from input `j` to output `i`, taken as a step from `initial` to `steady`. Go
+/// controlsys `StepInfo`.
+pub fn TimeResponse.step_info(r: TimeResponse, i: u64, j: u64, initial: f64, steady: f64, limits: StepLimits) -> StepInfo fails { Error }
+    requires i < r.outputs && j < r.inputs {
+    if !is_limits(limits) { fail .InvalidTolerance }
+    if !initial.is_finite() || !steady.is_finite() { fail .NotFinite }
+    if r.count < 2 { fail .InvalidTimeGrid }
+    let y = [r.at(k, i, j) for k in 0..r.count]
+    if !finite(y) { fail .NotFinite }
+    let change = steady - initial
+    if !change.is_finite() { fail .Overflow }
+    let size = if change != 0.0 { change.abs() } else { std.num.max(steady.abs(), 1.0) }
+    let way = if change < 0.0 { -1.0f64 } else { 1.0 }
+    let (top, bottom) = (0u64, 0u64)
+    for k in 0..r.count {
+        if way * y[k] > way * y[top] { top = k }
+        if way * y[k] < way * y[bottom] { bottom = k }
+    }
+    let rise: Option<f64> = .None
+    if change != 0.0 {
+        if reached_at(y, initial + limits.low * change, way) is .Some(a) {
+            if reached_at(y, initial + limits.high * change, way) is .Some(b) { rise = .Some((b - a) * r.dt) }
+        }
+    }
+    let out = StepInfo {
+        rise_time: rise, settling_time: settled_at(y, steady, limits.band * size, r.dt),
+        overshoot: if change != 0.0 { 100.0 * std.num.max(way * (y[top] - steady), 0.0) / size } else { 0.0 },
+        undershoot: 100.0 * std.num.max(way * (initial - y[bottom]), 0.0) / size, peak: y[top], peak_time: top.to_f64() * r.dt, steady,
+    }
+    if !out.overshoot.is_finite() || !out.undershoot.is_finite() { fail .Overflow }
+    out
+}
+
+/// When the samples first reach `level`, in samples.
+priv fn reached_at(y: [f64], level: f64, way: f64) -> Option<f64> {
+    for k in 0..y.len() {
+        if way * y[k] < way * level { continue }
+        if k == 0 { return .Some(0.0) }
+        return .Some((k - 1).to_f64() + (level - y[k - 1]) / (y[k] - y[k - 1]))
+    }
+    .None
+}
+
+/// The time of the first sample from which all stay within `band` of `steady`.
+priv fn settled_at(y: [f64], steady: f64, band: f64, dt: f64) -> Option<f64> {
+    let from: u64 = 0
+    for k in 0..y.len() { if !((y[k] - steady).abs() <= band) { from = k + 1 } }
+    if from == y.len() { .None } else { .Some(from.to_f64() * dt) }
+}
+
+/// The numbers of the step response of a stable model, by rows: for each output, one for each input. They
+/// are taken against the true steady value, not the last sample. Models with delays inside are refused,
+/// because nothing here settles their stability; use `TimeResponse.step_info`. Go controlsys
+/// `StepInfoForSystem`.
+pub fn System.step_info(s: System, grid: Grid, limits: StepLimits) -> Vec<StepInfo> fails { Error } {
+    if !s.is_stable()? { fail .Unstable }
+    let (steady, r) = (s.dc_gain()?, s.step(grid)?)
+    let out: Vec<StepInfo> = []
+    for i in 0..s.outputs() { for j in 0..s.inputs() { out.push(r.step_info(i, j, 0.0, steady.at(i, j), limits)?) } }
+    out
+}

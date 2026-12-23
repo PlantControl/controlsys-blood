@@ -211,3 +211,6 @@
 {"version":1,"task_id":"BISYJT","kind":"claim","at":"2026-12-23T09:20:52.241155Z","agent":"claude-opus-5-6@macbook"}
 {"version":1,"task_id":"BISYJT","kind":"done","at":"2026-12-23T09:24:51.337939Z","agent":"claude-opus-5-6@macbook","text":"all_margins, margin, bandwidth, disk_margin(skew), sensitivities. Crossovers come from pencil eigenvalues and are narrowed on the exact response, with zeros and poles on the axis told apart. all_margins says whether the closed loop is stable. Loops with delays are refused until BH4B45."}
 {"version":1,"task_id":"J5W2IS","kind":"claim","at":"2026-12-23T09:24:51.35531Z","agent":"claude-opus-5-6@macbook"}
+{"version":1,"task_id":"J5W2IS","kind":"done","at":"2026-12-23T09:26:38.833008Z","agent":"claude-opus-5-6@macbook","text":"TimeResponse.step_info and System.step_info, against the true steady value. Settling is timed to a sample, as in Go. Models with delays inside are refused by System.step_info until BH4B45 settles their stability."}
+{"version":1,"task_id":"KE7HPG","kind":"claim","at":"2026-12-23T09:26:38.849302Z","agent":"claude-opus-5-6@macbook"}
+{"version":1,"task_id":"IVNJJ4","kind":"claim","at":"2026-12-23T09:26:38.873189Z","agent":"claude-opus-5-6@macbook"}
