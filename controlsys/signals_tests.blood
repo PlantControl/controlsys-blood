@@ -1,0 +1,70 @@
+namespace controlsys
+
+test "waves have the samples Go gives" {
+    let (square, dt) = Wave.Square.sampled(1.0, .Every { dt: 0.25, count: 9 })?
+    assert dt == 0.25 && square.data == [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0]
+    let (pulse, _) = Wave.Pulse.sampled(1.0, .Every { dt: 0.25, count: 13 })?
+    for k in 0..13 { assert pulse.data[k] == if k == 4 || k == 8 || k == 12 { 1.0 } else { 0.0 } }
+    let (sine, step) = Wave.Sine.sampled(2.0, .Automatic)?
+    assert sine.rows == 321 && sine.cols == 1 && step == 0.03125
+    for k in 0..321 { assert (sine.data[k] - std.f64.sin(std.f64.PI * k.to_f64() * step)).abs() <= 1e-12 }
+    assert Wave.Sine.sampled(2.0, .Until { end: 4.0 })?.0.rows == 129
+}
+
+test "waves keep their beat where samples miss it or round it" {
+    // Periods of 1 every 0.3: at or after 1, 2 and 3 come samples 4, 7 and 10.
+    let (pulse, _) = Wave.Pulse.sampled(1.0, .Every { dt: 0.3, count: 12 })?
+    for k in 0..12 { assert pulse.data[k] == if k == 4 || k == 7 || k == 10 { 1.0 } else { 0.0 } }
+    // Ten steps of 0.1 to a period, though 0.1 k is rounded.
+    let (square, _) = Wave.Square.sampled(1.0, .Every { dt: 0.1, count: 100001 })?
+    let (beat, _) = Wave.Pulse.sampled(1.0, .Every { dt: 0.1, count: 100001 })?
+    let (sine, _) = Wave.Sine.sampled(1.0, .Every { dt: 0.1, count: 100001 })?
+    for k in 0..100001 {
+        assert square.data[k] == if k % 10 >= 5 { 1.0 } else { 0.0 }
+        assert beat.data[k] == if k > 0 && k % 10 == 0 { 1.0 } else { 0.0 }
+        assert (sine.data[k] - std.f64.sin(0.2 * std.f64.PI * (k % 10).to_f64())).abs() <= 1e-10
+    }
+    // 10 * 0.09 comes out just below 0.9.
+    let (short, _) = Wave.Square.sampled(0.9, .Every { dt: 0.09, count: 200 })?
+    let (tick, _) = Wave.Pulse.sampled(0.9, .Every { dt: 0.09, count: 200 })?
+    for k in 0..200 {
+        assert short.data[k] == if k % 10 >= 5 { 1.0 } else { 0.0 }
+        assert tick.data[k] == if k > 0 && k % 10 == 0 { 1.0 } else { 0.0 }
+    }
+    let (slow, _) = Wave.Pulse.sampled(1.0, .Every { dt: 2.5, count: 4 })?
+    assert slow.data == [0.0, 1.0, 1.0, 1.0]
+}
+
+test "waves without a period or a grid are refused" {
+    for period in [0.0f64, -1.0, std.f64.NAN, std.f64.INFINITY] {
+        assert (try { let _ = Wave.Sine.sampled(period, .Automatic)?; false } catch { e => e == Error.InvalidTimeGrid })
+    }
+    for end in [-1.0f64, std.f64.NAN, std.f64.INFINITY] {
+        assert (try { let _ = Wave.Sine.sampled(1.0, .Until { end })?; false } catch { e => e == Error.InvalidTimeGrid })
+    }
+    for dt in [0.0f64, -0.1, std.f64.NAN, std.f64.INFINITY] {
+        assert (try { let _ = Wave.Sine.sampled(1.0, .Every { dt, count: 3 })?; false } catch { e => e == Error.InvalidSampleTime })
+    }
+}
+
+test "the signals that enter delays become outputs" {
+    for dt in [0.0f64, 0.1] {
+        let s = all_delayed(dt)?
+        s.set_output_names(["y1", "y2"])?
+        let shown = s.show_delayed_signals("z")?
+        assert shown.output_names() == ["y1", "y2", "z1"] && shown.output_delay()[2] == 0.0
+        let point = if dt == 0.0 { at(0.3, 0.8) } else { at(0.9, 0.5) }
+        let (all, plain) = (shown.response_at(point)?, s.response_at(point)?)
+        for k in 0..4 { assert all[k].sub(plain[k]).abs() <= 1e-13 }
+        // z = c x + left u + corner w and w = e z, so H z-row over the loop: z = (1 - H22 e)^-1 H21 u.
+        let bare = opened(s)?
+        let h = bare.h.response_at(point)?
+        let late = delay_factor(at_point(dt, point)?, bare.tau[0])?
+        for j in 0..2 {
+            let want = h[2 * 3 + j].div(dblas.Complex.one().sub(h[8].mul(late))).mul(delay_factor(at_point(dt, point)?, s.input_delay()[j])?)
+            assert all[4 + j].sub(want).abs() <= 1e-13
+        }
+    }
+    let plain = scalar(-1.0, 1.0, 1.0, 0.0, 0.0)?
+    assert plain.show_delayed_signals("z")? == plain
+}

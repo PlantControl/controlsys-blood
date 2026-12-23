@@ -278,6 +278,19 @@ pub fn System.from_delay_model(h: System, tau: [f64]) -> System fails { Error } 
     s
 }
 
+/// The same model with an output more for each delay inside it: the signal that enters it, called `prefix` and its number.
+/// Input delays hold these back too, output and path delays do not. Go controlsys `AugmentInternalDelayOutputs`.
+pub fn System.show_delayed_signals(s: System, prefix: str) -> System fails { Error } {
+    let (p, q, v) = (s.outputs(), s.internal.tau.len(), s.internal.clone())
+    let out = System.of(s.a.clone(), s.b.clone(), stacked(s.c, v.c), stacked(s.d, v.left), s.dt)?
+    out.internal = Internal { tau: v.tau.clone(), b: v.b.clone(), c: v.c.clone(), above: stacked(v.above, v.corner), left: v.left.clone(), corner: v.corner.clone() }
+    out.delays = Delays { input: s.input_delay(), output: joined(s.delays.output, Vec.filled(q, 0.0f64)), path: stacked(s.delays.path, Matrix.zeros(q, s.inputs())) }
+    let shown = padded(s.names.output, p)
+    for k in 0..q { shown.push("${prefix}${k + 1}") }
+    out.names = Names { input: s.input_names(), output: shown, state: s.state_names() }
+    out
+}
+
 /// The same model with every delay inside it.
 pub fn System.pull_delays(s: System) -> System fails { Error } {
     let out = closed(pulled(s)?)?

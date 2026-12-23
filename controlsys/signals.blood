@@ -1,0 +1,47 @@
+/// Periodic signals to drive a model with.
+namespace controlsys
+
+/// All start at 0 and have size 1.
+@derive(Copy, std.Eq, std.Show)
+pub enum Wave {
+    Sine,
+    /// 0 for the first half of each period, and 1 for the second.
+    Square,
+    /// A single sample of 1 at each whole multiple of the period, or at the next sample, but not at time 0.
+    Pulse,
+}
+
+/// The wave as an input for `System.simulate`, and its sample time. An automatic grid shows five periods, and without a
+/// sample time in the grid there are 64 samples to a period. Go controlsys `GenSig`.
+pub fn Wave.sampled(w: Wave, period: f64, grid: Grid) -> (Matrix, f64) fails { Error } {
+    if !period.is_finite() || !(period > 0.0) { fail .InvalidTimeGrid }
+    let (dt, count) = match grid {
+        .Every { dt, count } => (dt, count),
+        .Until { end } => (period / 64.0, samples_until(end, period / 64.0)?),
+        .Automatic => (period / 64.0, 321u64),
+    }
+    if !dt.is_finite() || !(dt > 0.0) { fail .InvalidSampleTime }
+    if count > MAX_SAMPLES || !(count.to_f64() * dt).is_finite() { fail .InvalidTimeGrid }
+    (Matrix { rows: count, cols: 1, data: [w.at(k, dt, period) for k in 0..count] }, dt)
+}
+
+priv fn samples_until(end: f64, dt: f64) -> u64 fails { Error } {
+    let steps = (end / dt + TIME_ROUNDING).floor()
+    if !(end >= 0.0) || !(dt > 0.0) || !(steps < MAX_SAMPLES.to_f64()) { fail .InvalidTimeGrid }
+    steps.to_u64() + 1
+}
+
+priv fn Wave.at(w: Wave, k: u64, dt: f64, period: f64) -> f64 {
+    let turn = turn_of(k.to_f64() * dt, period)
+    match w {
+        .Sine => std.f64.sin(2.0 * std.f64.PI * if turn > 0.5 { turn - 1.0 } else { turn }),
+        .Square => if turn >= 0.5 - TIME_ROUNDING { 1.0 } else { 0.0 },
+        .Pulse => if k > 0 && (dt >= period || turn < turn_of((k - 1).to_f64() * dt, period)) { 1.0 } else { 0.0 },
+    }
+}
+
+/// The part of a period that has passed at `t`. Just under a whole one counts as slightly less than none.
+priv fn turn_of(t: f64, period: f64) -> f64 {
+    let turn = (t % period) / period
+    if turn + TIME_ROUNDING >= 1.0 { turn - 1.0 } else { turn }
+}
