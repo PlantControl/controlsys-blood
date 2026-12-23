@@ -1,0 +1,84 @@
+namespace controlsys
+
+test "filters and LQG controllers match Go controlsys" {
+    for t in filtered_fixtures() {
+        let (a, b, c, d) = (matrix(3, 3, t.a), matrix(3, 2, t.b), matrix(2, 3, t.c), matrix(2, 2, t.d))
+        let (qn, rn, nn) = (matrix(2, 2, t.qn), matrix(2, 2, t.rn), matrix(2, 2, t.nn))
+        let s = System.of(a.clone(), b.clone(), c.clone(), d, t.dt)?
+        let k = s.kalman(qn, rn, .Some(nn.clone()))?
+        assert off(k.gain, t.gain) <= 1e-9 && off(k.x, t.x) <= 1e-9
+        if !t.sampled.is_empty() {
+            let bare = System.of(a.clone(), b.clone(), c.clone(), Matrix.zeros(2, 2), 0.0)?
+            assert off(bare.kalman_sampled(0.3, qn, rn)?.gain, t.sampled) <= 1e-9
+            assert off(lqe(a, b, c, qn, rn, .Some(nn.clone()))?.gain, bare.kalman(qn, rn, .Some(nn.clone()))?.gain.data) <= 1e-13
+        }
+        let weight = matrix(2, 2, t.weight)
+        let task: Task = if t.task == 0 { .Regulate } else if t.task == 1 { .Track { weight } } else { .TrackError { weight } }
+        let l = s.lqg(matrix(5, 5, t.cost), matrix(5, 5, t.noise), task, if t.now { .Now } else { .Before })?
+        assert off(l.controller.a, t.ca) <= 1e-8 && off(l.controller.b, t.cb) <= 1e-8 && off(l.controller.c, t.cc) <= 1e-8 && off(l.controller.d, t.cd) <= 1e-8
+        assert (l.current is .Some(_)) == t.now
+        if t.task == 0 {
+            // The loop has the poles of the regulator and those of the filter.
+            let all = [p for p in l.regulator.poles]
+            for p in l.filter.poles { if !t.now { all.push(p) } }
+            let closed_loop = feedback(s, l.controller, .Positive)?
+            assert closed_loop.is_stable()?
+            if !t.now {
+                assert worst_match(closed_loop.poles()?, all, 1.0) <= 1e-7
+                assert same_response(s.regulator(l.regulator.gain, l.filter.gain)?, l.controller)?
+            }
+        }
+    }
+}
+
+test "a tracking controller brings the output to its reference" {
+    let s = System.of(matrix(2, 2, [0.0, 1.0, 2.0, -1.0]), matrix(2, 1, [0.0, 1.0]), matrix(1, 2, [1.0, 0.0]), matrix_of(0.0), 0.0)?
+    s.set_output_names(["y"])?
+    s.set_input_names(["u"])?
+    let sampled_plant = s.c2d(0.1, .ZeroOrderHold)?
+    for plant in [s, sampled_plant] {
+        let dt = plant.dt
+        let l = plant.lqg(Matrix.identity(3), Matrix.identity(3), .TrackError { weight: matrix_of(4.0) })?
+        assert l.controller.output_names() == ["u"] && l.regulator.gain.cols == 3
+        // e = r - y goes in, so this is a loop with negative feedback.
+        let whole = feedback(series(l.controller, plant)?, System.gain(matrix_of(1.0), dt)?, .Negative)?
+        assert whole.is_stable()? && (whole.dc_gain()?.at(0, 0) - 1.0).abs() <= 1e-10
+    }
+}
+
+test "an estimator follows the model whose known inputs it gets" {
+    let s = System.of(matrix(2, 2, [-1.0, 1.0, 0.0, -2.0]), matrix(2, 2, [1.0, 0.5, 0.0, 1.0]), matrix(2, 2, [1.0, 0.0, 1.0, 1.0]), matrix(2, 2, [0.0, 0.3, 0.2, 0.0]), 0.0)?
+    s.set_input_names(["w", "u"])?
+    s.set_output_names(["y1", "y2"])?
+    s.set_state_names(["x1", "x2"])?
+    s.set_input_delay([0.0, 0.4])?
+    let e = s.estimator(matrix(2, 1, [0.7, 1.1]), [1], [1])?
+    assert e.input_names() == ["u", "y2"] && e.output_names() == ["y2", "x1", "x2"] && e.input_delay() == [0.4, 0.0]
+    // Fed with u and with what u makes of y2, it gives y2 and the states exactly.
+    let (late, omega) = (s.clone(), [0.0f64, 1.0, 7.0])
+    late.set_input_delay([0.0, 0.0])?
+    let states = System.of(late.a.clone(), part(late.b, 0, 1, 2, 1), Matrix.identity(2), Matrix.zeros(2, 1), 0.0)?.frequency_response(omega)?
+    let (y, seen) = (late.frequency_response(omega)?, e.clone())
+    seen.set_input_delay([0.0, 0.0])?
+    let r = seen.frequency_response(omega)?
+    for k in 0u64..3 {
+        for (i, want) in [(0u64, y.at(k, 1, 1)), (1, states.at(k, 0, 0)), (2, states.at(k, 1, 0))] {
+            assert r.at(k, i, 0).add(r.at(k, i, 1).mul(y.at(k, 1, 1))).sub(want).abs() <= 1e-13
+        }
+    }
+    assert (try { let _ = s.estimator(matrix(2, 1, [0.7, 1.1]), [2], [1])?; false } catch { e => e == Error.InvalidIndex })
+    s.set_output_delay([0.0, 1.0])?
+    assert (try { let _ = s.estimator(matrix(2, 1, [0.7, 1.1]), [1], [1])?; false } catch { e => e == Error.DelayUnsupported })
+}
+
+test "filters refuse what they cannot do" {
+    let one = matrix_of(1.0)
+    // The unstable state is not seen.
+    let blind = scalar(1.0, 1.0, 0.0, 0.0, 0.0)?
+    assert (try { let _ = blind.kalman(one, one)?; false } catch { e => e == Error.NoStabilizingSolution })
+    assert (try { let _ = scalar(-1.0, 1.0, 1.0, 1.0, 0.0)?.kalman_sampled(0.1, one, one)?; false } catch { e => e == Error.NotInvertible })
+    assert (try { let _ = scalar(-1.0, 1.0, 1.0, 0.0, 0.0)?.lqg(Matrix.identity(2), Matrix.identity(2), .Regulate, .Now)?; false } catch { e => e == Error.WrongDomain })
+    // By hand: x' = w, y = x + v has P = L = 1.
+    let k = integrator()?.kalman(one, one)?
+    assert (k.x.at(0, 0) - 1.0).abs() <= 1e-14 && (k.gain.at(0, 0) - 1.0).abs() <= 1e-14
+}

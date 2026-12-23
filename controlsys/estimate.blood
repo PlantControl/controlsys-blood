@@ -1,0 +1,191 @@
+/// Kalman filters, estimators, and controllers that act on estimated states.
+namespace controlsys
+
+/// The filter for a dual regulator: its `x` is the covariance of the error, and its gain is `L`.
+priv fn dual(move found: Riccati) -> Riccati { Riccati { x: found.x.clone(), gain: found.gain.transpose(), poles: found.poles.clone(), error: found.error } }
+
+/// The gain `L` of the estimator `x' = A x + L (y - C x)` with the least error for `x' = A x + G w` and `y = C x + v`,
+/// where `qn`, `rn` and `cross` are the intensities `E(w w^T)`, `E(v v^T)` and `E(w v^T)` of white noise. The result's `x`
+/// is the covariance of the error, and its poles are those of `A - L C`. Go controlsys `Lqe`.
+pub fn lqe(a: Matrix, g: Matrix, c: Matrix, qn: Matrix, rn: Matrix, cross: Option<Matrix> = .None) -> Riccati fails { Error } {
+    if a.rows != a.cols || c.cols != a.cols { fail .DimensionMismatch }
+    kalman_gain(a, g, c, Matrix.zeros(c.rows, g.cols), qn, rn, cross, .Continuous)?
+}
+
+/// `lqe` for a model whose inputs are all noise, which may reach the outputs directly too. For a discrete model `L`
+/// predicts: it gives the estimate of the next state. Go controlsys `Kalman`.
+pub fn System.kalman(s: System, qn: Matrix, rn: Matrix, cross: Option<Matrix> = .None) -> Riccati fails { Error } {
+    if s.has_delay() { fail .DelayUnsupported }
+    kalman_gain(s.a, s.b, s.c, s.d, qn, rn, cross, if s.is_continuous() { .Continuous } else { .Discrete })?
+}
+
+priv fn kalman_gain(a: Matrix, g: Matrix, c: Matrix, h: Matrix, qn: Matrix, rn: Matrix, cross: Option<Matrix>, time: Time) -> Riccati fails { Error } {
+    let (m, p) = (g.cols, c.rows)
+    let nn = match cross {
+        .Some(v) => v.clone(),
+        .None => Matrix.zeros(m, p),
+    }
+    if g.rows != a.rows || qn.rows != m || qn.cols != m || rn.rows != p || rn.cols != p || nn.rows != m || nn.cols != p { fail .DimensionMismatch }
+    if !(g.is_finite() && qn.is_finite() && rn.is_finite() && nn.is_finite()) { fail .NotFinite }
+    if !is_symmetric(qn) || !is_symmetric(rn) { fail .NotSymmetric }
+    let through = h.mul(nn)
+    let r = symmetric_part(rn.add(1.0, through).add(1.0, through.transpose()).add(1.0, h.mul(qn).mul(h.transpose())))
+    dual(riccati(a.transpose(), c.transpose(), symmetric_part(g.mul(qn).mul(g.transpose())), r, .Some(g.mul(qn.mul(h.transpose()).add(1.0, nn))), time)?)
+}
+
+/// The filter that gets samples every `dt` of a continuous model whose inputs are all noise. `rn` is the intensity of the
+/// noise in `y`, so a sample has the covariance `rn / dt`. The gain is for the model that `c2d` gives. `NotInvertible` if
+/// the noise reaches the outputs directly, which no sample can hold. Go controlsys `Kalmd`.
+pub fn System.kalman_sampled(s: System, dt: f64, qn: Matrix, rn: Matrix) -> Riccati fails { Error } {
+    if s.has_delay() { fail .DelayUnsupported }
+    check_continuous(s, dt)?
+    let (n, m, p) = (s.states(), s.inputs(), s.outputs())
+    if qn.rows != m || qn.cols != m || rn.rows != p || rn.cols != p { fail .DimensionMismatch }
+    if !qn.is_finite() || !rn.is_finite() { fail .NotFinite }
+    if !is_symmetric(qn) || !is_symmetric(rn) { fail .NotSymmetric }
+    if norm1(s.d) != 0.0 { fail .NotInvertible }
+    if n == 0 { fail .NoStates }
+    let (moved, noise) = sampled_cost(s.a.transpose().scale(dt), symmetric_part(s.b.mul(qn).mul(s.b.transpose())).scale(dt))?
+    dual(riccati(moved, s.c.transpose(), noise, symmetric_part(rn).scale(1.0 / dt), .None, .Discrete)?)
+}
+
+/// The estimator with gain `l`. Its inputs are the inputs `known` of the model, then the outputs `sensors`; its outputs are
+/// the estimates of those outputs, then of the states. No sensors stand for all outputs. Known inputs keep their delays;
+/// others fail. Go controlsys `Estim`.
+pub fn System.estimator(s: System, l: Matrix, sensors: [u64], known: [u64]) -> System fails { Error } {
+    let n = s.states()
+    if n == 0 { fail .NoStates }
+    if s.has_internal_delay() || norm1(s.delays.path) != 0.0 { fail .DelayUnsupported }
+    for v in s.delays.output { if v != 0.0 { fail .DelayUnsupported } }
+    if !l.is_finite() { fail .NotFinite }
+    let rows = if sensors.is_empty() { [i for i in 0..s.outputs()] } else { sensors.to_vec() }
+    check_picks(rows, s.outputs())?
+    check_picks(known, s.inputs())?
+    let (p, m) = (rows.len(), known.len())
+    if l.rows != n || l.cols != p { fail .DimensionMismatch }
+    let (c, b, d) = (Matrix.zeros(p, n), Matrix.zeros(n, m), Matrix.zeros(p, m))
+    for i in 0..p {
+        for j in 0..n { c.data[i * n + j] = s.c.at(rows[i], j) }
+        for j in 0..m { d.data[i * m + j] = s.d.at(rows[i], known[j]) }
+    }
+    for i in 0..n { for j in 0..m { b.data[i * m + j] = s.b.at(i, known[j]) } }
+    let out = computed(s.a.add(-1.0, l.mul(c)), beside(b.add(-1.0, l.mul(d)), l), stacked(c, Matrix.identity(n)), blocks(d, Matrix.zeros(p, p), Matrix.zeros(n, m), Matrix.zeros(n, p)), s.dt)?
+    let measured = [s.names.output[i].clone() for i in rows]
+    let input = [s.names.input[j].clone() for j in known]
+    let output = measured.clone()
+    for v in measured { input.push(v.clone()) }
+    for v in s.names.state { output.push(v.clone()) }
+    out.names = Names { input, output, state: s.state_names() }
+    for j in 0..m { out.delays.input[j] = s.delays.input[known[j]] }
+    out
+}
+
+priv fn check_picks(which: [u64], count: u64) fails { Error } {
+    let seen = Vec.filled(count, false)
+    for i in which {
+        if i >= count || seen[i] { fail .InvalidIndex }
+        seen[i] = true
+    }
+}
+
+/// The controller `u = -k x`, where `x` is the state that an estimator with gain `l` finds from `y`. Join it to the model
+/// with positive feedback. Go controlsys `Reg`.
+pub fn System.regulator(s: System, k: Matrix, l: Matrix) -> System fails { Error } {
+    let (n, m, p) = (s.states(), s.inputs(), s.outputs())
+    if s.has_delay() { fail .DelayUnsupported }
+    if k.rows != m || k.cols != n || l.rows != n || l.cols != p { fail .DimensionMismatch }
+    if !k.is_finite() || !l.is_finite() { fail .NotFinite }
+    let a = s.a.add(-1.0, l.mul(s.c)).add(-1.0, s.b.add(-1.0, l.mul(s.d)).mul(k))
+    let out = computed(a, l.clone(), k.scale(-1.0), Matrix.zeros(m, p), s.dt)?
+    out.names = Names { input: s.output_names(), output: s.input_names(), state: s.state_names() }
+    out
+}
+
+/// What an LQG controller is given, besides the measured outputs `y`.
+pub enum Task {
+    /// Nothing. It brings the states to zero.
+    Regulate,
+    /// The references `r`, ahead of `y`. It brings `y` to them with integrators of `r - y` that `weight` weighs.
+    Track { weight: Matrix },
+    /// The same, but given `r - y` alone.
+    TrackError { weight: Matrix },
+}
+
+/// Which measurements a discrete controller uses.
+@derive(Copy, std.Eq, std.Show)
+pub enum Measured {
+    /// Those before the present one, so that there is a sample of time to compute in.
+    Before,
+    /// The present one too.
+    Now,
+}
+
+/// An LQG controller, the regulator it has, whose gain has a column for each state and then for each integrator, and its
+/// filter, whose gain predicts for a discrete model.
+pub struct Lqg { pub controller: System, pub regulator: Riccati, pub filter: Riccati, pub current: Option<CurrentGains> }
+
+/// What the present measurement adds, as gains on `y - C x - D u`: `state` to the estimate of `x`, and `process` to that of
+/// the noise now entering the states. `noise` is the gain from the latter to `-u`.
+pub struct CurrentGains { pub state: Matrix, pub process: Matrix, pub noise: Matrix }
+
+/// The controller with the least mean cost `[x; u]^T cost [x; u]` for `x' = A x + B u + w` and `y = C x + D u + v`, where `noise`
+/// is the covariance of `[w; v]`. Join it to the model with positive feedback. Go controlsys `Lqg`.
+pub fn System.lqg(s: System, cost: Matrix, noise: Matrix, task: Task = .Regulate, measured: Measured = .Before) -> Lqg fails { Error } {
+    let (n, m, p) = (s.states(), s.inputs(), s.outputs())
+    if s.has_delay() { fail .DelayUnsupported }
+    if n == 0 { fail .NoStates }
+    if m == 0 || p == 0 || cost.rows != n + m || cost.cols != n + m || noise.rows != n + p || noise.cols != n + p { fail .DimensionMismatch }
+    if measured == .Now && s.is_continuous() { fail .WrongDomain }
+    if !is_symmetric(cost) || !is_symmetric(noise) { fail .NotSymmetric }
+    let (q, r, cross) = (part(cost, 0, 0, n, n), part(cost, n, n, m, m), part(cost, 0, n, n, m))
+    let (qn, rn, nn) = (part(noise, 0, 0, n, n), part(noise, n, n, p, p), part(noise, 0, n, n, p))
+    let weight: Option<Matrix> = match task {
+        .Regulate => .None,
+        .Track { weight } => .Some(weight.clone()),
+        .TrackError { weight } => .Some(weight.clone()),
+    }
+    let regulator = match weight {
+        .Some(w) => s.lqi(diagonal(q, w), r, .Some(stacked(cross, Matrix.zeros(p, m))))?,
+        .None => s.lqr(q, r, .Some(cross))?,
+    }
+    let filter = kalman_gain(s.a, Matrix.identity(n), s.c, Matrix.zeros(p, n), qn, rn, .Some(nn.clone()), if s.is_continuous() { .Continuous } else { .Discrete })?
+    let current: Option<CurrentGains> = .None
+    let (extra, rate) = (regulator.gain.cols - n, if s.is_continuous() { 1.0f64 } else { s.dt })
+    let (on_states, on_errors) = (part(regulator.gain, 0, 0, m, n), part(regulator.gain, 0, n, m, extra))
+    // u = -on_states x - on_errors e - now (y - C x - D u)
+    let now = Matrix.zeros(m, p)
+    if measured == .Now {
+        let pc = filter.x.mul(s.c.transpose())
+        let .Some(over) = solve(symmetric_part(s.c.mul(pc).add(1.0, rn)), Matrix.identity(p)) else { fail .Singular }
+        let b = if extra == 0 { s.b.clone() } else { stacked(s.b, s.d.scale(-rate)) }
+        let bx = b.transpose().mul(regulator.x)
+        let .Some(gain) = solve(symmetric_part(bx.mul(b).add(1.0, r)), part(bx, 0, 0, m, n)) else { fail .Singular }
+        let found = CurrentGains { state: pc.mul(over), process: nn.mul(over), noise: gain }
+        now = on_states.mul(found.state).add(1.0, found.noise.mul(found.process))
+        current = .Some(move found)
+    }
+    let wanted = beside(beside(on_states.add(-1.0, now.mul(s.c)), on_errors), now).scale(-1.0)
+    let .Some(u) = solve(Matrix.identity(m).add(-1.0, now.mul(s.d)), wanted) else { fail .AlgebraicLoop }
+    let (from_states, from_y) = (part(u, 0, 0, m, n + extra), part(u, 0, n + extra, m, p))
+    let b = s.b.add(-1.0, filter.gain.mul(s.d))
+    let still = if s.is_continuous() { Matrix.zeros(extra, extra) } else { Matrix.identity(extra) }
+    let a = diagonal(s.a.add(-1.0, filter.gain.mul(s.c)), still).add(1.0, stacked(b, Matrix.zeros(extra, m)).mul(from_states))
+    let steps = Matrix.identity(extra).scale(rate)
+    let (enter, d) = (filter.gain.add(1.0, b.mul(from_y)), from_y)
+    let input = s.output_names()
+    let (into, direct) = match task {
+        .Regulate => (enter, d),
+        .Track { .. } => {
+            input = unnamed(p)
+            for v in s.names.output { input.push(v.clone()) }
+            (blocks(Matrix.zeros(n, p), enter, steps, steps.scale(-1.0)), beside(Matrix.zeros(m, p), d))
+        }
+        .TrackError { .. } => {
+            input = unnamed(p)
+            (stacked(enter.scale(-1.0), steps), d.scale(-1.0))
+        }
+    }
+    let controller = computed(a, into, from_states, direct, s.dt)?
+    controller.names = Names { input, output: s.input_names(), state: padded(s.state_names(), n + extra) }
+    Lqg { controller, regulator, filter, current }
+}
