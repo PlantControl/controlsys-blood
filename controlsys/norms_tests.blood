@@ -86,3 +86,10 @@ test "delays change a norm only where paths differ" {
     let peak = s.hinf_norm()?
     assert (peak.gain - 2.0).abs() <= 1e-9 && (peak.frequency - std.f64.PI).abs() <= 1e-4
 }
+
+test "a peak at half the sampling frequency is found, though no pole is near it" {
+    // 1 - 1/z has the gain 2 at z = -1.
+    let difference = System.of(matrix_of(0.0), matrix_of(1.0), matrix_of(-1.0), matrix_of(1.0), 0.5)?
+    let peak = difference.hinf_norm()?
+    assert (peak.gain - 2.0).abs() <= 1e-14 && peak.frequency == std.f64.PI / 0.5
+}

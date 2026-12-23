@@ -140,7 +140,10 @@ pub fn System.peak_gain(s: System) -> Peak fails { Error } {
     let first = Peak { gain: largest_singular(h.d)?, frequency: if h.is_continuous() { std.f64.INFINITY } else { 0.0 } }
     if h.states() == 0 { return Peak { gain: first.gain, frequency: 0.0 } }
 
+    // The gain mirrors at both ends, so a stretch above some level that crosses one shows a single crossing. With the
+    // ends looked at first, there is none.
     let near: Vec<f64> = [0.0]
+    if !h.is_continuous() { near.push(std.f64.PI / h.dt) }
     for p in poles {
         near.push(axis_frequency(h, p))
         if h.is_continuous() { near.push(p.abs()) }
