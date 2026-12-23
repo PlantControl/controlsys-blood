@@ -24,9 +24,9 @@ The Riccati solvers are much shorter than in Go. They check each answer in twice
 typed error rather than return one they cannot vouch for.
 
 The goal is parity with Go controlsys. `System` holds exact delays at its inputs, at its outputs, between them and
-inside it, and every connection keeps them exact. Stability, LQR, Gramians, `c2d` and `d2c` refuse
-models with internal delays for now. Time responses with
-delays in a loop use the method of steps, not an approximation.
+inside it, and every connection keeps them exact. Stability, margins and peak gains of loops with delays are certified
+between frequencies, not read off a grid. LQR, Gramians and the H2 norm refuse continuous models with delays in a loop, as
+Go does. Time responses with delays in a loop use the method of steps, not an approximation.
 
 Read [docs/porting.md](docs/porting.md) before porting a routine. The work plan is in Ergo: `ergo list`.
 Blood is pre-alpha; this repo is developed against 0.0.19.

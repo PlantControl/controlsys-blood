@@ -4,7 +4,7 @@ package main
 import "log"
 
 func main() {
-	for _, f := range []*file{luFixtures(), conditionFixtures(), choleskyFixtures(), qrFixtures(), spectrumFixtures(), sylvesterFixtures(), symmetricFixtures(), svdFixtures(), rankFixtures(), pencilFixtures(), separationFixtures(), delayFixtures(), responseFixtures(), simulateFixtures(), reduceFixtures(), zerosFixtures(), normsFixtures(), marginsFixtures(), stepInfoFixtures(), thiranFixtures(), convertFixtures(), placeFixtures(), riccatiFixtures(), rationalFixtures(), measuredFixtures(), sampledFixtures(), controlFixtures()} {
+	for _, f := range []*file{luFixtures(), conditionFixtures(), choleskyFixtures(), qrFixtures(), spectrumFixtures(), sylvesterFixtures(), symmetricFixtures(), svdFixtures(), rankFixtures(), pencilFixtures(), separationFixtures(), delayFixtures(), responseFixtures(), simulateFixtures(), reduceFixtures(), zerosFixtures(), normsFixtures(), marginsFixtures(), stepInfoFixtures(), thiranFixtures(), convertFixtures(), placeFixtures(), riccatiFixtures(), rationalFixtures(), measuredFixtures(), sampledFixtures(), loopedFixtures(), controlFixtures()} {
 		if err := f.write(); err != nil {
 			log.Fatal(err)
 		}

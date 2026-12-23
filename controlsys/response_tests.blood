@@ -228,7 +228,7 @@ test "bad delay models and frequencies are refused" {
     assert (try { let _ = System.from_delay_model(s, [1.0])?; false } catch { e => e == Error.DelayUnsupported })
     // w = z back at once: the loop has no answer without its delay.
     assert (try { let _ = s.zero_delay_approx()?; false } catch { e => e == Error.AlgebraicLoop })
-    assert (try { let _ = s.is_stable()?; false } catch { e => e == Error.DelayUnsupported })
+    assert !s.is_stable()?
     let d = System.gain(Matrix.identity(2), 0.1)?
     assert (try { let _ = System.from_delay_model(d, [0.5])?; false } catch { e => e == Error.FractionalDelay })
 }

@@ -29,9 +29,14 @@ priv fn pairs(wr: [f64], wi: [f64]) -> Vec<dblas.Complex> {
 pub fn System.poles(s: System) -> Vec<dblas.Complex> fails { Error } { eigenvalues(s.zero_delay_approx()?.a)? }
 
 /// Whether every pole is clear of the stability boundary by a relative 1e-10, as in Go controlsys.
-/// Models with internal delays are refused, because `poles` does not settle their stability.
+/// Delays inside a continuous model give it poles without end, which are counted, not found. That fails with
+/// `DelayUnsupported` if signals pass through several delays alone and keep their size, where the least change of a
+/// delay may decide.
 pub fn System.is_stable(s: System) -> bool fails { Error } {
-    if s.has_internal_delay() { fail .DelayUnsupported }
+    if s.has_internal_delay() {
+        if s.is_continuous() { return stable_with_delays(s)? }
+        return s.absorb_delay([.Internal])?.is_stable()?
+    }
     for p in s.poles()? { if !is_clear(s, p) { return false } }
     true
 }

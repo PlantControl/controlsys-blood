@@ -1,0 +1,540 @@
+/// Models with delays between points of the imaginary axis: how many poles lie beyond it, how large the gain gets and
+/// where it crosses a level. No grid is trusted: a second-order bound says what can happen between two points.
+namespace controlsys
+
+/// How far two delays may be from whole multiples of one unit, relative to the longest.
+priv const COMMON_UNIT: f64 = 1e-9
+priv const COMMON_MULTIPLE: f64 = 1000.0
+/// How many points any one search may take.
+priv const AXIS_POINTS: u64 = 400000
+/// What the gain beyond the last point may add to a peak that is only approached there.
+priv const TAIL_TOLERANCE: f64 = 1e-4
+priv const PEAK_WITH_DELAYS: f64 = 1e-9
+
+/// `M = [jw - A, -B2 e; -C2, I - D22 e]` at one frequency, with `e` the factors of the delays, and what is needed to
+/// bound the response around it.
+priv struct Local {
+    w: f64,
+    /// The angle of `det M`, up to whole turns.
+    angle: f64,
+    /// `sum(M^-1 M')` over the diagonal: how fast that angle changes, as its imaginary part.
+    turning: f64,
+    value: Vec<dblas.Complex>,
+    slope: Vec<dblas.Complex>,
+    /// Bounds on `M^-1 (M(w + r) - M)`: `first * r + second * r * r`.
+    first: Matrix,
+    second: Matrix,
+    /// The same for `C M^-1` in place of `M^-1`, and for the change of `C` itself.
+    out_first: Matrix,
+    out_second: Matrix,
+    direct_first: Matrix,
+    direct_second: Matrix,
+    inputs: Matrix,
+}
+
+priv fn zproduct(p: u64, k: u64, m: u64, a: [dblas.Complex], b: [dblas.Complex]) -> Vec<dblas.Complex> {
+    let out = Vec.filled(p * m, dblas.Complex.zero())
+    if p > 0 && k > 0 && m > 0 { dblas.zgemm(.NoTrans, .NoTrans, p, m, k, dblas.Complex.one(), a, k, b, m, dblas.Complex.zero(), mut out, m) }
+    out
+}
+
+priv fn sizes_of(rows: u64, cols: u64, values: [dblas.Complex]) -> Matrix { Matrix { rows, cols, data: [v.abs() for v in values] } }
+
+/// The inverse and the angle of the determinant, or nothing if the matrix is singular.
+priv fn inverse_and_angle(k: u64, a: [dblas.Complex]) -> Option<(Vec<dblas.Complex>, f64)> {
+    let (lu, pivots) = ([v for v in a], Vec.filled(k, 0u64))
+    if k == 0 { return .Some((lu, 0.0)) }
+    if !dlapack.zgetrf(k, k, mut lu, k, mut pivots) { return .None }
+    let angle: f64 = 0.0
+    for i in 0..k {
+        angle += std.f64.atan2(lu[i * k + i].im, lu[i * k + i].re)
+        if pivots[i] != i { angle += std.f64.PI }
+    }
+    let inverse = Vec.filled(k * k, dblas.Complex.zero())
+    for i in 0..k { inverse[i * k + i] = dblas.Complex.one() }
+    dlapack.zgetrs(.NoTrans, k, k, lu, k, pivots, mut inverse, k)
+    for v in inverse { if !v.abs1().is_finite() { return .None } }
+    .Some((inverse, angle))
+}
+
+/// Nothing at a pole.
+priv fn local(l: Looped, w: f64) -> Option<Local> fails { Error } {
+    let (n, q) = (l.h.states(), l.tau.len())
+    let (m, p, k) = (l.h.inputs() - q, l.h.outputs() - q, n + q)
+    let at = on_axis(0.0, w)?
+    let back: Vec<dblas.Complex> = []
+    for t in l.tau { back.push(delay_factor(at, t)?) }
+    let (lhs, change) = (Vec.filled(k * k, dblas.Complex.zero()), Vec.filled(k * k, dblas.Complex.zero()))
+    let bend = Matrix.zeros(k, k)
+    let enter = Vec.filled(k * m, dblas.Complex.zero())
+    for i in 0..k {
+        let row = if i < n { i } else { i - n + p }
+        let from = if i < n { l.h.a } else { l.h.c }
+        let into = if i < n { l.h.b } else { l.h.d }
+        for j in 0..n { lhs[i * k + j] = real(-from.at(row, j)) }
+        for j in 0..q {
+            let g = back[j].scale(into.at(row, m + j))
+            lhs[i * k + n + j] = g.neg()
+            // The slope of e^(-jwt) is -jt times itself, and its second derivative at most t^2.
+            change[i * k + n + j] = dblas.Complex { re: -g.im * l.tau[j], im: g.re * l.tau[j] }
+            bend.data[i * k + n + j] = 0.5 * into.at(row, m + j).abs() * l.tau[j] * l.tau[j]
+        }
+        if i < n {
+            lhs[i * k + i] = dblas.Complex { re: lhs[i * k + i].re, im: w }
+            change[i * k + i] = dblas.Complex { re: 0.0, im: 1.0 }
+        } else { lhs[i * k + i] = lhs[i * k + i].add(dblas.Complex.one()) }
+        for j in 0..m { enter[i * m + j] = real(into.at(row, j)) }
+    }
+    let .Some((inverse, angle)) = inverse_and_angle(k, lhs) else { return .None }
+    let (leave, leave_change) = (Vec.filled(p * k, dblas.Complex.zero()), Vec.filled(p * k, dblas.Complex.zero()))
+    let direct_second = Matrix.zeros(p, k)
+    for i in 0..p {
+        for j in 0..n { leave[i * k + j] = real(l.h.c.at(i, j)) }
+        for j in 0..q {
+            let g = back[j].scale(l.h.d.at(i, m + j))
+            leave[i * k + n + j] = g
+            leave_change[i * k + n + j] = dblas.Complex { re: g.im * l.tau[j], im: -g.re * l.tau[j] }
+            direct_second.data[i * k + n + j] = 0.5 * g.abs() * l.tau[j] * l.tau[j]
+        }
+    }
+    let x = zproduct(k, k, m, inverse, enter)
+    let moved = zproduct(k, k, k, inverse, change)
+    let out_moved = zproduct(p, k, k, leave, moved)
+    let value = zproduct(p, k, m, leave, x)
+    let slope = zproduct(p, k, m, leave_change, x)
+    let minus = zproduct(p, k, m, out_moved, x)
+    for i in 0..p { for j in 0..m {
+        value[i * m + j] = value[i * m + j].add(real(l.h.d.at(i, j)))
+        slope[i * m + j] = slope[i * m + j].sub(minus[i * m + j])
+    } }
+    let turning: f64 = 0.0
+    for i in 0..k { turning += moved[i * k + i].im }
+    let through = zproduct(p, k, k, leave, inverse)
+    .Some(Local {
+        w, angle, turning, value, slope, first: sizes_of(k, k, moved), second: sizes_of(k, k, inverse).mul(bend),
+        out_first: sizes_of(p, k, out_moved), out_second: sizes_of(p, k, through).mul(bend),
+        direct_first: sizes_of(p, k, leave_change), direct_second, inputs: sizes_of(k, m, x),
+    })
+}
+
+/// No less than the largest eigenvalue, in size, of any matrix with entries no larger than those of `m`.
+priv fn radius_bound(m: Matrix) -> f64 {
+    let x = Vec.filled(m.rows, 1.0f64)
+    let best = std.f64.INFINITY
+    for _ in 0..20 {
+        let (y, top, bound) = (Vec.filled(m.rows, 0.0f64), 0.0f64, 0.0f64)
+        for i in 0..m.rows {
+            for j in 0..m.rows { y[i] += m.at(i, j) * x[j] }
+            bound = std.num.max(bound, y[i] / x[i])
+            top = std.num.max(top, y[i])
+        }
+        if bound.is_nan() { return std.f64.INFINITY }
+        best = std.num.min(best, bound)
+        if top == 0.0 { return 0.0 }
+        // The mean settles at once where two entries of very different size feed each other.
+        for i in 0..m.rows { x[i] = std.num.max(std.f64.sqrt(x[i] * (y[i] / top)), 1e-100) }
+    }
+    if m.rows == 0 { 0.0 } else { best }
+}
+
+/// How far the response within `r` of the point can be from `value + slope * d`, or nothing if a pole may be that near.
+priv fn Local.rest(v: Local, r: f64) -> Option<Matrix> {
+    let p = v.first.scale(r).add(r * r, v.second)
+    if p.rows == 0 { return .Some(Matrix.zeros(v.out_first.rows, v.inputs.cols)) }
+    if !(radius_bound(p) <= 0.5) { return .None }
+    let .Some(all) = solve(Matrix.identity(p.rows).add(-1.0, p), v.inputs) else { return .None }
+    let moved = p.mul(all)
+    let first = v.out_first.add(1.0, v.direct_first).scale(r).add(r * r, v.out_second)
+    .Some(v.out_second.mul(v.inputs).scale(r * r).add(1.0, first.mul(moved)).add(r * r, v.direct_second.mul(all)))
+}
+
+/// `l` with states of even size, which keeps the bounds tight.
+priv fn even_loop(l: Looped) -> Looped fails { Error } {
+    let e = in_even_states(l.h)
+    Looped { h: computed(e.a, e.b, e.c, e.d, l.h.dt)?, tau: l.tau.clone() }
+}
+
+/// `[|A| |B2|; |C2| |D22|]` with the first rows divided by `w`: what bounds the states and signals beyond `w`.
+priv fn beyond(l: Looped, w: f64) -> Matrix {
+    let (n, q) = (l.h.states(), l.tau.len())
+    let (m, p) = (l.h.inputs() - q, l.h.outputs() - q)
+    let all = abs(blocks(l.h.a, part(l.h.b, 0, m, n, q), part(l.h.c, p, 0, q, n), part(l.h.d, p, m, q, q)))
+    for i in 0..n { for j in 0..n + q { all.data[i * (n + q) + j] /= w } }
+    all
+}
+
+/// The delays as whole multiples of one unit, if they are.
+priv fn common_unit(tau: [f64]) -> Option<(f64, Vec<f64>)> {
+    let longest: f64 = 0.0
+    for t in tau { longest = std.num.max(longest, t) }
+    let unit: f64 = 0.0
+    for t in tau {
+        let (a, b) = (std.num.max(unit, t), std.num.min(unit, t))
+        while b > COMMON_UNIT * longest {
+            let rest = a - b * (a / b).round()
+            a = b
+            b = rest.abs()
+        }
+        unit = a
+    }
+    if !(unit > 0.0) || longest / unit > COMMON_MULTIPLE { return .None }
+    let out = [(t / unit).round() for t in tau]
+    for i in 0..tau.len() { if (tau[i] - out[i] * unit).abs() > COMMON_UNIT * longest { return .None } }
+    .Some((unit, out))
+}
+
+/// The angle nearest `near` that is `angle` up to whole turns.
+priv fn unwound(angle: f64, near: f64) -> f64 {
+    let turn = 2.0 * std.f64.PI
+    angle + turn * ((near - angle) / turn).round()
+}
+
+/// Whether every pole of a continuous model with delays inside it is clear of the axis, by the same margin as without.
+/// The zeros of `det M` to the right of it are counted from the angle that `det M` turns through along it.
+priv fn stable_with_delays(s: System) -> bool fails { Error } {
+    let l = even_loop(opened(s.minimal_delays()?)?)?
+    if l.tau.is_empty() { return closed(l)?.is_stable()? }
+    let (n, q) = (l.h.states(), l.tau.len())
+    let (m, p, k) = (l.h.inputs() - q, l.h.outputs() - q, n + q)
+    let fast = part(l.h.d, p, m, q, q)
+    let at_once = radius_bound(abs(fast))
+    if at_once >= 1.0 - 1e-9 {
+        // Signals that pass through delays alone. If they grow, so does the model.
+        if common_unit(l.tau) is .Some((_, whole)) {
+            let echo = closed(Looped { h: System.gain(fast, 1.0)?, tau: whole })?
+            if !echo.is_stable()? { return false }
+        }
+        fail .DelayUnsupported
+    }
+    // Beyond `last` M cannot be singular.
+    let last = 1.0 / l.tau[0]
+    if norm1(l.h.a) > 0.0 { last = norm1(l.h.a) }
+    while radius_bound(beyond(l, last)) > 0.5 * (1.0 + at_once) {
+        last *= 2.0
+        if !last.is_finite() { fail .Overflow }
+    }
+    let least = std.num.min(0.4, 1.2 / std.f64.sqrt(k.to_f64()))
+    let (w, turned) = (0.0f64, 0.0f64)
+    let .Some(here) = local(l, 0.0)? else { return false }
+    let start = here.angle
+    let points: u64 = 0
+    while w < last {
+        let speed = radius_bound(here.first)
+        if speed * STABILITY_MARGIN * std.num.max(1.0, w) >= 1.0 { return false }
+        let step = std.num.min(least / std.num.max(speed, 1e-300), last - w)
+        while radius_bound(here.first.scale(step).add(step * step, here.second)) > 1.1 * least || diagonal_sum(here.second) * step * step > 1.0 { step *= 0.7 }
+        if w + step == w { return false }
+        let next_w = if step == last - w { last } else { w + step }
+        let .Some(next) = local(l, next_w)? else { return false }
+        turned = unwound(next.angle - start, turned + here.turning * step)
+        here = next
+        w = next_w
+        points += 1
+        if points > AXIS_POINTS { fail .NotConverged }
+    }
+    // Then fade everything but the leading terms out, which leaves (jw)^n.
+    let at = on_axis(0.0, last)?
+    let (lead, rest) = (Vec.filled(k * k, dblas.Complex.zero()), Vec.filled(k * k, dblas.Complex.zero()))
+    let all = blocks(l.h.a, part(l.h.b, 0, m, n, q), part(l.h.c, p, 0, q, n), fast)
+    for i in 0..k {
+        lead[i * k + i] = if i < n { dblas.Complex { re: 0.0, im: last } } else { dblas.Complex.one() }
+        for j in 0..k { rest[i * k + j] = if j < n { real(all.at(i, j)) } else { delay_factor(at, l.tau[j - n])?.scale(all.at(i, j)) } }
+    }
+    let kept: f64 = 1.0
+    loop {
+        let now = [lead[i].sub(rest[i].scale(kept)) for i in 0..k * k]
+        let .Some((inverse, angle)) = inverse_and_angle(k, now) else { fail .Inaccurate { estimate: 1.0 } }
+        if kept < 1.0 { turned = unwound(angle - start, turned) }
+        if kept == 0.0 { break }
+        let moved = zproduct(k, k, k, inverse, rest)
+        let step = std.num.min(least / std.num.max(radius_bound(sizes_of(k, k, moved)), 1e-300), kept)
+        for i in 0..k { turned += moved[i * k + i].im * step }
+        kept = if step == kept { 0.0 } else { kept - step }
+    }
+    let beyond_axis = 0.5 * n.to_f64() - turned / std.f64.PI
+    let estimate = (beyond_axis - beyond_axis.round()).abs()
+    if !(estimate <= 1e-3) || beyond_axis.round() < 0.0 { fail .Inaccurate { estimate: std.num.max(estimate, 1e-3) } }
+    beyond_axis.round() == 0.0
+}
+
+priv fn diagonal_sum(m: Matrix) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..m.rows { sum += m.at(i, i) }
+    sum
+}
+
+/// The largest singular value.
+priv fn gain_of(p: u64, m: u64, values: [dblas.Complex]) -> f64 fails { Error } {
+    if p == 1 || m == 1 {
+        let size: f64 = 0.0
+        for v in values { size = std.f64.hypot(size, v.abs()) }
+        return size
+    }
+    FrequencyResponse { dt: 0.0, omega: [0.0], outputs: p, inputs: m, values: values.to_vec() }.singular_values()?.at(0, 0)
+}
+
+/// The most that any response `D11 + D12 e (I - D22 e)^-1 D21` can be with `D` no larger than `d` and `e` no larger than 1.
+priv fn most(d: Matrix, m: u64, p: u64) -> Matrix fails { Error } {
+    let (q, d11) = (d.cols - m, part(d, 0, 0, p, m))
+    if q == 0 { return d11 }
+    let d22 = part(d, p, m, q, q)
+    if !(radius_bound(d22) < 1.0) { fail .DelayUnsupported }
+    let .Some(x) = solve(Matrix.identity(q).add(-1.0, d22), part(d, p, 0, q, m)) else { fail .DelayUnsupported }
+    d11.add(1.0, part(d, 0, m, p, q).mul(x))
+}
+
+/// The most that the states can add to `|D|` beyond `w`.
+priv fn direct_and_states(l: Looped, w: f64) -> Matrix {
+    let n = l.h.states()
+    let d = abs(l.h.d)
+    if n == 0 { return d }
+    let a = abs(l.h.a).scale(1.0 / w)
+    if !(radius_bound(a) <= 0.5) { return d.scale(std.f64.INFINITY) }
+    let .Some(x) = solve(Matrix.identity(n).add(-1.0, a), abs(l.h.b).scale(1.0 / w)) else { return d.scale(std.f64.INFINITY) }
+    d.add(1.0, abs(l.h.c).mul(x))
+}
+
+/// The most that the gain beyond `w` can be above that of `D` and the delays alone, or infinity if that is not known.
+priv fn tail_excess(l: Looped, w: f64) -> f64 fails { Error } {
+    let q = l.tau.len()
+    let (m, p) = (l.h.inputs() - q, l.h.outputs() - q)
+    let all = direct_and_states(l, w)
+    if !all.is_finite() { return std.f64.INFINITY }
+    try { frobenius(most(all, m, p)?.add(-1.0, most(abs(l.h.d), m, p)?)) } catch {
+        Error.DelayUnsupported => std.f64.INFINITY,
+        e => fail e,
+    }
+}
+
+/// The largest gain on `[0, last]`, if it is above `start`. Infinite at a pole.
+priv fn peak_between(l: Looped, last: f64, start: Peak) -> Peak fails { Error } {
+    let (m, p) = (l.h.inputs() - l.tau.len(), l.h.outputs() - l.tau.len())
+    let best = start
+    let open: Vec<(f64, f64)> = [(0.0, last)]
+    for w in [0.0f64, last] {
+        let .Some(v) = local(l, w)? else { return Peak { gain: std.f64.INFINITY, frequency: w } }
+        let gain = gain_of(p, m, v.value)?
+        if gain > best.gain { best = Peak { gain, frequency: w } }
+    }
+    let points: u64 = 0
+    while !open.is_empty() {
+        let (seen, next): (Vec<Local>, Vec<(f64, f64)>) = ([], [])
+        let better: Option<(f64, f64)> = .None
+        for (a, b) in open {
+            let .Some(v) = local(l, 0.5 * (a + b))? else { return Peak { gain: std.f64.INFINITY, frequency: 0.5 * (a + b) } }
+            let gain = gain_of(p, m, v.value)?
+            if gain > best.gain {
+                best = Peak { gain, frequency: v.w }
+                better = .Some((a, b))
+            }
+            seen.push(v)
+        }
+        points += open.len()
+        if points > AXIS_POINTS { fail .NotConverged }
+        if better is .Some((a, b)) { best = climbed(l, a, b, best)? }
+        let limit = best.gain * (1.0 + PEAK_WITH_DELAYS)
+        for i in 0..open.len() {
+            let (a, b) = open[i]
+            let v = seen[i]
+            let r = 0.5 * (b - a)
+            if v.rest(r) is .Some(rest) {
+                // The gain of a straight line is largest at one of its ends.
+                let doubt = frobenius(rest)
+                let after: Vec<dblas.Complex> = [v.value[e].add(v.slope[e].scale(r)) for e in 0..p * m]
+                let before: Vec<dblas.Complex> = [v.value[e].sub(v.slope[e].scale(r)) for e in 0..p * m]
+                if std.num.max(gain_of(p, m, after)?, gain_of(p, m, before)?) + doubt <= limit { continue }
+            }
+            if r <= 1e-13 * v.w || (a == 0.0 && b <= 1e-18 * last) {
+                if v.rest(r) is .None { return Peak { gain: std.f64.INFINITY, frequency: v.w } }
+                continue
+            }
+            next.push((a, v.w))
+            next.push((v.w, b))
+        }
+        open = next
+    }
+    best
+}
+
+/// The top of the hill around `from`, by golden sections of `[a, b]`.
+priv fn climbed(l: Looped, a: f64, b: f64, from: Peak) -> Peak fails { Error } {
+    let (m, p) = (l.h.inputs() - l.tau.len(), l.h.outputs() - l.tau.len())
+    let (low, high, best) = (a, b, from)
+    while high - low > 1e-9 * high {
+        let right = best.frequency - low < high - best.frequency
+        let w = if right { best.frequency + 0.382 * (high - best.frequency) } else { best.frequency - 0.382 * (best.frequency - low) }
+        if w == best.frequency { break }
+        let .Some(v) = local(l, w)? else { return Peak { gain: std.f64.INFINITY, frequency: w } }
+        let gain = gain_of(p, m, v.value)?
+        if gain > best.gain {
+            if right { low = best.frequency } else { high = best.frequency }
+            best = Peak { gain, frequency: w }
+        } else if right { high = w } else { low = w }
+    }
+    best
+}
+
+/// The largest gain that `D` and the delays reach alone, and whether that is exact or only a bound.
+priv fn direct_peak(l: Looped) -> (Peak, bool) fails { Error } {
+    let q = l.tau.len()
+    let (m, p) = (l.h.inputs() - q, l.h.outputs() - q)
+    if norm1(part(l.h.d, 0, m, p, q)) == 0.0 || norm1(part(l.h.d, p, 0, q, m)) == 0.0 { return (Peak { gain: largest_singular(part(l.h.d, 0, 0, p, m))?, frequency: 0.0 }, true) }
+    // The gain repeats after every turn of the common unit.
+    if common_unit(l.tau) is .Some((unit, whole)) {
+        let h = System.gain(l.h.d.clone(), 0.0)?
+        let turn = peak_between(Looped { h, tau: whole }, std.f64.PI, Peak { gain: 0.0, frequency: 0.0 })?
+        return (Peak { gain: turn.gain, frequency: turn.frequency / unit }, true)
+    }
+    (Peak { gain: frobenius(most(abs(l.h.d), m, p)?), frequency: std.f64.INFINITY }, false)
+}
+
+/// `peak_gain` for a continuous model with delays that change it.
+priv fn peak_with_delays(s: System) -> Peak fails { Error } {
+    let l = even_loop(pulled(s.minimal_delays()?)?)?
+    let (direct, exact) = direct_peak(l)?
+    if l.h.states() == 0 { return if exact { direct } else { fail .DelayUnsupported } }
+    let at_end = direct.gain
+    let last = 1.0 / l.tau[0]
+    if norm1(l.h.a) > 0.0 { last = norm1(l.h.a) }
+    let best = Peak { gain: 0.0, frequency: 0.0 }
+    loop {
+        best = peak_between(l, last, best)?
+        let excess = tail_excess(l, last)?
+        if at_end + excess <= best.gain * (1.0 + PEAK_WITH_DELAYS) { return best }
+        if exact && at_end >= best.gain && excess <= TAIL_TOLERANCE * at_end { return Peak { gain: at_end, frequency: std.f64.INFINITY } }
+        last *= 4.0
+        if !last.is_finite() { fail .NotConverged }
+    }
+}
+
+/// Where a single-input single-output response crosses a limit between `from` and `to`, by rising frequency.
+priv fn crossings_between(l: Looped, limit: Limit, from: f64, to: f64) -> Vec<f64> fails { Error } {
+    let out: Vec<f64> = []
+    let open: Vec<(f64, f64)> = [(from, to)]
+    let points: u64 = 0
+    while !open.is_empty() {
+        let last = open.len() - 1
+        let (a, b) = open[last]
+        open.truncate(last)
+        points += 1
+        if points > AXIS_POINTS { fail .NotConverged }
+        let (c, r) = (0.5 * (a + b), 0.5 * (b - a))
+        let tiny = r <= 1e-11 * c || b <= 1e-14 * to
+        if local(l, c)? is .Some(v) {
+            if v.rest(r) is .Some(rest) {
+                let (f, slope, doubt) = near_limit(limit, v, r, rest.at(0, 0))
+                // A little more than the bound, or a crossing right at an end would be lost from both sides.
+                if f.abs() > (slope.abs() * r + doubt) * (1.0 + 1e-9) { continue }
+                if v.rest(2.0 * r) is .Some(wide) {
+                    let (_, _, more) = near_limit(limit, v, 2.0 * r, wide.at(0, 0))
+                    // It rises or falls all the way, so it crosses once or not at all.
+                    if slope.abs() * r > more {
+                        if one_crossing(l, limit, a, b)? is .Some(w) { if a > 0.0 || w > 1e-9 * b { out.push(w) } }
+                        continue
+                    }
+                }
+                if tiny {
+                    let size = if limit is .Phase { v.value[0].abs() } else { 1.0 }
+                    let new = if out.is_empty() { true } else { c - out[out.len() - 1] > SAME_CROSSING * c }
+                    if new && a > 0.0 && f.abs() <= TOUCHING * size { out.push(c) }
+                    continue
+                }
+            }
+        }
+        if tiny { continue }
+        open.push((c, b))
+        open.push((a, c))
+    }
+    out
+}
+
+/// What is zero at the limit, its slope, and a bound on what is left within `r`.
+priv fn near_limit(limit: Limit, v: Local, r: f64, rest: f64) -> (f64, f64, f64) {
+    let (g, d) = (v.value[0], v.slope[0])
+    match limit {
+        .Phase => (g.im, d.im, rest),
+        .Gain { level } => {
+            let (size, rate) = (g.abs() / level, d.abs() / level)
+            let e = rest / level
+            (size * size - 1.0, 2.0 * (g.re * d.re + g.im * d.im) / (level * level), rate * rate * r * r + 2.0 * (size + rate * r) * e + e * e)
+        },
+    }
+}
+
+priv fn one_crossing(l: Looped, limit: Limit, a: f64, b: f64) -> Option<f64> fails { Error } {
+    let .Some(first) = local(l, a)? else { return .None }
+    let .Some(end) = local(l, b)? else { return .None }
+    let below = near_limit(limit, first, 0.0, 0.0).0 < 0.0
+    if below == (near_limit(limit, end, 0.0, 0.0).0 < 0.0) { return .None }
+    let (low, high) = (a, b)
+    loop {
+        let c = 0.5 * (low + high)
+        if c <= low || c >= high { return .Some(c) }
+        let .Some(v) = local(l, c)? else { return .None }
+        if (near_limit(limit, v, 0.0, 0.0).0 < 0.0) == below { low = c } else { high = c }
+    }
+}
+
+/// The least and the most gain a loop can have beyond `w`, given it without the delays outside it.
+priv fn gains_beyond(l: Looped, w: f64) -> (f64, f64) fails { Error } {
+    let q = l.tau.len()
+    let all = direct_and_states(l, w)
+    if !all.is_finite() { return (0.0, std.f64.INFINITY) }
+    let high = try { most(all, l.h.inputs() - q, l.h.outputs() - q)?.at(0, 0) } catch {
+        Error.DelayUnsupported => std.f64.INFINITY,
+        e => fail e,
+    }
+    (std.num.max(2.0 * l.h.d.at(0, 0).abs() - high, 0.0), high)
+}
+
+/// The gain and phase crossovers of a continuous loop with delays. There may be no end of phase crossovers: they are
+/// given up to where none beyond can have a gain margin nearer zero, or gains stay below -60 dB.
+priv fn margins_with_delays(s: System) -> (Vec<Crossover>, Vec<Crossover>) fails { Error } {
+    let bare = s.minimal_delays()?
+    bare.delays = no_delays(1, 1)
+    let (within, whole) = (even_loop(opened(bare)?)?, even_loop(pulled(s.minimal_delays()?)?)?)
+    let start = if whole.tau.is_empty() { 1.0 } else { 1.0 / whole.tau[0] }
+    if norm1(whole.h.a) > 0.0 { start = norm1(whole.h.a) }
+    let (gain, phase): (Vec<Crossover>, Vec<Crossover>) = ([], [])
+    let (from, to, nearest) = (0.0f64, start, std.f64.INFINITY)
+    let gains_done = false
+    loop {
+        if !gains_done {
+            for w in crossings_between(within, .Gain { level: 1.0 }, from, to)? {
+                phase.push(Crossover { margin: phase_margin(s.frequency_response([w])?.at(0, 0, 0)), frequency: w })
+            }
+        }
+        for w in crossings_between(whole, .Phase, from, to)? {
+            let g = s.frequency_response([w])?.at(0, 0, 0)
+            if g.re >= 0.0 { continue }
+            let margin = -20.0 * std.f64.log10(g.abs())
+            nearest = std.num.min(nearest, margin.abs())
+            gain.push(Crossover { margin, frequency: w })
+        }
+        let (low, high) = gains_beyond(within, to)?
+        if high < 1.0 || low > 1.0 { gains_done = true }
+        let far = if high < 1.0 { -20.0 * std.f64.log10(high) } else if low > 1.0 { 20.0 * std.f64.log10(low) } else { 0.0 }
+        if gains_done && (far >= 60.0 || far >= nearest - 1e-3) { return (gain, phase) }
+        from = to
+        to *= 2.0
+        if !(to <= 1e12 * start) { fail .DelayUnsupported }
+    }
+}
+
+/// `bandwidth` of a continuous model with delays inside it.
+priv fn bandwidth_with_delays(s: System, level: f64) -> f64 fails { Error } {
+    let bare = s.minimal_delays()?
+    bare.delays = no_delays(1, 1)
+    let l = even_loop(opened(bare)?)?
+    let start = if l.tau.is_empty() { 1.0 } else { 1.0 / l.tau[0] }
+    if norm1(l.h.a) > 0.0 { start = norm1(l.h.a) }
+    let (from, to) = (0.0f64, start)
+    loop {
+        let found = crossings_between(l, .Gain { level }, from, to)?
+        if !found.is_empty() { return found[0] }
+        if gains_beyond(l, to)?.0 > level { return std.f64.INFINITY }
+        from = to
+        to *= 2.0
+        if !(to <= 1e12 * start) { fail .DelayUnsupported }
+    }
+}

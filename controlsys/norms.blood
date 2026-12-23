@@ -19,9 +19,13 @@ priv fn frobenius(m: Matrix) -> f64 { dlapack.dlange(.Frobenius, m.rows, m.cols,
 
 /// The root mean square size of the output for white noise of unit intensity at every input. Infinite for
 /// an unstable model, and for a continuous one with direct feedthrough. Delays outside the model make no
-/// difference; those inside are refused. Go controlsys `Norm(sys, 2)`.
+/// difference; those inside a continuous model are refused. Go controlsys `Norm(sys, 2)`.
 pub fn System.h2_norm(s: System) -> f64 fails { Error } {
     if !s.is_stable()? { return std.f64.INFINITY }
+    if s.has_internal_delay() {
+        if s.is_continuous() { fail .DelayUnsupported }
+        return s.absorb_delay([.Internal])?.h2_norm()?
+    }
     let direct = frobenius(s.d)
     if s.is_continuous() && direct > 0.0 { return std.f64.INFINITY }
     let h = s.connected_states()?
@@ -38,14 +42,16 @@ pub fn System.h2_norm(s: System) -> f64 fails { Error } {
 
 /// The covariance of the outputs, once settled, for white noise at the inputs of covariance `w` (intensity,
 /// for a continuous model). For a continuous model, entries that the noise reaches directly are infinite.
-/// Delays outside the model must be the same on every path; those inside are refused. Go controlsys `Covar`.
+/// Delays between outputs count, but those inside a continuous model are refused. Go controlsys `Covar`.
 pub fn System.covariance(s: System, w: Matrix) -> Matrix fails { Error } {
     if w.rows != s.inputs() || w.cols != s.inputs() { fail .DimensionMismatch }
     if !w.is_finite() { fail .NotFinite }
     if w != w.transpose() { fail .NotSymmetric }
     if !s.is_stable()? { fail .Unstable }
     let delay = s.total_delay()?.data
-    for t in delay { if t != delay[0] { fail .DelayUnsupported } }
+    let alike = !s.has_internal_delay()
+    for t in delay { if t != delay[0] { alike = false } }
+    if !alike { return if s.is_continuous() { shifted_covariance(s, w)? } else { s.absorb_delay([.All])?.covariance(w)? } }
     let direct = symmetric_part(s.d.mul(w).mul(s.d.transpose()))
     if !direct.is_finite() { fail .Overflow }
     let h = s.connected_states()?
@@ -60,6 +66,45 @@ pub fn System.covariance(s: System, w: Matrix) -> Matrix fails { Error } {
     out
 }
 
+/// `covariance` of a continuous model whose paths have different delays.
+priv fn shifted_covariance(s: System, w: Matrix) -> Matrix fails { Error } {
+    if s.has_internal_delay() { fail .DelayUnsupported }
+    let (n, m, p, delay) = (s.states(), s.inputs(), s.outputs(), s.total_delay()?)
+    // One copy of the states for each input, which tells what each input does to them.
+    let (a, b) = (Matrix.zeros(m * n, m * n), Matrix.zeros(m * n, m))
+    for k in 0..m {
+        put(mut a, k * n, k * n, s.a)
+        for i in 0..n { b.data[(k * n + i) * m + k] = s.b.at(i, k) }
+    }
+    let q = symmetric_part(b.mul(w).mul(b.transpose()))
+    let x = if norm1(q) > 0.0 { lyap(a, q)? } else { Matrix.zeros(m * n, m * n) }
+    let (out, terms) = (Matrix.zeros(p, p), 0.0f64)
+    for i in 0..p { for j in 0..=i {
+        let (sum, instant) = (0.0f64, 0.0f64)
+        for k in 0..m { for l in 0..m {
+            let (ci, cj) = (part(s.c, i, 0, 1, n), part(s.c, j, 0, 1, n))
+            let lag = delay.at(j, l) - delay.at(i, k)
+            let step = expm(s.a.scale(lag.abs()))?
+            // The later path sees older states.
+            let early = part(x, k * n, l * n, n, n)
+            let v = if lag >= 0.0 { ci.mul(step).mul(early).mul(cj.transpose()) } else { ci.mul(early).mul(step.transpose()).mul(cj.transpose()) }
+            sum += v.at(0, 0)
+            terms += v.at(0, 0).abs()
+            if lag == 0.0 { instant += s.d.at(i, k) * w.at(k, l) * s.d.at(j, l) }
+            let (from_d, from_state) = (if lag < 0.0 { s.d.at(i, k) * w.at(k, l) } else { 0.0 }, if lag > 0.0 { s.d.at(j, l) * w.at(k, l) } else { 0.0 })
+            if from_d != 0.0 { sum += from_d * cj.mul(step).mul(part(s.b, 0, l, n, 1)).at(0, 0) }
+            if from_state != 0.0 { sum += from_state * ci.mul(step).mul(part(s.b, 0, k, n, 1)).at(0, 0) }
+        } }
+        if instant != 0.0 { sum = instant * std.f64.INFINITY }
+        out.data[i * p + j] = sum
+        out.data[j * p + i] = sum
+    } }
+    let size: f64 = 0.0
+    for v in out.data { if v.is_finite() { size = std.num.max(size, v.abs()) } }
+    if !(terms <= size * ACCURACY / EPS) { fail .Inaccurate { estimate: terms * EPS / size } }
+    out
+}
+
 /// The largest gain of a model over all frequencies and directions of its input.
 @derive(Copy, std.Eq, std.Show)
 pub struct Peak {
@@ -69,7 +114,8 @@ pub struct Peak {
 }
 
 /// The largest gain of a stable model, to a relative 1e-10. Both numbers are infinite for an unstable one.
-/// Delays that act on whole inputs and outputs make no difference; others are refused. Go controlsys `HinfNorm`.
+/// With delays that change the gain, to 1e-9, or to 1e-4 where the gain only comes near its peak as the frequency
+/// grows. Go controlsys `HinfNorm`.
 pub fn System.hinf_norm(s: System) -> Peak fails { Error } {
     if !s.is_stable()? { return Peak { gain: std.f64.INFINITY, frequency: std.f64.INFINITY } }
     s.peak_gain()?
@@ -78,8 +124,10 @@ pub fn System.hinf_norm(s: System) -> Peak fails { Error } {
 /// `hinf_norm` without regard to stability, but infinite for a pole on the stability boundary. Go
 /// controlsys `Norm(sys, Inf)`.
 pub fn System.peak_gain(s: System) -> Peak fails { Error } {
-    if s.has_internal_delay() || path_groups(s.delays.path).len() > 1 { fail .DelayUnsupported }
     if s.inputs() == 0 || s.outputs() == 0 { return Peak { gain: 0.0, frequency: 0.0 } }
+    if s.has_internal_delay() || path_groups(s.delays.path).len() > 1 {
+        return if s.is_continuous() { peak_with_delays(s)? } else { s.absorb_delay([.All])?.peak_gain()? }
+    }
     let h = delayed(s.clone(), no_delays(s.outputs(), s.inputs()))
     let poles = h.poles()?
     for p in poles {

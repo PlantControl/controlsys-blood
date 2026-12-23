@@ -31,11 +31,16 @@ priv fn check_loop(s: System) fails { Error } {
 
 /// Finds every crossover, however close together, because they come from the model itself and not from a
 /// grid of frequencies. Frequency 0 is never one, and a gain or phase that stays at its limit has none.
-/// Models with delays are refused. Go controlsys `AllMargin`.
+/// With delays in continuous time there may be gain margins without end: those are left out from where none can be
+/// nearer zero than the ones given. Go controlsys `AllMargin`.
 pub fn System.all_margins(s: System) -> Margins fails { Error } {
     check_loop(s)?
-    if s.has_delay() { fail .DelayUnsupported }
+    if s.has_delay() && !s.is_continuous() { return s.absorb_delay([.All])?.all_margins()? }
     let stable = feedback(s, System.gain(Matrix.identity(1), s.dt)?, .Negative)?.is_stable()?
+    if s.has_delay() {
+        let (gain, phase) = margins_with_delays(s)?
+        return Margins { gain, phase, stable }
+    }
     let (even, continuous) = (in_even_states(s), s.is_continuous())
     let gain: Vec<Crossover> = []
     let phase: Vec<Crossover> = []
@@ -146,14 +151,15 @@ priv fn narrowed(s: System, limit: Limit, from: f64, to: f64, before: f64) -> Op
 }
 
 /// The first frequency at which the gain falls `drop` decibels below its value at DC, usually 3. Infinite if
-/// it never does. Delays inside the model are refused. Go controlsys `Bandwidth`.
+/// it never does. Go controlsys `Bandwidth`.
 pub fn System.bandwidth(s: System, drop: f64) -> f64 fails { Error } {
     check_loop(s)?
     if !drop.is_finite() || drop <= 0.0 { fail .InvalidTolerance }
-    if s.has_internal_delay() { fail .DelayUnsupported }
+    if s.has_internal_delay() && !s.is_continuous() { return s.absorb_delay([.Internal])?.bandwidth(drop)? }
     let dc = s.dc_gain()?.at(0, 0).abs()
-    if dc == 0.0 || s.states() == 0 { return std.f64.INFINITY }
     let level = dc * std.f64.pow(10.0, -drop / 20.0)
+    if dc > 0.0 && s.has_internal_delay() { return bandwidth_with_delays(s, level)? }
+    if dc == 0.0 || s.states() == 0 { return std.f64.INFINITY }
     let found = passes(s, crossings(in_even_states(s), s.is_continuous(), level)?, .Gain { level })?
     if found.is_empty() { std.f64.INFINITY } else { found[0] }
 }
@@ -175,12 +181,11 @@ pub struct DiskMargin {
 }
 
 /// `skew` favours an increase of the gain when above 0 and a decrease when below; 0 treats both alike, and
-/// 1 gives the margin that the sensitivity alone implies. Models with delays are refused. Go controlsys
+/// 1 gives the margin that the sensitivity alone implies. Go controlsys
 /// `DiskMarginSkew`.
 pub fn System.disk_margin(s: System, skew: f64) -> DiskMargin fails { Error } {
     check_loop(s)?
     if !skew.is_finite() { fail .NotFinite }
-    if s.has_delay() { fail .DelayUnsupported }
     let sensitivity = feedback(System.gain(Matrix.identity(1), s.dt)?, s, .Negative)?
     let peak = sensitivity.hinf_norm()?
     if peak.gain == std.f64.INFINITY {

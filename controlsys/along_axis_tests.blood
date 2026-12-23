@@ -1,0 +1,128 @@
+namespace controlsys
+
+/// `gain * e^(-delay s) / (s + pole)` closed on itself.
+priv fn late_loop(pole: f64, gain: f64, delay: f64) -> System fails { Error } {
+    let s = scalar(-pole, 1.0, gain, 0.0, 0.0)?
+    s.set_input_delay([delay])?
+    feedback(s, System.gain(Matrix.identity(1), 0.0)?, .Negative)?
+}
+
+test "loops with delays lose their stability where theory says" {
+    let near = 1e-6
+    // An integrator with gain k and delay 1 is stable for k < pi/2.
+    assert late_loop(0.0, 0.5 * std.f64.PI * (1.0 - near), 1.0)?.is_stable()?
+    assert !late_loop(0.0, 0.5 * std.f64.PI * (1.0 + near), 1.0)?.is_stable()?
+    // x' = -x - 2 x(t - T), up to T = acos(-1/2) / sqrt(3).
+    let most_delay = 2.0 * std.f64.PI / 3.0 / std.f64.sqrt(3.0)
+    assert late_loop(1.0, 2.0, most_delay * (1.0 - near))?.is_stable()?
+    assert !late_loop(1.0, 2.0, most_delay * (1.0 + near))?.is_stable()?
+    // An unstable plant, up to T = acos(1/2) / sqrt(3), and with too little gain.
+    assert late_loop(-1.0, 2.0, 0.5 * most_delay * (1.0 - near))?.is_stable()?
+    assert !late_loop(-1.0, 2.0, 0.5 * most_delay * (1.0 + near))?.is_stable()?
+    assert !late_loop(-1.0, 0.9, 0.1)?.is_stable()?
+    // A gain below 1 is stable for any delay, and rates may be far apart.
+    assert late_loop(1.0, 0.99, 300.0)?.is_stable()?
+    assert late_loop(1e4, 0.99e4, 1.0)?.is_stable()?
+}
+
+test "a loop that passes signals straight round is stable only below a gain of 1" {
+    let unit = System.gain(Matrix.identity(1), 0.0)?
+    for (d, stable) in [(0.5f64, true), (0.95, true), (1.05, false), (-1.5, false)] {
+        // d (s + 2) / (s + 1) e^-s, whose gain falls from 2 d to d.
+        let s = scalar(-1.0, 1.0, d, d, 0.0)?
+        s.set_input_delay([1.0])?
+        if d == 0.95 { s.c = matrix(1, 1, [-0.5]) }
+        assert feedback(s, unit, .Negative)?.is_stable()? == stable
+    }
+    // Two echoes of 0.7: steady if the delays were exact, but not for good.
+    let h = System.of(Matrix.zeros(0, 0), Matrix.zeros(0, 3), Matrix.zeros(3, 0), matrix(3, 3, [0.0, 1.0, 0.0, 1.0, -0.7, -0.7, 1.0, -0.7, -0.7]), 0.0)?
+    assert (try { let _ = System.from_delay_model(h, [1.0, 2.0])?.is_stable()?; false } catch { e => e == Error.DelayUnsupported })
+}
+
+test "delayed loops match Go controlsys" {
+    for t in late_fixtures() {
+        let s = System.of(matrix(3, 3, t.a), matrix(3, 2, t.b), matrix(2, 3, t.c), Matrix.zeros(2, 2), t.dt)?
+        s.set_input_delay(t.input)?
+        s.set_output_delay(t.output)?
+        let closed_loop = feedback(s, System.gain(Matrix.identity(2).scale(t.gain), t.dt)?, .Negative)?
+        assert closed_loop.is_stable()? == t.stable
+        let peak = closed_loop.hinf_norm()?.gain
+        assert if t.stable { (peak - t.peak).abs() <= 2e-9 * t.peak } else { peak == std.f64.INFINITY }
+
+        let one = System.of(s.a.clone(), part(s.b, 0, 0, 3, 1).scale(t.gain), part(s.c, 0, 0, 1, 3), Matrix.zeros(1, 1), t.dt)?
+        one.set_input_delay(t.input[0..1])?
+        let margin = one.margin()?
+        let (gain, phase) = (margin.gain ?? Crossover { margin: 999.0, frequency: 999.0 }, margin.phase ?? Crossover { margin: 999.0, frequency: 999.0 })
+        assert (gain.margin - t.gain_margin).abs() <= 1e-8 && (gain.frequency - t.gain_at).abs() <= 1e-8
+        assert (phase.margin - t.phase_margin).abs() <= 1e-7 && (phase.frequency - t.phase_at).abs() <= 1e-8
+
+        s.set_path_delay(matrix(2, 2, t.path))?
+        assert off(s.covariance(matrix(2, 2, [2.0, 0.5, 0.5, 1.0]))?, t.covariance) <= 1e-10
+    }
+}
+
+test "every crossover of a loop with a delay is found" {
+    let s = integrator()?
+    s.set_input_delay([1.0])?
+    let all = s.all_margins()?
+    assert all.stable && all.phase.len() == 1
+    assert (all.gain[0].margin - 20.0 * std.f64.log10(0.5 * std.f64.PI)).abs() <= 1e-12
+    assert (all.gain[0].frequency - 0.5 * std.f64.PI).abs() <= 1e-12
+    assert (all.phase[0].margin - (90.0 - 180.0 / std.f64.PI)).abs() <= 1e-12 && (all.phase[0].frequency - 1.0).abs() <= 1e-12
+    // A resonance as thin as 1e-6 crosses twice, though the delay turns the phase many times.
+    let thin = System.of(matrix(2, 2, [0.0, 1.0, -1.0, -2e-6]), matrix(2, 1, [0.0, 1.0]), matrix(1, 2, [1e-3, 0.0]), Matrix.zeros(1, 1), 0.0)?
+    thin.set_input_delay([40.0])?
+    let found = thin.all_margins()?.phase
+    assert found.len() == 2 && (found[0].frequency - std.f64.sqrt(0.999)).abs() <= 1e-8 && (found[1].frequency - std.f64.sqrt(1.001)).abs() <= 1e-8
+}
+
+test "a peak that only fast signals reach is found, and disks and bandwidth allow for delays" {
+    // [1 1; 1 -e^-s] / (s / 100 + 1) reaches 2 / |1 + j pi / 100| or so near pi.
+    let s = System.of(Matrix.identity(2).scale(-100.0), Matrix.identity(2).scale(100.0), matrix(2, 2, [1.0, 1.0, 1.0, -1.0]), Matrix.zeros(2, 2), 0.0)?
+    s.set_path_delay(matrix(2, 2, [0.0, 0.0, 0.0, 1.0]))?
+    let peak = s.hinf_norm()?
+    let grid = [2.5 + 0.0005 * k.to_f64() for k in 0u64..2500]
+    let scan = s.frequency_response(grid)?.singular_values()?
+    let top: f64 = 0.0
+    for k in 0..scan.rows { top = std.num.max(top, scan.at(k, 0)) }
+    assert peak.gain >= top && peak.gain <= top * (1.0 + 1e-7)
+
+    // 1 / |1 + e^(-jw) / (jw)| from its definition.
+    let late = integrator()?
+    late.set_input_delay([1.0])?
+    let least: f64 = 1.0
+    for k in 0u64..40000 {
+        let w = 1.0 + 0.00002 * k.to_f64()
+        least = std.num.min(least, dblas.Complex { re: 1.0 - std.f64.sin(w) / w, im: -std.f64.cos(w) / w }.abs())
+    }
+    assert (late.disk_margin(1.0)?.alpha - least).abs() <= 1e-8
+
+    // The closed loop falls to -3 dB where |jw + e^-jw / 2| = 1 / 2 * sqrt(2) or so.
+    let loop_width = late_loop(0.0, 0.5, 1.0)?.bandwidth(3.0)?
+    let size = dblas.Complex { re: 0.5 * std.f64.cos(loop_width), im: loop_width - 0.5 * std.f64.sin(loop_width) }.abs()
+    assert (0.5 / size - std.f64.pow(10.0, -0.15)).abs() <= 1e-12
+}
+
+test "many states are counted right, however far the angle turns" {
+    for (last, stable) in [(-1.0f64, true), (1.0, false)] {
+        let a = Matrix.identity(30).scale(-1.0)
+        a.data[899] = last
+        let (b, c) = (Matrix.zeros(30, 2), Matrix.zeros(2, 30))
+        b.data[0] = 1.0
+        b.data[3] = 1.0
+        c.data[0] = 1.0
+        c.data[30 + 1] = 0.5
+        let d = Matrix.zeros(2, 2)
+        assert System.from_delay_model(System.of(move a, move b, move c, move d, 0.0)?, [0.7])?.is_stable()? == stable
+    }
+}
+
+test "noise that arrives directly meets the states it moved" {
+    // y1 = w(t - T1) and y2 = x(t - T2) with x' = -x + w: they share e^-(T1 - T2) if y1 is the later.
+    for (first, second, shared) in [(1.5f64, 0.5f64, std.f64.exp(-1.0)), (0.5, 1.5, 0.0)] {
+        let s = System.of(matrix(1, 1, [-1.0]), matrix(1, 1, [1.0]), matrix(2, 1, [0.0, 1.0]), matrix(2, 1, [1.0, 0.0]), 0.0)?
+        s.set_output_delay([first, second])?
+        let p = s.covariance(Matrix.identity(1))?
+        assert (p.at(0, 1) - shared).abs() <= 1e-15 && (p.at(1, 1) - 0.5).abs() <= 1e-15 && p.at(0, 0) == std.f64.INFINITY
+    }
+}

@@ -75,7 +75,7 @@ test "noise through known models" {
     assert (try { let _ = part_direct.covariance(Matrix.identity(2))?; false } catch { e => e == Error.DimensionMismatch })
 }
 
-test "delays that change a norm are refused, and others make no difference" {
+test "delays change a norm only where paths differ" {
     // [1 1; 1 -1] has gain sqrt(2), but with one path delayed it reaches 2.
     let s = System.gain(matrix(2, 2, [1.0, 1.0, 1.0, -1.0]), 0.0)?
     s.set_input_delay([1.0, 0.0])?
@@ -83,6 +83,6 @@ test "delays that change a norm are refused, and others make no difference" {
     s.set_path_delay(matrix(2, 2, [1.0, 2.0, 0.0, 1.0]))?
     assert (s.hinf_norm()?.gain - std.f64.sqrt(2.0)).abs() <= 1e-15
     s.set_path_delay(matrix(2, 2, [0.0, 0.0, 0.0, 1.0]))?
-    assert (try { let _ = s.hinf_norm()?; false } catch { e => e == Error.DelayUnsupported })
-    assert (try { let _ = s.covariance(Matrix.identity(2))?; false } catch { e => e == Error.DelayUnsupported })
+    let peak = s.hinf_norm()?
+    assert (peak.gain - 2.0).abs() <= 1e-9 && (peak.frequency - std.f64.PI).abs() <= 1e-4
 }
