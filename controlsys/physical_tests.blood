@@ -13,7 +13,7 @@ priv fn mass(name: str, m: f64) -> Component fails { Error } {
 /// Resistance between two ports: `v1 - v2 = r i1` and `i1 + i2 = 0`.
 priv fn resistor(name: str, r: f64) -> Component fails { Error } {
     let model = Descriptor.of(Matrix.zeros(2, 2), matrix(2, 2, [1.0, -1.0, 0.0, 0.0]), matrix(2, 2, [-r, 0.0, 1.0, 1.0]), Matrix.identity(2), Matrix.zeros(2, 2), 0.0)?
-    Component { name: name.clone(), model, ports: [Port { name: "a", kind: .Effort, inputs: [0], outputs: [0] }, Port { name: "b", kind: .Effort, inputs: [1], outputs: [1] }] }
+    Component { name: name.clone(), model: model.clone(), ports: [Port { name: "a", kind: .Effort, inputs: [0], outputs: [0] }, Port { name: "b", kind: .Effort, inputs: [1], outputs: [1] }] }
 }
 
 test "a mass on a spring and damper has its textbook transfer function" {
@@ -53,4 +53,36 @@ test "joints that make no sense are refused" {
     // Two masses joined move as one.
     let f = assemble([a, b], [ab])?.system()?.response_at(at(1.0, 0.0))?
     for v in f { assert (v.re - 0.5).abs() <= 1e-14 }
+}
+
+priv fn delayed_part(name: str, model: Descriptor) -> Component {
+    Component { name: name.clone(), model: model.clone(), ports: [Port { name: "end", kind: .Displacement, inputs: [1], outputs: [1] }] }
+}
+
+test "parts with delays of every kind join as their responses say" {
+    for dt in [0.0f64, 0.1] {
+        let (first, plain, third) = (part_of(dt, true, true, 4.0)?, part_of(dt, false, false, 9.0)?, part_of(dt, true, false, 2.0)?)
+        let parts = [delayed_part("a", first), delayed_part("b", plain), delayed_part("c", third)]
+        let whole = assemble(parts, [Joint.Between { from: "a.end", to: "b.end" }])?
+        let last = assemble(parts, [Joint.Between { from: "b.end", to: "c.end" }])?
+        assert whole.input_names() == ["a.input1", "b.input1", "c.input1", "c.input2"] && whole.has_internal_delay()
+        for w in [0.2f64, 2.3] {
+            let point = if dt == 0.0 { at(0.0, w) } else { at(std.f64.cos(w * dt), std.f64.sin(w * dt)) }
+            let (f, g, h) = (first.response_at(point)?, plain.response_at(point)?, third.response_at(point)?)
+            let y = whole.response_at(point)?
+            let pair = joined_pair(f, g)
+            for i in 0..2 { for j in 0..2 { assert y[i * 4 + j].sub(pair[i * 2 + j]).abs() <= 1e-9 * (1.0 + pair[i * 2 + j].abs()) } }
+            // The part that is not joined stays as it is.
+            for i in 0..2 { for j in 0..2 { assert y[(2 + i) * 4 + 2 + j].sub(h[i * 2 + j]).abs() <= 1e-9 && y[i * 4 + 2 + j].abs() == 0.0 } }
+            let (z, other) = (last.response_at(point)?, joined_pair(g, h))
+            for i in 0..2 { for j in 0..2 { assert z[(2 + i) * 4 + 2 + j].sub(other[i * 2 + j]).abs() <= 1e-9 * (1.0 + other[i * 2 + j].abs()) } }
+        }
+    }
+}
+
+/// Two models whose second signals are joined: `f1 + f2 = 0` and `x1 = x2`, so `f1 = (g21 u2 - f21 u1) / (f22 + g22)`.
+priv fn joined_pair(f: [dblas.Complex], g: [dblas.Complex]) -> Vec<dblas.Complex> {
+    let sum = f[3].add(g[3])
+    let (from1, from2) = (f[2].div(sum), g[2].div(sum))
+    [f[0].sub(f[1].mul(from1)), f[1].mul(from2), g[1].mul(from1), g[0].sub(g[1].mul(from2))]
 }

@@ -200,10 +200,3 @@ test "a delayed transfer function and its descriptor model go back and forth" {
     assert gap(g, f.frequency_response([0.0, 0.4, 3.0])?)? <= 1e-13
     assert g.transfer_function()?.delay().data == [0.7]
 }
-
-test "parts with delays are not joined" {
-    let late = scalar(-1.0, 1.0, 1.0, 0.0, 0.0)?
-    late.set_input_delay([1.0])?
-    let c = Component { name: "late", model: late.descriptor(), ports: [Port { name: "a", kind: .Effort, inputs: [0], outputs: [0] }] }
-    assert (try { let _ = assemble([c], [.Ground { port: "late.a" }])?; false } catch { e => e == Error.DelayUnsupported })
-}
