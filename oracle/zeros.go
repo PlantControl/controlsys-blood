@@ -13,7 +13,7 @@ func zerosFixtures() *file {
 		path: "../controlsys/zeros_fixtures_tests.blood", namespace: "controlsys", typ: "ZeroSet", source: "controlsys v2.5.2-0.20261217",
 		fields: []string{
 			"m: u64", "p: u64", "dt: f64", "a: Vec<f64>", "b: Vec<f64>", "c: Vec<f64>", "d: Vec<f64>",
-			"zeros: Vec<f64>", "rank: u64", "poles: Vec<f64>", "damping: Vec<f64>",
+			"zeros: Vec<f64>", "rank: u64", "poles: Vec<f64>", "damping: Vec<f64>", "grid: Vec<f64>",
 		},
 	}
 	rnd := rand.New(rand.NewPCG(121, 122))
@@ -44,7 +44,7 @@ func zerosFixtures() *file {
 			damping = append(damping, p.Wn, p.Zeta, p.Tau)
 		}
 		f.add(strconv.Itoa(s.m), strconv.Itoa(s.p), float(s.dt), floats(a), floats(b), floats(c), floats(d),
-			pairs(z.Zeros), strconv.Itoa(z.Rank), pairs(poles), floats(damping))
+			pairs(z.Zeros), strconv.Itoa(z.Rank), pairs(poles), floats(damping), floats(must(sys.DefaultFrequencyGrid(7))))
 	}
 	return f
 }

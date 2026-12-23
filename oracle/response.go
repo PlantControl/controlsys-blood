@@ -17,7 +17,7 @@ func responseFixtures() *file {
 			"a: Vec<f64>", "b: Vec<f64>", "c: Vec<f64>", "d: Vec<f64>", "input: Vec<f64>", "output: Vec<f64>", "path: Vec<f64>",
 			"ka: Vec<f64>", "kb: Vec<f64>", "kc: Vec<f64>", "kd: Vec<f64>", "kinput: Vec<f64>", "koutput: Vec<f64>", "kpath: Vec<f64>",
 			"omega: Vec<f64>", "plant: Vec<f64>", "series: Vec<f64>", "parallel: Vec<f64>", "closed: Vec<f64>", "star: Vec<f64>", "sigma: Vec<f64>",
-			"bode: Vec<f64>", "nichols: Vec<f64>",
+			"bode: Vec<f64>", "nichols: Vec<f64>", "grid: Vec<f64>",
 		},
 	}
 	rnd := rand.New(rand.NewPCG(91, 92))
@@ -85,7 +85,8 @@ func responseFixtures() *file {
 			floats(w[0]), floats(w[1]), floats(w[2]), floats(w[3]), floats(w[4]), floats(w[5]), floats(w[6]),
 			floats(omega), response(s), response(must(controlsys.Series(s, k))), response(must(controlsys.Parallel(s, k))),
 			response(must(controlsys.Feedback(s, k, -1))),
-			response(must(controlsys.LFT(s, k, controlsys.LFTFeedback{Nu: 1, Ny: 1}))), floats(sv), floats(db), floats(ni))
+			response(must(controlsys.LFT(s, k, controlsys.LFTFeedback{Nu: 1, Ny: 1}))), floats(sv), floats(db), floats(ni),
+			floats(must(must(controlsys.Feedback(s, k, -1)).DefaultFrequencyGrid(5))))
 	}
 	return f
 }

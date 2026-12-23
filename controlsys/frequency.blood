@@ -61,26 +61,35 @@ pub struct FrequencyResponse { priv omega: Vec<f64>, priv outputs: u64, priv inp
 pub fn System.frequency_response(s: System, omega: [f64]) -> FrequencyResponse fails { Error } {
     let l = opened(s)?
     let values: Vec<dblas.Complex> = []
-    for w in omega { for v in respond(s, l, on_axis(s, w)?)? { values.push(v) } }
+    let ready: Option<Hessenberg> = if omega.len() >= SWEEP_POINTS && s.states() >= SWEEP_STATES { hessenberg(l.h) } else { .None }
+    for w in omega { for v in respond(s, l, on_axis(s, w)?, ready)? { values.push(v) } }
     FrequencyResponse { omega: [w for w in omega], outputs: s.outputs(), inputs: s.inputs(), values }
 }
 
 /// The response at one point `s`, or `z` for a discrete model, by rows. Fails as `frequency_response`.
 pub fn System.response_at(s: System, point: dblas.Complex) -> Vec<dblas.Complex> fails { Error } {
-    respond(s, opened(s)?, at_point(s, point)?)?
+    respond(s, opened(s)?, at_point(s, point)?, .None)?
 }
 
 priv fn real(x: f64) -> dblas.Complex { dblas.Complex { re: x, im: 0.0 } }
 
-/// Solves for the states and the delayed signals together, so that a pole that the delays move away
-/// does no harm.
-priv fn respond(s: System, l: Looped, at: Point) -> Vec<dblas.Complex> fails { Error } {
-    let (n, m, p, q) = (s.states(), s.inputs(), s.outputs(), l.tau.len())
-    let k = n + q
+/// The equations `lhs * x = rhs` for the states and the delayed signals at one point, `k` of them, each
+/// divided by its entry in `sizes`. The response is `D11 + leave * x`, and `back` holds what the delays
+/// multiply by.
+priv struct Equations {
+    k: u64, lhs: Vec<dblas.Complex>, rhs: Vec<dblas.Complex>, sizes: Vec<f64>, leave: Vec<dblas.Complex>, back: Vec<dblas.Complex>,
+}
+
+/// Takes the states and the delayed signals together, so that a pole that the delays move away does no
+/// harm.
+priv fn equations(l: Looped, at: Point) -> Equations fails { Error } {
+    let (n, q) = (l.h.states(), l.tau.len())
+    let (m, p, k) = (l.h.inputs() - q, l.h.outputs() - q, n + q)
     let back: Vec<dblas.Complex> = []
     for t in l.tau { back.push(at.delay(t)?) }
     // [zI - A, -B2 w; -C2, I - D22 w] and, scaled alike, [B; D21]. Each row is scaled to about 1.
-    let (lhs, x) = (Vec.filled(k * k, dblas.Complex.zero()), Vec.filled(k * m, dblas.Complex.zero()))
+    let (lhs, rhs) = (Vec.filled(k * k, dblas.Complex.zero()), Vec.filled(k * m, dblas.Complex.zero()))
+    let sizes = Vec.filled(k, 0.0f64)
     for i in 0..k {
         let row = if i < n { i } else { i - n + p }
         let from = if i < n { l.h.a } else { l.h.c }
@@ -95,31 +104,40 @@ priv fn respond(s: System, l: Looped, at: Point) -> Vec<dblas.Complex> fails { E
         let size: f64 = 0.0
         for j in 0..k { size = std.num.max(size, lhs[i * k + j].abs1()) }
         if size == 0.0 { fail .AtPole }
+        sizes[i] = size
         for j in 0..k { lhs[i * k + j] = dblas.Complex { re: lhs[i * k + j].re / size, im: lhs[i * k + j].im / size } }
-        for j in 0..m { x[i * m + j] = real(into.at(row, j) / size) }
+        for j in 0..m { rhs[i * m + j] = real(into.at(row, j) / size) }
     }
     let leave = Vec.filled(p * k, dblas.Complex.zero())
     for i in 0..p {
         for j in 0..n { leave[i * k + j] = real(l.h.c.at(i, j)) }
         for j in 0..q { leave[i * k + n + j] = back[j].scale(l.h.d.at(i, m + j)) }
     }
+    Equations { k, lhs, rhs, sizes, leave, back }
+}
 
+/// `ready` saves time where it gives an answer sure to `SWEEP_ACCURACY`.
+priv fn respond(s: System, l: Looped, at: Point, ready: Option<Hessenberg>) -> Vec<dblas.Complex> fails { Error } {
+    let (m, p) = (s.inputs(), s.outputs())
+    let e = equations(l, at)?
     let y = Vec.filled(p * m, dblas.Complex.zero())
     for i in 0..p { for j in 0..m { y[i * m + j] = real(l.h.d.at(i, j)) } }
-    if k > 0 && m > 0 {
-        let step = settle(k, m, lhs, mut x)?
-        for i in 0..p {
-            for j in 0..m {
-                let (sum, terms, doubt) = (y[i * m + j], y[i * m + j].abs(), 0.0f64)
-                for r in 0..k {
-                    sum = sum.add(leave[i * k + r].mul(x[r * m + j]))
-                    terms += leave[i * k + r].abs() * x[r * m + j].abs()
-                    doubt += leave[i * k + r].abs() * step[r * m + j].abs()
-                }
-                if !terms.is_finite() { fail .Overflow }
-                if !(doubt <= ACCURACY * terms) { fail .Inaccurate { estimate: doubt / terms } }
-                y[i * m + j] = sum
+    if e.k > 0 && m > 0 {
+        let quick: Option<Vec<dblas.Complex>> = .None
+        if ready is .Some(r) {
+            if solve_quickly(r, l, e, at, m) is .Some((fast, step)) {
+                let (sum, doubt) = response_of(e.k, m, y, e.leave, fast, step)?
+                if doubt <= SWEEP_ACCURACY { quick = .Some(sum) }
             }
+        }
+        if quick is .Some(sum) {
+            y = sum.clone()
+        } else {
+            let x = e.rhs.clone()
+            let step = settle(e.k, m, e.lhs, mut x)?
+            let (sum, doubt) = response_of(e.k, m, y, e.leave, x, step)?
+            if !(doubt <= ACCURACY) { fail .Inaccurate { estimate: doubt } }
+            y = sum
         }
     }
     for i in 0..p {
@@ -130,6 +148,29 @@ priv fn respond(s: System, l: Looped, at: Point) -> Vec<dblas.Complex> fails { E
         }
     }
     y
+}
+
+/// `direct + leave * x`, and the most that an error `step` in `x` can move an entry, relative to the
+/// terms that add up to it.
+priv fn response_of(
+    k: u64, m: u64, direct: [dblas.Complex], leave: [dblas.Complex], x: [dblas.Complex], step: [dblas.Complex],
+) -> (Vec<dblas.Complex>, f64) fails { Error } {
+    let (out, worst) = ([v for v in direct], 0.0f64)
+    for i in 0..direct.len() / m {
+        for j in 0..m {
+            let (sum, terms, doubt) = (direct[i * m + j], direct[i * m + j].abs(), 0.0f64)
+            for r in 0..k {
+                sum = sum.add(leave[i * k + r].mul(x[r * m + j]))
+                terms += leave[i * k + r].abs() * x[r * m + j].abs()
+                doubt += leave[i * k + r].abs() * step[r * m + j].abs()
+            }
+            if !terms.is_finite() { fail .Overflow }
+            if doubt > 0.0 { worst = std.num.max(worst, doubt / terms) }
+            if doubt.is_nan() { worst = std.f64.INFINITY }
+            out[i * m + j] = sum
+        }
+    }
+    (out, worst)
 }
 
 /// Solves `a x = b` in place and returns the last correction, whose size is an estimate of the error.
@@ -143,6 +184,44 @@ priv fn settle(k: u64, m: u64, a: [dblas.Complex], mut x: [dblas.Complex]) -> Ve
     dlapack.zgetrs(.NoTrans, k, m, lu, k, pivots, mut step, m)
     for i in 0..k * m { x[i] = x[i].add(step[i]) }
     step
+}
+
+/// `count` frequencies, evenly spaced on a logarithmic scale, that cover the features of the model: from a
+/// decade below to a decade above its poles, zeros and delays, or from 0.01 to 100 if it has none. For a
+/// discrete model they end at half the sampling frequency. Go controlsys `DefaultFrequencyGrid`.
+pub fn System.default_frequencies(s: System, count: u64) -> Vec<f64> fails { Error } requires count > 0 {
+    let marks = [pole_rate(s, z).abs() for z in s.zeros()?.finite]
+    for p in s.poles()? { marks.push(pole_rate(s, p).abs()) }
+    let unit = if s.is_continuous() { 1.0 } else { s.dt }
+    for t in s.total_delay()?.data { marks.push(1.0 / (t * unit)) }
+    for t in opened(s)?.tau { marks.push(1.0 / (t * unit)) }
+    let (low, high) = (std.f64.INFINITY, 0.0f64)
+    for w in marks {
+        if !(w > 0.0) || !w.is_finite() { continue }
+        low = std.num.min(low, w)
+        high = std.num.max(high, w)
+    }
+    if high > 0.0 {
+        low = low / 10.0
+        high = high * 10.0
+    } else {
+        low = 0.01
+        high = 100.0
+    }
+    if !s.is_continuous() {
+        high = std.f64.PI / s.dt
+        low = std.num.min(low, high / 100.0)
+    }
+    if !high.is_finite() { fail .Overflow }
+    let (from, to) = (std.f64.log10(low), std.f64.log10(high))
+    let out: Vec<f64> = []
+    for k in 0..count {
+        let along = if count > 1 { k.to_f64() / (count - 1).to_f64() } else { 0.0 }
+        out.push(std.f64.pow(10.0, from + along * (to - from)))
+    }
+    out[0] = low
+    if count > 1 { out[count - 1] = high }
+    out
 }
 
 pub fn FrequencyResponse.frequencies(r: FrequencyResponse) -> Vec<f64> { r.omega.clone() }

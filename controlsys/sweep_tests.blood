@@ -1,0 +1,99 @@
+namespace controlsys
+
+priv fn noise(rows: u64, cols: u64, seed: f64) -> Matrix {
+    Matrix { rows, cols, data: [std.f64.sin(seed + 12.9898 * (k * k + 3 * k + 1).to_f64()) for k in 0..rows * cols] }
+}
+
+/// A stable model of order `n` with two inputs and outputs, and two delays inside. `spread` sets the units
+/// of its states apart.
+priv fn large(n: u64, spread: f64) -> System fails { Error } {
+    let a = noise(n, n, 0.3).scale(0.1).add(-2.0, Matrix.identity(n))
+    let (b, c) = (noise(n, 4, 1.7), noise(4, n, 2.9))
+    for i in 0..n {
+        let unit = (spread * i.to_f64() / n.to_f64()).round().exp2()
+        for j in 0..n {
+            a.data[i * n + j] *= unit
+            a.data[j * n + i] /= unit
+        }
+        for j in 0..4 {
+            b.data[i * 4 + j] *= unit
+            c.data[j * n + i] /= unit
+        }
+    }
+    System.from_delay_model(System.of(a, b, c, noise(4, 4, 0.1).scale(0.2), 0.0)?, [0.3, 1.1])?
+}
+
+test "a sweep answers as a dense solution at each frequency" {
+    for spread in [0.0f64, 60.0] {
+        let s = large(30, spread)?
+        let (l, ready) = (opened(s)?, hessenberg(opened(s)?.h))
+        let omega: Vec<f64> = [0.0, 0.2, 1.0, 5.0, 70.0]
+        let swept = s.frequency_response(omega)?
+        for k in 0..5 {
+            let one = s.frequency_response([omega[k]])?
+            for i in 0..2 { for j in 0..2 { assert swept.at(k, i, j).sub(one.at(0, i, j)).abs() <= 1e-13 * one.at(0, i, j).abs() } }
+        }
+        // The quick way has to give the answer, not leave it to the other.
+        let .Some(r) = ready else { fail Error.Singular }
+        for w in omega { assert quick_doubt(s, l, r, w)? <= SWEEP_ACCURACY }
+    }
+}
+
+/// The size of the last correction beside the solution.
+priv fn quick_doubt(s: System, l: Looped, r: Hessenberg, w: f64) -> f64 fails { Error } {
+    let at = on_axis(s, w)?
+    let .Some((x, step)) = solve_quickly(r, l, equations(l, at)?, at, 2) else { fail .Singular }
+    let worst: f64 = 0.0
+    for i in 0..x.len() { worst = std.num.max(worst, step[i].abs() / x[i].abs()) }
+    worst
+}
+
+test "a sweep passes a pole that only a delay moves off the axis" {
+    // Two dozen integrators; a delay inside closes a loop around one of them.
+    let n: u64 = 24
+    let (b, c) = (Matrix.zeros(n, 2), Matrix.zeros(2, n))
+    b.data[0] = 1.0
+    b.data[1] = -1.0
+    c.data[0] = 1.0
+    c.data[n] = 1.0
+    let s = System.from_delay_model(System.of(Matrix.zeros(n, n), b.clone(), c.clone(), Matrix.zeros(2, 2), 0.0)?, [0.5])?
+    let least = s.minimal_realization()?
+    let omega: Vec<f64> = [0.1, 0.5, 1.0, 2.0]
+    for k in 0..4 {
+        // 1 / (s + e^(-s / 2))
+        let w = omega[k]
+        let want = dblas.Complex.one().div(dblas.Complex { re: std.f64.cos(0.5 * w), im: w - std.f64.sin(0.5 * w) })
+        assert s.frequency_response(omega)?.at(k, 0, 0).sub(want).abs() <= 1e-14
+        assert least.frequency_response(omega)?.at(k, 0, 0).sub(want).abs() <= 1e-14
+    }
+    let still = System.of(Matrix.zeros(n, n), b, c, Matrix.zeros(2, 2), 0.0)?
+    assert (try { let _ = still.frequency_response([1.0, 2.0, 3.0, 0.0])?; false } catch { e => e == Error.AtPole })
+}
+
+test "a sweep refuses a frequency too near a pole, as a dense solution does" {
+    let s = parallel(large(30, 0.0)?.zero_delay_approx()?, System.of(
+        matrix(2, 2, [0.0, 1.1, -1.3, 0.0]), Matrix.identity(2), Matrix.identity(2), Matrix.zeros(2, 2), 0.0,
+    )?)?
+    let near = std.f64.sqrt(1.43) * (1.0 + 1e-13)
+    assert unsure(s, [near])? && unsure(s, [0.5, near, 2.0, 3.0])?
+    assert !unsure(s, [0.5, 1.0, 2.0, 3.0])?
+}
+
+priv fn unsure(s: System, omega: [f64]) -> bool fails { Error } {
+    try { let _ = s.frequency_response(omega)?; false } catch {
+        Error.Inaccurate { .. } => true,
+        e => fail e,
+    }
+}
+
+test "default frequencies cover delays, and models without features" {
+    for t in response_fixtures() {
+        let loop_model = feedback(dressed(t, false)?, dressed(t, true)?, .Negative)?
+        assert off(Matrix { rows: 1, cols: 5, data: loop_model.default_frequencies(5)? }, t.grid) <= 1e-9 * t.grid[4]
+    }
+    let flat_gain = System.gain(Matrix.identity(1), 0.0)?
+    assert off(Matrix { rows: 1, cols: 3, data: flat_gain.default_frequencies(3)? }, [0.01, 1.0, 100.0]) <= 1e-15
+    flat_gain.set_input_delay([4.0])?
+    let w = flat_gain.default_frequencies(2)?
+    assert (w[0] - 0.025).abs() <= 1e-17 && (w[1] - 2.5).abs() <= 1e-15
+}

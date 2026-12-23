@@ -1,0 +1,148 @@
+/// Solving at many frequencies at a cost that grows as the square of the order, not its cube.
+namespace controlsys
+
+/// Below these sizes a dense solution at each frequency is as fast.
+priv const SWEEP_POINTS: u64 = 4
+priv const SWEEP_STATES: u64 = 24
+/// The size of the last correction up to which a quick answer is taken. The next one would be smaller by
+/// about the same factor again, and so below rounding.
+priv const SWEEP_ACCURACY: f64 = 1e-10
+
+/// `h = to * A * from`, zero below the subdiagonal, where `to` is the inverse of `from`.
+priv struct Hessenberg { h: Matrix, to: Matrix, from: Matrix, b: Matrix, c: Matrix }
+
+priv fn hessenberg(s: System) -> Option<Hessenberg> {
+    let n = s.states()
+    let (h, scale, tau) = (s.a.clone(), Vec.filled(n, 1.0f64), Vec.filled(dlapack.reflectors(n), 0.0f64))
+    dlapack.dgebal(.Scale, n, mut h.data, n, mut scale)
+    dlapack.dgehrd(n, 0, n, mut h.data, n, mut tau)
+    let from = h.clone()
+    dlapack.dorghr(n, 0, n, mut from.data, n, tau)
+    let to = from.transpose()
+    for i in 0..n {
+        for j in 0..n {
+            if i > j + 1 { h.data[i * n + j] = 0.0 }
+            from.data[i * n + j] *= scale[i]
+            to.data[i * n + j] /= scale[j]
+        }
+    }
+    let (b, c) = (to.mul(s.b), s.c.mul(from))
+    if !h.is_finite() || !to.is_finite() || !from.is_finite() || !b.is_finite() || !c.is_finite() { return .None }
+    .Some(Hessenberg { h, to, from, b, c })
+}
+
+/// Solves the equations for `m` inputs, and returns the last correction too. The Hessenberg form only supplies corrections: what they correct is measured with
+/// the equations themselves, so its own rounding does not count.
+priv fn solve_quickly(
+    r: Hessenberg, l: Looped, e: Equations, at: Point, m: u64,
+) -> Option<(Vec<dblas.Complex>, Vec<dblas.Complex>)> {
+    let k = e.k
+    let .Some(f) = r.factored(l, e.back, at, k) else { return .None }
+    let (x, left) = (Vec.filled(k * m, dblas.Complex.zero()), e.rhs.clone())
+    let step: Vec<dblas.Complex> = []
+    for round in 0u64..2 {
+        if round > 0 {
+            for i in 0..k * m { left[i] = e.rhs[i] }
+            dblas.zgemm(.NoTrans, .NoTrans, k, m, k, dblas.Complex.one().neg(), e.lhs, k, x, m, dblas.Complex.one(), mut left, m)
+        }
+        step = r.corrected(f, k, m, e.sizes, left)
+        for i in 0..k * m { x[i] = x[i].add(step[i]) }
+    }
+    .Some((x, step))
+}
+
+/// Gaussian elimination of equations in which column `j` is zero below row `j + 1`, but for the last few
+/// rows. `lu` holds the multipliers below the diagonal as they stood when they were used.
+priv struct Factored { lu: Vec<dblas.Complex>, pivots: Vec<u64>, sizes: Vec<f64> }
+
+priv fn Hessenberg.factored(r: Hessenberg, l: Looped, back: [dblas.Complex], at: Point, k: u64) -> Option<Factored> {
+    let n = r.h.rows
+    let (m, p) = (l.h.inputs() - back.len(), l.h.outputs() - back.len())
+    let (a, pivots, sizes) = (Vec.filled(k * k, dblas.Complex.zero()), Vec.filled(k, 0u64), Vec.filled(k, 0.0f64))
+    for i in 0..k {
+        for j in 0..k {
+            let v = if j < n {
+                real(-(if i < n { r.h.at(i, j) } else { r.c.at(i - n + p, j) }))
+            } else {
+                back[j - n].scale(-(if i < n { r.b.at(i, m + j - n) } else { l.h.d.at(i - n + p, m + j - n) }))
+            }
+            if i == j {
+                v = if i < n {
+                    dblas.Complex { re: at.from_dc.re + (at.dc - r.h.at(i, i)), im: at.from_dc.im }
+                } else {
+                    v.add(dblas.Complex.one())
+                }
+            }
+            a[i * k + j] = v
+            sizes[i] = std.num.max(sizes[i], v.abs1())
+        }
+        if sizes[i] == 0.0 || !sizes[i].is_finite() { return .None }
+        for j in 0..k { a[i * k + j] = dblas.Complex { re: a[i * k + j].re / sizes[i], im: a[i * k + j].im / sizes[i] } }
+    }
+    for j in 0..k {
+        let best = j
+        for i in below(j, n, k) { if a[i * k + j].abs1() > a[best * k + j].abs1() { best = i } }
+        pivots[j] = best
+        if a[best * k + j].abs1() == 0.0 { return .None }
+        if best != j {
+            for c in j..k {
+                let v = a[j * k + c]
+                a[j * k + c] = a[best * k + c]
+                a[best * k + c] = v
+            }
+        }
+        for i in below(j, n, k) {
+            if a[i * k + j].abs1() == 0.0 { continue }
+            let by = a[i * k + j].div(a[j * k + j])
+            a[i * k + j] = by
+            for c in j + 1..k { a[i * k + c] = a[i * k + c].sub(by.mul(a[j * k + c])) }
+        }
+    }
+    .Some(Factored { lu: a, pivots, sizes })
+}
+
+/// The rows under row `j` in which column `j` may not be zero.
+priv fn below(j: u64, n: u64, k: u64) -> Vec<u64> {
+    let rows: Vec<u64> = []
+    if j + 1 < n { rows.push(j + 1) }
+    for i in std.num.max(j + 1, n)..k { rows.push(i) }
+    rows
+}
+
+/// The solution for the right side `left`, by the Hessenberg form.
+priv fn Hessenberg.corrected(r: Hessenberg, f: Factored, k: u64, m: u64, sizes: [f64], left: [dblas.Complex]) -> Vec<dblas.Complex> {
+    let n = r.h.rows
+    let whole = [left[i].scale(sizes[i / m]) for i in 0..k * m]
+    let y = turned(r.to, k, m, whole)
+    for i in 0..k { for c in 0..m { y[i * m + c] = y[i * m + c].scale(1.0 / f.sizes[i]) } }
+    for j in 0..k {
+        if f.pivots[j] != j {
+            for c in 0..m {
+                let v = y[j * m + c]
+                y[j * m + c] = y[f.pivots[j] * m + c]
+                y[f.pivots[j] * m + c] = v
+            }
+        }
+        for i in below(j, n, k) { for c in 0..m { y[i * m + c] = y[i * m + c].sub(f.lu[i * k + j].mul(y[j * m + c])) } }
+    }
+    for up in 0..k {
+        let i = k - 1 - up
+        for j in i + 1..k { for c in 0..m { y[i * m + c] = y[i * m + c].sub(f.lu[i * k + j].mul(y[j * m + c])) } }
+        for c in 0..m { y[i * m + c] = y[i * m + c].div(f.lu[i * k + i]) }
+    }
+    turned(r.from, k, m, y)
+}
+
+/// Multiplies the first rows of `x` by a real matrix.
+priv fn turned(t: Matrix, k: u64, m: u64, x: [dblas.Complex]) -> Vec<dblas.Complex> {
+    let (n, width) = (t.rows, 2 * m)
+    let (flat, sum) = (Vec.filled(n * width, 0.0f64), Vec.filled(n * width, 0.0f64))
+    for i in 0..n * m {
+        flat[2 * i] = x[i].re
+        flat[2 * i + 1] = x[i].im
+    }
+    dblas.dgemm(.NoTrans, .NoTrans, n, width, n, 1.0, t.data, n, flat, width, 0.0, mut sum, width)
+    let out = [v for v in x]
+    for i in 0..n * m { out[i] = dblas.Complex { re: sum[2 * i], im: sum[2 * i + 1] } }
+    out
+}

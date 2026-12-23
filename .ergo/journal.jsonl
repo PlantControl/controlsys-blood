@@ -203,3 +203,5 @@
 {"version":1,"task_id":"HTENGQ","kind":"claim","at":"2026-12-23T09:07:16.002934Z","agent":"claude-opus-5-6@macbook"}
 {"version":1,"task_id":"HTENGQ","kind":"done","at":"2026-12-23T09:09:20.314155Z","agent":"claude-opus-5-6@macbook","text":"zeros (finite zeros and normal rank) and damping. Rank decisions are made after scaling by powers of two. Not ported: Go's certificate of the zeros, so a wrong zero from an ill-conditioned model is not flagged."}
 {"version":1,"task_id":"DDPC3A","kind":"claim","at":"2026-12-23T09:09:20.332234Z","agent":"claude-opus-5-6@macbook"}
+{"version":1,"task_id":"DDPC3A","kind":"done","at":"2026-12-23T09:14:42.019623Z","agent":"claude-opus-5-6@macbook","text":"default_frequencies(count), and a Hessenberg sweep used from 24 states and 4 frequencies. 200 points, 2x2, release build: 100 states 139 ms -\u003e 69 ms, answers within 1.1e-15; break-even near 20 states. Hessenberg solutions are refined with the original equations, and frequencies it is unsure of go to the dense solver."}
+{"version":1,"task_id":"JLRCLF","kind":"claim","at":"2026-12-23T09:14:42.041045Z","agent":"claude-opus-5-6@macbook"}

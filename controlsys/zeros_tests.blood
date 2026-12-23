@@ -27,6 +27,8 @@ test "zeros, ranks and damping match Go controlsys" {
         let s = System.of(matrix(5, 5, t.a), matrix(5, t.m, t.b), matrix(t.p, 5, t.c), matrix(t.p, t.m, t.d), t.dt)?
         let z = s.zeros()?
         assert z.rank == t.rank
+        assert off(Matrix { rows: 1, cols: 7, data: s.default_frequencies(7)? }, t.grid) <= 1e-9 * t.grid[6]
+        assert (s.default_frequencies(1)?[0] - t.grid[0]).abs() <= 1e-9 * t.grid[0]
         assert unmatched(z.finite, t.zeros) <= 1e-10
         let ways = s.damping()?
         let poles = [w.pole for w in ways]
