@@ -7,7 +7,7 @@ with the BLAS and LAPACK routines it needs written in pure Blood.
 |---|---|
 | `dblas` | BLAS routines missing from Blood's `blas` package, and a fast `dgemm` |
 | `dlapack` | LAPACK routines ported from gonum |
-| `controlsys` | State-space models, connections, delays, poles, DC gain, frequency and time response, discretization, Lyapunov equations, Gramians and LQR |
+| `controlsys` | State-space models, connections, delays, poles, DC gain, frequency and time response, discretization, minimal and balanced reduction, Lyapunov equations, Gramians and LQR |
 | `example` | LQR for a cart with an inverted pendulum |
 
 ```sh

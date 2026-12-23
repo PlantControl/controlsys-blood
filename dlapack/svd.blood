@@ -359,7 +359,7 @@ pub fn dgesvd(
 
     if wide {
         for i in 0..us { for j in 0..us { u[i * ldu + j] = pt[j * k + i] } }
-        dblas.dlacpy(vs, n, qt, rows, mut vt, ldvt)
+        if vs > 0 { dblas.dlacpy(vs, n, qt, rows, mut vt, ldvt) }
     } else {
         for i in 0..m { for j in 0..us { u[i * ldu + j] = qt[j * rows + i] } }
         dblas.dlacpy(vs, vs, pt, ld, mut vt, ldvt)

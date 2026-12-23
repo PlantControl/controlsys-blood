@@ -117,3 +117,12 @@ test "dgesvd accepts a matrix with no rows or no columns" {
     assert dgesvd(.Omit, .Full, 0, 3, empty, 3, mut s, mut none, 1, mut vt, 3)
     assert close(vt, identity(3), 0.0)
 }
+
+test "dgesvd asks nothing of the side it omits" {
+    let a: Vec<f64> = [3.0, 4.0]
+    let (s, u, vt, none): (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) = ([0.0], [0.0], [0.0], [])
+    assert dgesvd(.Full, .Omit, 1, 2, a, 2, mut s, mut u, 1, mut none, 1)
+    assert (s[0] - 5.0).abs() <= 1e-15 && u[0].abs() == 1.0
+    assert dgesvd(.Omit, .Full, 2, 1, a, 1, mut s, mut none, 1, mut vt, 1)
+    assert (s[0] - 5.0).abs() <= 1e-15 && vt[0].abs() == 1.0
+}

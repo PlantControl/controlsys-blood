@@ -1,0 +1,337 @@
+/// Controllability and observability, minimal realizations and balanced reduction.
+namespace controlsys
+
+/// `[B, A B, A^2 B, ...]`.
+pub fn System.controllability_matrix(s: System) -> Matrix fails { Error } {
+    let (n, m) = (s.states(), s.inputs())
+    let (out, block) = (Matrix.zeros(n, n * m), s.b.clone())
+    for k in 0..n {
+        put(mut out, 0, k * m, block)
+        block = s.a.mul(block)
+    }
+    if !out.is_finite() { fail .Overflow }
+    out
+}
+
+/// `[C; C A; C A^2; ...]`.
+pub fn System.observability_matrix(s: System) -> Matrix fails { Error } {
+    transposed(s)?.controllability_matrix()?.transpose()
+}
+
+/// A model in coordinates that separate the states an input can reach, or an output can show, from the
+/// rest. The separated states come last: `t * A * t^T = [An 0; * As]` for controllability and `[An *; 0 As]`
+/// for observability, with `t` orthogonal. `steps` holds how many states each step of the staircase
+/// adds, starting from the input or output, so they add up to the size of `As`.
+@derive(std.Eq, std.Show)
+pub struct Staircase { pub system: System, pub t: Matrix, pub steps: Vec<u64> }
+
+/// Go controlsys `CtrbF`. `tolerance` is the least singular value that counts, relative to the larger of
+/// the step's largest and the size of `A`; 0 asks for one that suits rounding.
+pub fn System.controllable_form(s: System, tolerance: f64) -> Staircase fails { Error } {
+    if !tolerance.is_finite() || tolerance < 0.0 { fail .InvalidTolerance }
+    if s.has_internal_delay() { fail .DelayUnsupported }
+    let (n, m) = (s.states(), s.inputs())
+    let (a, b, c, t) = (s.a.clone(), s.b.clone(), s.c.clone(), Matrix.identity(n))
+    let size = dlapack.dlange(.Frobenius, n, n, a.data, ld(a))
+    let least = if tolerance > 0.0 { tolerance } else { std.num.max(10.0 * n.to_f64(), (n * n).to_f64()) * EPS }
+    let steps: Vec<u64> = []
+    let (done, from) = (0u64, 0u64)
+    while done < n {
+        let link = if steps.is_empty() { b.clone() } else { part(a, done, from, n - done, done - from) }
+        let (u, values) = left_vectors(link)?
+        let rank: u64 = 0
+        for v in values { if v > least * std.num.max(values[0], size) { rank += 1 } }
+        if rank == 0 { break }
+        let turn = diagonal(Matrix.identity(done), u)
+        let back = turn.transpose()
+        a = back.mul(a).mul(turn)
+        b = back.mul(b)
+        c = c.mul(turn)
+        t = back.mul(t)
+        // What the rank decision neglects is set to zero, so that the form is exact.
+        if steps.is_empty() { for i in rank..n { for j in 0..m { b.data[i * m + j] = 0.0 } } }
+        for i in done + rank..n { for j in from..done { a.data[i * n + j] = 0.0 } }
+        steps.push(rank)
+        from = done
+        done += rank
+    }
+    if done < n {
+        for i in done..n {
+            for j in 0..done { a.data[i * n + j] = 0.0 }
+            for j in 0..m { b.data[i * m + j] = 0.0 }
+        }
+    }
+    let last = Matrix.zeros(n, n)
+    for i in 0..n { last.data[i * n + n - 1 - i] = 1.0 }
+    let out = in_coordinates(System.of(move a, move b, move c, s.d.clone(), s.dt)?, last, last)?
+    out.delays = s.delays.clone()
+    Staircase { system: out, t: last.mul(t), steps }
+}
+
+/// Go controlsys `ObsvF`: the same for observability.
+pub fn System.observable_form(s: System, tolerance: f64) -> Staircase fails { Error } {
+    let f = transposed(s)?.controllable_form(tolerance)?
+    Staircase { system: transposed(f.system)?, t: f.t.clone(), steps: f.steps.clone() }
+}
+
+/// All the left singular vectors of `m`, and its singular values.
+priv fn left_vectors(m: Matrix) -> (Matrix, Vec<f64>) fails { Error } {
+    let u = Matrix.identity(m.rows)
+    let values = Vec.filled(std.num.min(m.rows, m.cols), 0.0f64)
+    let none: [f64; 0] = []
+    if values.is_empty() { return (u, values) }
+    if !dlapack.dgesvd(.Full, .Omit, m.rows, m.cols, m.data, ld(m), mut values, mut u.data, std.num.max(m.rows, 1), mut none, 1) { fail .NotConverged }
+    (u, values)
+}
+
+/// The states `z` with `x = from * z` and `z = to * x`. Leaves delays out.
+priv fn in_coordinates(s: System, to: Matrix, from: Matrix) -> System fails { Error } {
+    computed(to.mul(s.a).mul(from), to.mul(s.b), s.c.mul(from), s.d.clone(), s.dt)?
+}
+
+/// The states that some input reaches, judged only by which entries are zero.
+priv fn reached(a: Matrix, b: Matrix) -> Vec<bool> {
+    let seen = Vec.filled(a.rows, false)
+    let open: Vec<u64> = []
+    for i in 0..a.rows {
+        for j in 0..b.cols { if b.at(i, j) != 0.0 { seen[i] = true } }
+        if seen[i] { open.push(i) }
+    }
+    let next: u64 = 0
+    while next < open.len() {
+        for i in 0..a.rows {
+            if !seen[i] && a.at(i, open[next]) != 0.0 {
+                seen[i] = true
+                open.push(i)
+            }
+        }
+        next += 1
+    }
+    seen
+}
+
+/// Keeps some of the states, in order.
+priv fn with_states(h: System, keep: [u64]) -> System fails { Error } {
+    let pick = Matrix.zeros(keep.len(), h.states())
+    for r in 0..keep.len() { pick.data[r * pick.cols + keep[r]] = 1.0 }
+    in_coordinates(h, pick, pick.transpose())?
+}
+
+priv fn connected(h: System) -> System fails { Error } {
+    let (into, out) = (reached(h.a, h.b), reached(h.a.transpose(), h.c.transpose()))
+    let keep = [i for i in 0..h.states() if into[i] && out[i]]
+    with_states(h, keep)?
+}
+
+/// `s` with its undelayed part replaced by `h`, which has the same inputs and outputs.
+priv fn rebuilt(s: System, l: Looped, move h: System) -> System fails { Error } {
+    let out = closed(Looped { h, tau: l.tau.clone() })?
+    out.delays = s.delays.clone()
+    out
+}
+
+/// Removes the states that zeros in the matrices cut off from the inputs or the outputs. Exact. Go
+/// controlsys `Sminreal`.
+pub fn System.connected_states(s: System) -> System fails { Error } {
+    let l = opened(s)?
+    rebuilt(s, l, connected(l.h)?)?
+}
+
+/// Removes the states that no input reaches or no output shows, keeping the response. States go only if
+/// the response, sampled around the poles, stays within 1e-8; otherwise those that zeros do not cut off
+/// all stay. Delays are kept, and count as inputs and outputs when inside the model.
+pub fn System.minimal_realization(s: System) -> System fails { Error } {
+    let l = opened(s)?
+    let h = connected(l.h)?
+    let less = transposed(controllable_part(transposed(controllable_part(h)?)?)?)?
+    if less.states() < h.states() && same_response(h, less)? { h = less.clone() }
+    rebuilt(s, l, h)?
+}
+
+/// Inputs are scaled to the size of `A` first, so that small ones still count.
+priv fn controllable_part(h: System) -> System fails { Error } {
+    let (n, m) = (h.states(), h.inputs())
+    let size = dlapack.dlange(.Frobenius, n, n, h.a.data, ld(h.a))
+    let (scale, undo) = (Matrix.zeros(m, m), Matrix.zeros(m, m))
+    for j in 0..m {
+        let own = norm1(part(h.b, 0, j, n, 1))
+        let by = if own > 0.0 { (std.num.max(size, 1e-300) / own).log2().round().exp2() } else { 1.0f64 }
+        if !by.is_finite() || by == 0.0 { by = 1.0 }
+        scale.data[j * m + j] = by
+        undo.data[j * m + j] = 1.0 / by
+    }
+    let f = between(Matrix.identity(h.outputs()), h, scale)?.controllable_form(0.0)?
+    let count: u64 = 0
+    for k in f.steps { count += k }
+    if count == n { return h.clone() }
+    let keep = [i for i in n - count..n]
+    with_states(between(Matrix.identity(h.outputs()), f.system, undo)?, keep)?
+}
+
+/// Compares responses at the frequencies of the poles of `h` and around them.
+priv fn same_response(h: System, less: System) -> bool fails { Error } {
+    let omega: [f64; 1] = [0.0]
+    let all = [w for w in omega]
+    for p in h.poles()? {
+        let w = if h.is_continuous() { p.abs() } else { std.f64.atan2(p.im, p.re).abs() / h.dt }
+        for by in [0.1f64, 0.9, 1.1, 10.0] { all.push(w * by) }
+    }
+    all.push(1.0)
+    let compared: u64 = 0
+    for w in all {
+        let (a, b) = try { (h.frequency_response([w])?.values, less.frequency_response([w])?.values) } catch {
+            // A point on a pole, or too near one, says nothing.
+            Error.AtPole => continue,
+            Error.Inaccurate { .. } => continue,
+            e => fail e,
+        }
+        let (gap, size) = (0.0f64, 0.0f64)
+        for i in 0..a.len() {
+            gap = std.num.max(gap, a[i].sub(b[i]).abs())
+            size = std.num.max(size, a[i].abs())
+        }
+        if gap > 1e-8 * size { return false }
+        compared += 1
+    }
+    compared > 0
+}
+
+/// A model whose Gramians are equal and diagonal, with the Hankel singular values `hankel` on the
+/// diagonal, largest first. Its states are `to * x`, and `x` is `from` times its states.
+@derive(std.Eq, std.Show)
+pub struct Balanced { pub system: System, pub hankel: Vec<f64>, pub to: Matrix, pub from: Matrix }
+
+/// The most rounds of balancing. Each works from the Gramians of the last result, whose small values
+/// are then no longer lost beside large ones.
+priv const BALANCING_ROUNDS: u64 = 6
+/// How near the Gramians of a balanced model must be to equal and diagonal, beside the values there.
+priv const BALANCED: f64 = 1e-6
+
+/// A square root `L` of a positive semidefinite matrix: `m = L * L^T`.
+priv fn root(m: Matrix) -> Matrix fails { Error } {
+    let n = m.rows
+    let (v, w) = (m.clone(), Vec.filled(n, 0.0f64))
+    if !dlapack.dsyev(.Compute, .Upper, n, mut v.data, ld(m), mut w) { fail .NotConverged }
+    for i in 0..n { for j in 0..n { v.data[i * n + j] *= std.num.max(w[j], 0.0).sqrt() } }
+    v
+}
+
+/// The first `count` balanced states and all the Hankel singular values, from both Gramians. `floor`
+/// is the least value, relative to the largest, by which a state may be scaled.
+priv fn balancing(wc: Matrix, wo: Matrix, floor: f64) -> (Matrix, Matrix, Vec<f64>) fails { Error } {
+    let n = wc.rows
+    let (lc, lo) = (root(wc)?, root(wo)?)
+    let product = lo.transpose().mul(lc)
+    let (u, vt, values) = (Matrix.zeros(n, n), Matrix.zeros(n, n), Vec.filled(n, 0.0f64))
+    if !dlapack.dgesvd(.Full, .Full, n, n, product.data, n, mut values, mut u.data, n, mut vt.data, n) { fail .NotConverged }
+    let (to, from) = (u.transpose().mul(lo.transpose()), lc.mul(vt.transpose()))
+    for k in 0..n {
+        let by = 1.0 / std.num.max(values[k], floor * values[0]).sqrt()
+        for i in 0..n {
+            to.data[k * n + i] *= by
+            from.data[i * n + k] *= by
+        }
+    }
+    if !to.is_finite() || !from.is_finite() { fail .NotMinimal }
+    (to, from, values)
+}
+
+/// Go controlsys `Balreal`. The model must be stable, and minimal: with every Hankel singular value clear
+/// of the rounding of the largest. Delays outside the model stay.
+pub fn System.balanced(s: System) -> Balanced fails { Error } {
+    let n = s.states()
+    let (to, from) = (Matrix.identity(n), Matrix.identity(n))
+    let now = s.clone()
+    for round in 0..BALANCING_ROUNDS {
+        let (wc, wo) = (now.gramian(.Controllability)?, now.gramian(.Observability)?)
+        let (_, right, values) = balancing(wc, wo, if round == 0 { 1e-8 } else { EPS })?
+        let least = 4.0 * n.to_f64() * EPS * values[0]
+        let settled: bool = true
+        for i in 0..n {
+            for j in 0..n {
+                let want = if i == j { values[i] } else { 0.0f64 }
+                let room = BALANCED * (values[i] * values[j]).sqrt() + least
+                if !((wc.at(i, j) - want).abs() <= room && (wo.at(i, j) - want).abs() <= room) { settled = false }
+            }
+        }
+        if settled {
+            if !(values[n - 1] > least) { fail .NotMinimal }
+            now.delays = s.delays.clone()
+            return Balanced { system: now, hankel: values, to, from }
+        }
+        from = from.mul(right)
+        let .Some(inverse) = solve(from, Matrix.identity(n)) else { fail .NotMinimal }
+        to = inverse
+        now = in_coordinates(s, to, from)?
+    }
+    fail .NotMinimal
+}
+
+/// The Hankel singular values of a stable model, largest first. Values below about 1e-8 of the largest
+/// are only as small as that in a model that cannot be balanced.
+pub fn System.hankel_singular_values(s: System) -> Vec<f64> fails { Error } {
+    if s.states() == 0 { return [] }
+    let whole: Option<Balanced> = try { .Some(s.balanced()?) } catch {
+        Error.NotMinimal => .None,
+        e => fail e,
+    }
+    if whole is .Some(b) { return b.hankel.clone() }
+    let (_, _, values) = balancing(s.gramian(.Controllability)?, s.gramian(.Observability)?, 1e-8)?
+    values
+}
+
+/// What becomes of the states a reduction removes.
+@derive(Copy, std.Eq, std.Show)
+pub enum Removal {
+    /// They follow the others at once, which keeps the DC gain.
+    MatchDc,
+    /// They are dropped, which keeps the response at high frequencies.
+    Truncate,
+}
+
+/// Go controlsys `Modred`: removes the states numbered `which`.
+pub fn System.eliminate_states(s: System, which: [u64], how: Removal) -> System fails { Error } {
+    let n = s.states()
+    let drop = Vec.filled(n, false)
+    for i in which {
+        if i >= n || drop[i] { fail .DimensionMismatch }
+        drop[i] = true
+    }
+    let l = opened(s)?
+    let h = l.h.clone()
+    let (keep, gone) = ([i for i in 0..n if !drop[i]], [i for i in 0..n if drop[i]])
+    let first = with_states(h, keep)?
+    if how == .Truncate || gone.is_empty() { return rebuilt(s, l, first)? }
+    let (r, q) = (keep.len(), gone.len())
+    let order = [i for i in keep]
+    for i in gone { order.push(i) }
+    let sorted = with_states(h, order)?
+    let inner = part(sorted.a, r, r, q, q)
+    // A constant state solves 0 = A x + B u, or x = A x + B u.
+    if !h.is_continuous() { inner = inner.add(-1.0, Matrix.identity(q)) }
+    let link = beside(part(sorted.a, r, 0, q, r), part(sorted.b, r, 0, q, h.inputs()))
+    let .Some(follow) = solve(inner, link) else { fail .Singular }
+    let (by_state, by_input) = (part(follow, 0, 0, q, r), part(follow, 0, r, q, h.inputs()))
+    let (across, shown) = (part(sorted.a, 0, r, r, q), part(sorted.c, 0, r, h.outputs(), q))
+    let rest = computed(
+        first.a.add(-1.0, across.mul(by_state)), first.b.add(-1.0, across.mul(by_input)),
+        first.c.add(-1.0, shown.mul(by_state)), first.d.add(-1.0, shown.mul(by_input)), h.dt,
+    )?
+    rebuilt(s, l, rest)?
+}
+
+/// Go controlsys `Balred`: a model with `order` states whose response is within twice the sum of the
+/// other Hankel singular values. A model that is not minimal is made so first. Fails with `NotMinimal`
+/// if fewer than `order` states matter, and with `Unstable` if rounding left the result so.
+pub fn System.balanced_reduction(s: System, order: u64, how: Removal) -> System fails { Error } {
+    if order > s.states() { fail .DimensionMismatch }
+    if !s.is_stable()? { fail .Unstable }
+    let least = s.minimal_realization()?
+    if order > least.states() { fail .NotMinimal }
+    if least.states() == 0 { return least }
+    let b = least.balanced()?
+    let extra = [i for i in order..least.states()]
+    let out = b.system.eliminate_states(extra, how)?
+    if out.states() > 0 && !out.is_stable()? { fail .Unstable }
+    out
+}

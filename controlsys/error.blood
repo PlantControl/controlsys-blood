@@ -38,6 +38,10 @@ pub enum Error {
     DelayUnsupported,
     /// A delay inside a model must be above zero.
     ZeroInternalDelay,
+    /// A tolerance that is negative or not finite.
+    InvalidTolerance,
+    /// A model with states that rounding cannot tell from ones without effect.
+    NotMinimal,
     NotSymmetric,
     NotPositiveDefinite,
     /// A result beyond the range of `f64`.
