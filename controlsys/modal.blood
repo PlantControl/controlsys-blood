@@ -1,0 +1,383 @@
+/// Splitting models by their poles, and states that show or balance them.
+namespace controlsys
+
+/// Largest size of the change of basis that takes two groups of poles apart. Above it they are too near each other.
+priv const MODAL_REACH: f64 = 1e4
+/// Relative distance within which poles count as copies of one.
+priv const COPIES: f64 = 1e-10
+
+/// `to * a * from = t`, which is block upper triangular with a real pole or a complex pair in each block. `to` is the
+/// inverse of `from`.
+///
+/// `scale` brings the numbers of `a` to like size, where `size` is its norm.
+priv struct Modes { t: Matrix, to: Matrix, from: Matrix, scale: Vec<f64>, size: f64 }
+
+priv fn Modes.of(a: Matrix) -> Modes fails { Error } {
+    let n = a.rows
+    let (t, z, scale) = (a.data.clone(), Vec.filled(n * n, 0.0f64), Vec.filled(n, 1.0f64))
+    dlapack.dgebal(.Scale, n, mut t, std.num.max(n, 1), mut scale)
+    let size = norm1(Matrix { rows: n, cols: n, data: t.clone() })
+    let (wr, wi) = (Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64))
+    let found = dlapack.dgees(.Compute, n, mut t, std.num.max(n, 1), mut wr, mut wi, mut z, std.num.max(n, 1), |_re: f64, _im: f64| -> bool { false })
+    if found.outcome == .NotConverged { fail .NotConverged }
+    let (one, turned) = (Vec.filled(n, 1.0f64), Matrix { rows: n, cols: n, data: z })
+    let back = [1.0 / v for v in scale]
+    Modes { t: Matrix { rows: n, cols: n, data: t }, to: sided(one, turned.transpose(), back), from: sided(scale, turned, one), scale, size }
+}
+
+/// The poles, in the order of the blocks.
+priv fn Modes.poles(m: Modes) -> Vec<dblas.Complex> {
+    let (n, i) = (m.t.rows, 0u64)
+    let out: Vec<dblas.Complex> = []
+    while i < n {
+        if ends_block(m.t, i + 1) {
+            out.push(real(m.t.at(i, i)))
+            i += 1
+        } else {
+            let half = 0.5 * (m.t.at(i, i) - m.t.at(i + 1, i + 1))
+            let im = std.f64.sqrt(std.num.max(-(half * half + m.t.at(i, i + 1) * m.t.at(i + 1, i)), 0.0))
+            let re = 0.5 * (m.t.at(i, i) + m.t.at(i + 1, i + 1))
+            out.push(dblas.Complex { re, im })
+            out.push(dblas.Complex { re, im: -im })
+            i += 2
+        }
+    }
+    out
+}
+
+priv fn ends_block(t: Matrix, k: u64) -> bool { k == 0 || k == t.rows || t.at(k, k - 1) == 0.0 }
+
+/// Moves the block of row `from` up to row `to`. False if it would not go.
+priv fn Modes.raise(mut m: Modes, from: u64, to: u64) -> bool {
+    let n = m.t.rows
+    let turn = Matrix.identity(n)
+    let moved = dlapack.dtrexc(.Compute, n, mut m.t.data, n, mut turn.data, n, from, to)
+    m.from = m.from.mul(turn)
+    m.to = turn.transpose().mul(m.to)
+    moved.ok
+}
+
+/// Clears the part of `t` that joins the `k` rows from `start` on to those after them. Nothing if the poles are too near.
+priv fn Modes.part_from_rest(mut m: Modes, start: u64, k: u64) -> Option<Matrix> {
+    let n = m.t.rows
+    let (first, rest) = (start + k, n - start - k)
+    let x = part(m.t, start, first, k, rest).scale(-1.0)
+    if k == 0 || rest == 0 { return .Some(x) }
+    let (scale, exact) = dlapack.dtrsyl(.NoTrans, .NoTrans, -1.0, k, rest, part(m.t, start, start, k, k).data, k, part(m.t, first, first, rest, rest).data, rest, mut x.data, rest)
+    if !exact || scale != 1.0 || !(norm1(x) <= MODAL_REACH && norm1(x.transpose()) <= MODAL_REACH) { return .None }
+    put(mut m.t, start, first, Matrix.zeros(k, rest))
+    let (into, out) = (part(m.from, 0, first, n, rest).add(1.0, part(m.from, 0, start, n, k).mul(x)), part(m.to, start, 0, k, n).add(-1.0, x.mul(part(m.to, first, 0, rest, n))))
+    put(mut m.from, 0, first, into)
+    put(mut m.to, start, 0, out)
+    .Some(x)
+}
+
+/// The model of the `k` states from `start` on.
+priv fn Modes.model(m: Modes, h: System, start: u64, k: u64, move d: Matrix) -> System fails { Error } {
+    let n = m.t.rows
+    let out = computed(part(m.t, start, start, k, k), part(m.to, start, 0, k, n).mul(h.b), h.c.mul(part(m.from, 0, start, n, k)), move d, h.dt)?
+    out.names = Names { input: h.input_names(), output: h.output_names(), state: unnamed(k) }
+    out.delays = h.delays.clone()
+    out
+}
+
+/// Two models whose sum is the one they were made from.
+@derive(std.Eq, std.Show)
+pub struct Parts { pub first: System, pub rest: System }
+
+/// Puts the poles that `chosen` picks into `first`, and `d` into the part asked for.
+priv fn parted(s: System, chosen: [bool], move m: Modes, d_first: bool) -> Parts fails { Error } {
+    let (n, k, i) = (s.states(), 0u64, 0u64)
+    while i < n {
+        let size: u64 = if ends_block(m.t, i + 1) { 1 } else { 2 }
+        if chosen[i] {
+            if i > k && !m.raise(i, k) { fail .Inaccurate { estimate: 1.0 } }
+            k += size
+        }
+        i += size
+    }
+    let .Some(x) = m.part_from_rest(0, k) else { fail .Inaccurate { estimate: 1.0 } }
+    // What rounding leaves between the two, seen from outside, against what it does to the whole model.
+    let (b2, c1) = (part(m.to, k, 0, n - k, n).mul(s.b), s.c.mul(part(m.from, 0, 0, n, k)))
+    let seen = relative(norm1(x) * norm1(c1) * norm1(b2), norm1(s.c) * norm1(s.b))
+    accept(n.to_f64() * EPS * seen)?
+    let none = Matrix.zeros(s.outputs(), s.inputs())
+    Parts {
+        first: m.model(s, 0, k, if d_first { s.d.clone() } else { none.clone() })?,
+        rest: m.model(s, k, n - k, if d_first { none } else { s.d.clone() })?,
+    }
+}
+
+/// The states of a model whose delays are all outside it.
+priv fn open_states(s: System) -> System fails { Error } {
+    if !s.has_internal_delay() { return s.clone() }
+    if s.is_continuous() { fail .DelayUnsupported }
+    s.absorb_delay([.Internal])?
+}
+
+/// `s` as the sum of a stable model, which keeps `d`, and one with the other poles, those on the boundary among them.
+/// `Inaccurate` if poles on either side are too near each other. Go controlsys `Stabsep`.
+pub fn System.split_stable(s: System) -> Parts fails { Error } {
+    let h = open_states(s)?
+    let m = Modes.of(h.a)?
+    let chosen = [is_clear(h, p) for p in m.poles()]
+    parted(h, chosen, move m, true)?
+}
+
+/// `s` as the sum of a model of its slow poles, those of a natural frequency below `cutoff`, and one of the fast ones,
+/// which keeps `d`. `Inaccurate` if poles on either side are too near each other. Go controlsys `Modsep`.
+pub fn System.split_slow(s: System, cutoff: f64) -> Parts fails { Error } {
+    if !(cutoff > 0.0) || !cutoff.is_finite() { fail .InvalidFrequency }
+    let h = open_states(s)?
+    let m = Modes.of(h.a)?
+    let chosen = [rate_of(h, p).abs() < cutoff for p in m.poles()]
+    parted(h, chosen, move m, false)?
+}
+
+/// The pole of the continuous model that a pole stands for.
+priv fn rate_of(s: System, p: dblas.Complex) -> dblas.Complex {
+    if s.is_continuous() { return p }
+    if p.abs() == 0.0 { return real(-std.f64.INFINITY) }
+    dblas.Complex { re: log_size(p.re, p.im) / s.dt, im: std.f64.atan2(p.im, p.re) / s.dt }
+}
+
+/// Which poles a truncated model keeps, besides all that are not stable.
+@derive(Copy, std.Eq, std.Show)
+pub enum Kept {
+    /// This many, those that last longest first.
+    Slowest { count: u64 },
+    /// Those with a real part of at least this. A discrete pole goes by the continuous one it stands for.
+    From { real_part: f64 },
+}
+
+/// The model without its fastest dying poles. `d` stays as it is, so the gain at DC changes. Poles that cannot be told
+/// or taken apart stay together, which may keep more than asked for. `InvalidOrder` for a count that splits a complex
+/// pair or drops an unstable pole, and where nothing is kept. Go controlsys `ModalTruncate`.
+pub fn System.modal_truncation(s: System, kept: Kept) -> System fails { Error } {
+    let h = open_states(s)?
+    let n = h.states()
+    if n == 0 { fail .NoStates }
+    let m = Modes.of(h.a)?
+    let poles = m.poles()
+    let rates = [rate_of(h, p) for p in poles]
+    let order = [i for i in 0..n]
+    order.sort_by(|i: u64, j: u64| -> std.Ordering {
+        let (a, b) = (is_clear(h, poles[i]), is_clear(h, poles[j]))
+        if a != b { return if b { .Less } else { .Greater } }
+        if poles[i] == poles[j].conj() || rates[i].re == rates[j].re {
+            if rates[i].im.abs() != rates[j].im.abs() { return if rates[i].im.abs() < rates[j].im.abs() { .Less } else { .Greater } }
+            return if i < j { .Less } else if i > j { .Greater } else { .Equal }
+        }
+        if rates[i].re > rates[j].re { .Less } else { .Greater }
+    })
+    let bound: u64 = 0
+    for p in poles { if !is_clear(h, p) { bound += 1 } }
+    let count = match kept {
+        .Slowest { count } => count,
+        .From { real_part } => {
+            if real_part != real_part { fail .NotFinite }
+            let least = bound
+            while least < n && rates[order[least]].re >= real_part { least += 1 }
+            least
+        }
+    }
+    if count == 0 || count > n || count < bound { fail .InvalidOrder }
+    // Rounding makes a complex pair of a double pole. Any other pair is one.
+    if count < n && poles[order[count - 1]] == poles[order[count]].conj() && poles[order[count]].im.abs() > 1e-6 * m.size { fail .InvalidOrder }
+    while count < n {
+        let chosen = Vec.filled(n, false)
+        for i in order[0..count] { chosen[i] = true }
+        let apart = true
+        for i in 0..n { for j in 0..n { if chosen[i] && !chosen[j] && poles[i].sub(poles[j]).abs() <= COPIES * m.size { apart = false } } }
+        if apart {
+            let parts: Option<Parts> = try { .Some(parted(h, chosen, Modes.of(h.a)?, true)?) } catch {
+                Error.Inaccurate { .. } => .None,
+                e => fail e,
+            }
+            if parts is .Some(p) { return p.first.clone() }
+        }
+        count += 1
+    }
+    h
+}
+
+/// A model in other states: `to * x`, where `x` is `from` times them.
+@derive(std.Eq, std.Show)
+pub struct InStates { pub system: System, pub to: Matrix, pub from: Matrix }
+
+/// The model in states that go with one real pole or one complex pair each, in rising order of their size. A real pole
+/// has a row of its own and a pair `re +- j im` the block `[re im; -im re]`. Poles too near each other to be taken apart
+/// share a triangular block. The columns of `from` have length 1, those of a pair together. Go controlsys `Canon`.
+pub fn System.modal_form(s: System) -> InStates fails { Error } {
+    let l = opened(s)?
+    let n = l.h.states()
+    if n == 0 { fail .NoStates }
+    let m = Modes.of(l.h.a)?
+    let start: u64 = 0
+    while start < n {
+        let (poles, best) = (m.poles(), start)
+        for i in start..n { if poles[i].abs() < poles[best].abs() * (1.0 - COPIES) { best = i } }
+        if best > start && !m.raise(best, start) { break }
+        start += if ends_block(m.t, start + 1) { 1 } else { 2 }
+    }
+    start = 0
+    while start < n {
+        let k = 1u64
+        while !ends_block(m.t, start + k) || m.part_from_rest(start, k) is .None { k += 1 }
+        if k <= 2 { m.settle_block(start, k) }
+        start += k
+    }
+    let h = computed(m.t.clone(), m.to.mul(l.h.b), l.h.c.mul(m.from), l.h.d.clone(), l.h.dt)?
+    h.names.state = unnamed(n)
+    accept(m.misfit(l.h.a))?
+    InStates { system: rebuilt(s, l, move h)?, to: m.to.clone(), from: m.from.clone() }
+}
+
+/// How far `t` is from `a` seen in other states, as a relative change of `a`.
+priv fn Modes.misfit(m: Modes, a: Matrix) -> f64 {
+    let one = Vec.filled(a.rows, 1.0f64)
+    let back = [1.0 / v for v in m.scale]
+    let (from, to) = (sided(back, m.from, one), sided(one, m.to, m.scale))
+    let gap = sided(back, a, m.scale).mul(from).add(-1.0, from.mul(m.t)).mul(to)
+    relative(norm1(gap), m.size) + norm1(from.mul(to).add(-1.0, Matrix.identity(a.rows)))
+}
+
+/// Scales the states of a block to the form that `modal_form` gives it.
+priv fn Modes.settle_block(mut m: Modes, start: u64, k: u64) {
+    let n = m.t.rows
+    let by = Vec.filled(n, 1.0f64)
+    if k == 2 {
+        let (up, down) = (m.t.at(start, start + 1), m.t.at(start + 1, start))
+        if down == 0.0 { return }
+        let im = std.f64.sqrt(up.abs()) * std.f64.sqrt(down.abs())
+        by[start + 1] = im / up
+        m.t.data[start * n + start + 1] = im
+        m.t.data[(start + 1) * n + start] = -im
+    }
+    let size: f64 = 0.0
+    for i in 0..n { for j in start..start + k { size = std.f64.hypot(size, m.from.at(i, j) * by[j]) } }
+    for j in start..start + k { by[j] /= size }
+    let one = Vec.filled(n, 1.0f64)
+    m.from = sided(one, m.from, by)
+    let back = [1.0 / v for v in by]
+    m.to = sided(back, m.to, one)
+}
+
+/// The model in the states where `a` has ones below its diagonal and its characteristic polynomial, negated, in its last
+/// column, and the first input enters the first state alone. `Uncontrollable` if that input does not reach every state.
+/// Go controlsys `Canon` with `CanonCompanion`.
+pub fn System.companion_form(s: System) -> InStates fails { Error } {
+    let l = opened(s)?
+    let n = l.h.states()
+    if n == 0 { fail .NoStates }
+    if s.inputs() == 0 { fail .DimensionMismatch }
+    // Columns `a^j b`, each scaled to length 1.
+    let (from, sizes, next) = (Matrix.zeros(n, n), Vec.filled(n + 1, 1.0f64), part(l.h.b, 0, 0, n, 1))
+    for j in 0..n + 1 {
+        if j > 0 { next = l.h.a.mul(next) }
+        sizes[j] = dblas.dnrm2(n, next.data, 1)
+        if !sizes[j].is_finite() { fail .Overflow }
+        if sizes[j] == 0.0 {
+            if j < n { fail .Uncontrollable }
+            sizes[j] = 1.0
+        }
+        next = next.scale(1.0 / sizes[j])
+        if j < n { put(mut from, 0, j, next) }
+    }
+    let .Some(inverse) = solve(from, Matrix.identity(n)) else { fail .Uncontrollable }
+    accept(n.to_f64() * EPS * norm1(inverse) * norm1(from))?
+    let last = inverse.mul(next)
+    // `a^j b` itself is column `j` times all the sizes up to `j`.
+    let (whole, all) = (Vec.filled(n + 1, 1.0f64), 1.0f64)
+    for j in 0..n + 1 {
+        all *= sizes[j]
+        whole[j] = all
+    }
+    let (one, back) = (Vec.filled(n, 1.0f64), [1.0 / whole[j] for j in 0..n])
+    let (to, out) = (sided(back, inverse, one), sided(one, from, whole[0..n]))
+    let (a, b) = (Matrix.zeros(n, n), to.mul(l.h.b))
+    for i in 0..n {
+        if i > 0 { a.data[i * n + i - 1] = 1.0 }
+        a.data[i * n + n - 1] = last.at(i, 0) * whole[n] / whole[i]
+        b.data[i * b.cols] = if i == 0 { 1.0 } else { 0.0 }
+    }
+    let h = computed(move a, move b, l.h.c.mul(out), l.h.d.clone(), l.h.dt)?
+    h.names.state = unnamed(n)
+    InStates { system: rebuilt(s, l, move h)?, to, from: out }
+}
+
+/// What to make alike by scaling states.
+@derive(Copy, std.Eq, std.Show)
+pub enum Scaling {
+    /// The rows and columns of `a`. Go controlsys `Prescale`.
+    States,
+    /// Those of `a` with `b` and `c`, by factors at most `spread` apart, which may be infinite. Go controlsys `Ssbal`.
+    Signals { spread: f64 },
+}
+
+/// The model with each state multiplied by its number in `scales`, a power of two, so that nothing is rounded.
+@derive(std.Eq, std.Show)
+pub struct Scaled { pub system: System, pub scales: Vec<f64> }
+
+/// The model with its states scaled so that its numbers are of like size.
+pub fn System.scale_states(s: System, what: Scaling) -> Scaled fails { Error } {
+    let l = opened(s)?
+    let n = l.h.states()
+    let scales = Vec.filled(n, 1.0f64)
+    match what {
+        .States => {
+            let (a, found) = (l.h.a.data.clone(), Vec.filled(n, 1.0f64))
+            dlapack.dgebal(.Scale, n, mut a, std.num.max(n, 1), mut found)
+            for i in 0..n { scales[i] = 1.0 / found[i] }
+        }
+        .Signals { spread } => {
+            if !(spread >= 1.0) { fail .InvalidTolerance }
+            scales = even_scales(l.h)
+            narrow(spread, mut scales)
+        }
+    }
+    let back = [1.0 / v for v in scales]
+    let (one, all) = (Vec.filled(l.h.outputs(), 1.0f64), Vec.filled(l.h.inputs(), 1.0f64))
+    let h = computed(sided(scales, l.h.a, back), sided(scales, l.h.b, all), sided(one, l.h.c, back), l.h.d.clone(), l.h.dt)?
+    h.names.state = s.state_names()
+    Scaled { system: rebuilt(s, l, move h)?, scales }
+}
+
+/// Scales that make the row and the column of each state alike in `[a b; c 0]`, its diagonal left out.
+priv fn even_scales(h: System) -> Vec<f64> {
+    let n = h.states()
+    let t = Vec.filled(n, 1.0f64)
+    for _ in 0..BALANCE_ROUNDS {
+        let changed = false
+        for i in 0..n {
+            let (column, row) = (0.0f64, 0.0f64)
+            for j in 0..n {
+                if j == i { continue }
+                column += h.a.at(j, i).abs() * t[j] / t[i]
+                row += h.a.at(i, j).abs() * t[i] / t[j]
+            }
+            for k in 0..h.outputs() { column += h.c.at(k, i).abs() / t[i] }
+            for k in 0..h.inputs() { row += h.b.at(i, k).abs() * t[i] }
+            if !(column > 0.0 && row > 0.0) { continue }
+            let by = power((column / row).sqrt())
+            if by != 1.0 && (t[i] * by).is_finite() && t[i] * by > 0.0 {
+                t[i] *= by
+                changed = true
+            }
+        }
+        if !changed { break }
+    }
+    t
+}
+
+/// Draws powers of two together until none is more than `spread` times another.
+priv fn narrow(spread: f64, mut t: [f64]) {
+    let (low, high) = (std.f64.INFINITY, 0.0f64)
+    for v in t {
+        low = std.num.min(low, v)
+        high = std.num.max(high, v)
+    }
+    if !(high / low > spread) { return }
+    let less = spread.log2().floor() / (high / low).log2()
+    for v in mut t { v = low * ((v / low).log2() * less).round().exp2() }
+}

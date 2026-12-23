@@ -246,3 +246,5 @@
 {"version":1,"task_id":"XRR3EQ","kind":"claim","at":"2026-12-23T10:28:41.995307Z","agent":"claude-opus-5-6@macbook"}
 {"version":1,"task_id":"XRR3EQ","kind":"done","at":"2026-12-23T10:31:54.321552Z","agent":"claude-opus-5-6@macbook","text":"Nyquist counts from the poles, delays included; root locus with breaks, asymptotes and angles; both match Go."}
 {"version":1,"task_id":"KPDAVQ","kind":"claim","at":"2026-12-23T10:31:54.357021Z","agent":"claude-opus-5-6@macbook"}
+{"version":1,"task_id":"WSLLLV","kind":"claim","at":"2026-12-23T10:37:15.884174Z","agent":"claude-opus-5-6@macbook"}
+{"version":1,"task_id":"WSLLLV","kind":"done","at":"2026-12-23T10:37:15.90231Z","agent":"claude-opus-5-6@macbook","text":"split_stable, split_slow, modal_truncation, modal_form, companion_form, scale_states; all match Go."}

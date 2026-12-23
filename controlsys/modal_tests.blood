@@ -1,0 +1,92 @@
+namespace controlsys
+
+test "splits, truncations, canonical states and scales match Go controlsys" {
+    for t in modal_fixtures() {
+        let n = t.n
+        let s = System.of(matrix(n, n, t.a), matrix(n, 2, t.b), matrix(2, n, t.c), matrix(2, 2, t.d), t.dt)?
+        let stable = s.split_stable()?
+        assert stable.first.states() == t.stable && off(flat(stable.first.frequency_response(t.omega)?.values), t.stable_part) <= 1e-8
+        assert differ(parallel(stable.first, stable.rest)?, s, t.omega)? <= 1e-10
+        let slow = s.split_slow(t.cutoff)?
+        assert slow.first.states() == t.slow && off(flat(slow.first.frequency_response(t.omega)?.values), t.slow_part) <= 1e-8
+        assert differ(parallel(slow.first, slow.rest)?, s, t.omega)? <= 1e-10
+        let less = s.modal_truncation(.Slowest { count: t.kept })?
+        assert less.states() == t.kept && off(flat(less.frequency_response(t.omega)?.values), t.truncated) <= 1e-8
+
+        let shown = s.modal_form()?
+        assert off(shown.system.a, t.modal_a) <= 1e-9
+        assert off(shown.to.mul(shown.from), Matrix.identity(n).data) <= 1e-9 && differ(shown.system, s, t.omega)? <= 1e-10
+        let companion = s.companion_form()?
+        assert off(companion.system.a, t.companion_a) <= 1e-7 && off(companion.system.c, t.companion_c) <= 1e-7
+        assert off(companion.to.mul(s.b), companion.system.b.data) <= 1e-7
+
+        let even = s.scale_states(.Signals { spread: std.f64.INFINITY })?
+        // Go stops at other factors, which may not be less even.
+        assert spread_of(s, even.scales) <= 1.05 * spread_of(s, t.even) && differ(even.system, s, t.omega)? <= 1e-12
+        assert s.scale_states(.States)?.scales == t.prescaled
+    }
+}
+
+/// The size of `[a b; c 0]` without its diagonal in scaled states. Evening rows and columns out makes it least.
+priv fn spread_of(s: System, by: [f64]) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..s.states() {
+        for j in 0..s.states() { if i != j { sum += s.a.at(i, j).abs() * by[i] / by[j] } }
+        for j in 0..s.inputs() { sum += s.b.at(i, j).abs() * by[i] }
+        for j in 0..s.outputs() { sum += s.c.at(j, i).abs() / by[i] }
+    }
+    sum
+}
+
+priv fn times_apart(v: f64, w: f64) -> f64 { std.num.max(v / w, w / v) }
+
+test "poles that cannot be taken apart stay together" {
+    // A double pole at -1 that does not split, and -5.
+    let s = System.of(matrix(3, 3, [-1.0, 1.0, 0.3, 0.0, -1.0, 0.7, 0.0, 0.0, -5.0]), matrix(3, 1, [0.2, 1.0, 1.0]), matrix(1, 3, [1.0, 0.5, 1.0]), matrix_of(2.0), 0.0)?
+    let t = matrix(3, 3, [1.0, 0.4, -0.2, 0.3, 1.0, 0.1, -0.5, 0.2, 1.0])
+    let turned = s.change_states(t)?
+    let shown = turned.modal_form()?.system
+    assert differ(shown, s, [0.0, 1.0, 5.0])? <= 1e-10 && shown.a.at(2, 0) == 0.0 && shown.a.at(0, 2) == 0.0 && (shown.a.at(2, 2) + 5.0).abs() <= 1e-12
+    assert turned.modal_truncation(.Slowest { count: 1 })?.states() == 2
+    assert turned.modal_truncation(.From { real_part: -2.0 })?.states() == 2
+    // Two copies that never met count as one all the same.
+    let copies = System.of(matrix(3, 3, [-1.0, 0.0, 0.0, 0.0, -1.0 - 1e-13, 0.0, 0.0, 0.0, -5.0]), matrix(3, 1, [1.0, 1.0, 1.0]), matrix(1, 3, [1.0, 1.0, 1.0]), matrix_of(0.0), 0.0)?
+    assert copies.modal_truncation(.Slowest { count: 1 })?.states() == 2
+    // A cut through a pole that rounding cannot place.
+    let edge = System.of(matrix(2, 2, [-1e-9, 1.0, 0.0, 1e-9]), matrix(2, 1, [0.0, 1.0]), matrix(1, 2, [1.0, 0.0]), matrix_of(0.0), 0.0)?
+    assert (try { let _ = edge.split_stable()?; false } catch { e => e is .Inaccurate { .. } })
+}
+
+test "modes on the boundary are not stable, and truncation keeps them" {
+    let s = parallel(parallel(integrator()?, scalar(-3.0, 1.0, 2.0, 1.0, 0.0)?)?, scalar(-40.0, 1.0, 2.0, 0.5, 0.0)?)?
+    s.set_input_delay([0.4])?
+    s.set_input_names(["u"])?
+    let p = s.split_stable()?
+    assert (p.first.states(), p.rest.states()) == (2, 1) && p.rest.d.data == [0.0] && p.first.d.data == [1.5] && p.rest.a.data == [0.0]
+    assert p.first.input_delay() == [0.4] && p.rest.input_names() == ["u"] && differ(parallel(p.first, p.rest)?, s, [0.5, 4.0])? <= 1e-13
+    let slow = s.split_slow(3.5)?
+    assert (slow.first.states(), slow.first.d.data[0], slow.rest.d.data[0]) == (2, 0.0, 1.5)
+    assert s.modal_truncation(.From { real_part: 5.0 })?.a.data == [0.0]
+    let z = s.c2d(0.1, .ZeroOrderHold)?
+    assert z.modal_truncation(.From { real_part: -10.0 })?.states() == 2 && z.split_slow(10.0)?.first.states() == 2
+    for count in [0u64, 4] { assert (try { let _ = s.modal_truncation(.Slowest { count })?; false } catch { e => e == Error.InvalidOrder }) }
+    let two = parallel(integrator()?, integrator()?)?
+    assert (try { let _ = two.modal_truncation(.Slowest { count: 1 })?; false } catch { e => e == Error.InvalidOrder })
+    let pair = System.of(matrix(2, 2, [-1.0, 2.0, -2.0, -1.0]), matrix(2, 1, [0.0, 1.0]), matrix(1, 2, [1.0, 0.0]), matrix_of(0.0), 0.0)?
+    assert (try { let _ = pair.modal_truncation(.Slowest { count: 1 })?; false } catch { e => e == Error.InvalidOrder })
+}
+
+test "canonical states and scales work with delays inside" {
+    let back = System.gain(matrix_of(2.0), 0.0)?
+    back.set_input_delay([0.5])?
+    let s = feedback(scalar(-1.0, 1.0, 1.0, 0.0, 0.0)?, back, .Negative)?
+    let wide = parallel(s, scalar(-300.0, 1000.0, 0.001, 0.0, 0.0)?)?
+    for g in [wide.modal_form()?.system, wide.companion_form()?.system, wide.scale_states(.States)?.system, wide.scale_states(.Signals { spread: 4.0 })?.system] {
+        assert g.has_internal_delay() && differ(g, wide, [0.0, 1.0, 10.0, 300.0])? <= 1e-10
+    }
+    let free = wide.scale_states(.Signals { spread: std.f64.INFINITY })?.scales
+    let held = wide.scale_states(.Signals { spread: 4.0 })?.scales
+    assert times_apart(free[0], free[1]) > 4.0 && times_apart(held[0], held[1]) == 4.0
+    assert (try { let _ = scalar(-1.0, 0.0, 1.0, 0.0, 0.0)?.companion_form()?; false } catch { e => e == Error.Uncontrollable })
+    assert (try { let _ = parallel(scalar(-1.0, 1.0, 1.0, 0.0, 0.0)?, scalar(-1.0, 1.0, 1.0, 0.0, 0.0)?)?.companion_form()?; false } catch { e => e == Error.Uncontrollable })
+}
