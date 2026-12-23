@@ -240,3 +240,5 @@
 {"version":1,"task_id":"BH4B45","kind":"claim","at":"2026-12-23T10:13:33.637865Z","agent":"claude-opus-5-6@macbook"}
 {"version":1,"task_id":"BH4B45","kind":"done","at":"2026-12-23T10:22:52.348032Z","agent":"claude-opus-5-6@macbook","text":"Stability by counting det M turns, peaks and crossovers by second-order bounds between points. exp(-s)/s has gain margin pi/2 to 1e-12. Path-delay peaks are right where Go main is wrong. H2 with continuous internal delays refused, as in Go."}
 {"version":1,"task_id":"PY2ILS","kind":"claim","at":"2026-12-23T10:22:52.367921Z","agent":"claude-opus-5-6@macbook"}
+{"version":1,"task_id":"PY2ILS","kind":"done","at":"2026-12-23T10:25:02.754739Z","agent":"claude-opus-5-6@macbook","text":"Holds part fast from slow states in twice the usual precision when |A| dt \u003e 64 and a gap allows; otherwise Inaccurate once squaring could cost 1e-8. Checked against 110-digit exponentials with rates 3e8, 2e4, 1, 0.3 mixed."}
+{"version":1,"task_id":"GYFSVU","kind":"claim","at":"2026-12-23T10:25:02.775812Z","agent":"claude-opus-5-6@macbook"}

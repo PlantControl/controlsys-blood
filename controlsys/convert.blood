@@ -126,6 +126,16 @@ priv fn integrals(a: Matrix, b: Matrix, dt: f64, ramps: bool) -> Integrals fails
     let reach = std.num.max(norm1(a) * dt, 1.0)
     let size = norm1(b)
     if !(reach.is_finite() && size.is_finite()) { fail .Overflow }
+    if reach > STIFF {
+        let even = in_even_states(computed(a.clone(), b.clone(), Matrix.identity(n), Matrix.zeros(n, m), 0.0)?)
+        if split_integrals(even.a, even.b, dt, ramps)? is .Some(v) {
+            let .Some(back) = solve(even.c, Matrix.identity(n)) else { fail .Overflow }
+            return Integrals { a: even.c.mul(v.a).mul(back), constant: even.c.mul(v.constant), rising: if ramps { even.c.mul(v.rising) } else { v.rising.clone() } }
+        }
+        // Each squaring doubles the rounding of what does not die out.
+        let estimate = EPS * norm1(even.a) * dt
+        if !(estimate <= ACCURACY) { fail .Inaccurate { estimate } }
+    }
     // The result is linear in B. Shrinking a large B avoids squarings that would cost A accuracy.
     let shrink: f64 = 1.0
     while size * shrink * dt > reach { shrink *= 0.5 }

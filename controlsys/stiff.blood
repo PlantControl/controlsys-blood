@@ -1,0 +1,131 @@
+/// Holds for models whose states move at very different rates, where squaring an exponential of the whole would lose the
+/// slow ones.
+namespace controlsys
+
+/// How large `|A| dt` must be to look for a split.
+priv const STIFF: f64 = 64.0
+/// States that shrink by more than `e^-FAST` in a sample are fast.
+priv const FAST: f64 = 40.0
+/// How many times faster than the slow states the fast ones must be.
+priv const APART: f64 = 4.0
+
+/// `integrals` by way of coordinates in which fast and slow states do not mix, or nothing if there are none.
+priv fn split_integrals(a: Matrix, b: Matrix, dt: f64, ramps: bool) -> Option<Integrals> fails { Error } {
+    let (n, m) = (a.rows, b.cols)
+    let k = slow_states(a, dt)?
+    if k == n { return .None }
+    if k == 0 { return fast_integrals(a, b, dt, ramps)? }
+    let .Some((order, y)) = slow_basis(a, k)? else { return .None }
+    let (sorted, enter) = (Matrix.zeros(n, n), Matrix.zeros(n, m))
+    for i in 0..n {
+        for j in 0..n { sorted.data[i * n + j] = a.at(order[i], order[j]) }
+        for j in 0..m { enter.data[i * m + j] = b.at(order[i], j) }
+    }
+    let (a11, a12) = (wide(part(sorted, 0, 0, k, k)), wide(part(sorted, 0, k, k, n - k)))
+    let (a21, a22) = (wide(part(sorted, k, 0, n - k, k)), wide(part(sorted, k, k, n - k, n - k)))
+    // x2 = y x1 for slow states: a21 + a22 y = y (a11 + a12 y).
+    let .Some(y) = settled(y, { (y: Wide) -> Option<(Matrix, Matrix)> =>
+        let left = wide_add(wide_add(a21, 1.0, wide_mul(a22, y)), -1.0, wide_mul(y, wide_add(a11, 1.0, wide_mul(a12, y))))
+        let .Some(step) = solve(wide_add(a22, -1.0, wide_mul(y, a12)).hi, left.hi) else { return .None }
+        .Some((step.scale(-1.0), left.hi))
+    }) else { return .None }
+    let slow = wide_add(a11, 1.0, wide_mul(a12, y))
+    let fast = wide_add(a22, -1.0, wide_mul(y, a12))
+    // What is left of x1 without the fast part x of it: slow x - x fast + a12 = 0.
+    let back = fast.hi.transpose()
+    let .Some(x) = settled(Matrix.zeros(k, n - k), { (x: Wide) -> Option<(Matrix, Matrix)> =>
+        let left = wide_add(wide_add(a12, 1.0, wide_mul(slow, x)), -1.0, wide_mul(x, fast))
+        let .Some(step) = solve(back, left.hi.transpose()) else { return .None }
+        .Some((step.transpose(), left.hi))
+    }) else { return .None }
+    let (b1, b2) = (wide(part(enter, 0, 0, k, m)), wide(part(enter, k, 0, n - k, m)))
+    let to_fast = wide_add(b2, -1.0, wide_mul(y, b1))
+    let to_slow = wide_add(b1, -1.0, wide_mul(x, to_fast))
+    let s = integrals(slow.hi, to_slow.hi, dt, ramps)?
+    let .Some(f) = fast_integrals(fast.hi, to_fast.hi, dt, ramps)? else { return .None }
+    let slow_out = stacked(Matrix.identity(k), y.hi)
+    let fast_out = stacked(x.hi, Matrix.identity(n - k).add(1.0, y.hi.mul(x.hi)))
+    let slow_in = beside(Matrix.identity(k).add(1.0, x.hi.mul(y.hi)), x.hi.scale(-1.0))
+    let fast_in = beside(y.hi.scale(-1.0), Matrix.identity(n - k))
+    let step = slow_out.mul(s.a.mul(slow_in)).add(1.0, fast_out.mul(f.a.mul(fast_in)))
+    let constant = slow_out.mul(s.constant).add(1.0, fast_out.mul(f.constant))
+    let rising = if ramps { slow_out.mul(s.rising).add(1.0, fast_out.mul(f.rising)) } else { Matrix.zeros(n, 0) }
+    let out = Integrals { a: Matrix.zeros(n, n), constant: Matrix.zeros(n, m), rising: Matrix.zeros(n, rising.cols) }
+    for i in 0..n {
+        for j in 0..n { out.a.data[order[i] * n + order[j]] = step.at(i, j) }
+        for j in 0..m { out.constant.data[order[i] * m + j] = constant.at(i, j) }
+        for j in 0..rising.cols { out.rising.data[order[i] * m + j] = rising.at(i, j) }
+    }
+    .Some(out)
+}
+
+/// Corrects `start` by the steps that `improve` finds, held to twice the usual precision, until they no longer count.
+priv fn settled(start: Matrix, improve: (Wide) -> Option<(Matrix, Matrix)>) -> Option<Wide> {
+    let (x, last) = (wide(start), std.f64.INFINITY)
+    for _ in 0..200 {
+        let .Some((step, _)) = improve(x) else { return .None }
+        let size = norm1(step)
+        if !size.is_finite() { return .None }
+        x = wide_add(x, 1.0, wide(step))
+        if size <= 1e-26 * norm1(x.hi) { return .Some(x) }
+        // Rounding is all that is left once steps stop shrinking.
+        if size >= last { return if size <= 1e-20 * norm1(x.hi) { .Some(x) } else { .None } }
+        last = size
+    }
+    .None
+}
+
+/// How many states are slow. All of them if there is no gap between slow and fast ones.
+priv fn slow_states(a: Matrix, dt: f64) -> u64 fails { Error } {
+    let (n, k) = (a.rows, 0u64)
+    let rates = [p.abs() for p in fastest_last(a)?]
+    let damped = [-p.re * dt > FAST for p in fastest_last(a)?]
+    k = n
+    for i in 0..n {
+        let j = n - 1 - i
+        if !damped[j] { break }
+        if j == 0 || rates[j] > APART * rates[j - 1] { k = j }
+    }
+    k
+}
+
+priv fn fastest_last(a: Matrix) -> Vec<dblas.Complex> fails { Error } {
+    let p = eigenvalues(a)?
+    p.sort_by(|x: dblas.Complex, y: dblas.Complex| -> std.Ordering { if x.abs() < y.abs() { .Less } else if x.abs() > y.abs() { .Greater } else { .Equal } })
+    p
+}
+
+/// An order of the states, and `y` with `x2 = y x1` where only the `k` slowest modes move.
+priv fn slow_basis(a: Matrix, k: u64) -> Option<(Vec<u64>, Matrix)> fails { Error } {
+    let n = a.rows
+    let rates = [p.abs() for p in fastest_last(a)?]
+    let limit = std.f64.sqrt(std.num.max(rates[k - 1], 1e-300)) * std.f64.sqrt(rates[k])
+    let (t, z, wr, wi) = (a.data.clone(), Vec.filled(n * n, 0.0f64), Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64))
+    let found = dlapack.dgees(.Compute, n, mut t, n, mut wr, mut wi, mut z, n, |re: f64, im: f64| -> bool { std.f64.hypot(re, im) < limit })
+    if found.outcome == .NotConverged || found.selected != k { return .None }
+    let u = part(Matrix { rows: n, cols: n, data: z }, 0, 0, n, k)
+    let (lu, pivots) = (u.clone(), Vec.filled(k, 0u64))
+    if !dlapack.dgetrf(n, k, mut lu.data, k, mut pivots) { return .None }
+    let order = [i for i in 0..n]
+    for i in 0..k {
+        let j = order[pivots[i]]
+        order[pivots[i]] = order[i]
+        order[i] = j
+    }
+    let (u1, u2) = (Matrix.zeros(k, k), Matrix.zeros(n - k, k))
+    for i in 0..n { for j in 0..k { if i < k { u1.data[i * k + j] = u.at(order[i], j) } else { u2.data[(i - k) * k + j] = u.at(order[i], j) } } }
+    let .Some(y) = solve(u1.transpose(), u2.transpose()) else { return .None }
+    .Some((order, y.transpose()))
+}
+
+/// From the inverse of `a`, which fast states allow.
+priv fn fast_integrals(a: Matrix, b: Matrix, dt: f64, ramps: bool) -> Option<Integrals> fails { Error } {
+    let e = expm(scaled_time(a, dt)?)?
+    let .Some(constant) = solve(a, e.mul(b).add(-1.0, b)) else { return .None }
+    let rising = Matrix.zeros(a.rows, 0)
+    if ramps {
+        let .Some(r) = solve(a, constant.scale(1.0 / dt).add(-1.0, b)) else { return .None }
+        rising = r
+    }
+    .Some(Integrals { a: e, constant, rising })
+}
