@@ -258,3 +258,5 @@
 {"version":1,"task_id":"W6BWU2","kind":"claim","at":"2026-12-23T10:58:39.093016Z","agent":"claude-opus-5-6@macbook"}
 {"version":1,"task_id":"W6BWU2","kind":"done","at":"2026-12-23T10:58:39.110975Z","agent":"claude-opus-5-6@macbook","text":"smith_predictor with exact delays, continuous and discrete, several channels."}
 {"version":1,"task_id":"IUILNU","kind":"claim","at":"2026-12-23T10:58:39.126557Z","agent":"claude-opus-5-6@macbook"}
+{"version":1,"task_id":"IUILNU","kind":"done","at":"2026-12-23T11:03:50.39899Z","agent":"claude-opus-5-6@macbook","text":"Tunable, Goal, ControlLoop, systune, grid_tune, looptune. Hard goals out of reach are listed in TunedLoop.missed. Unstable loops meet no goal, unlike Go."}
+{"version":1,"task_id":"QEZ4PG","kind":"claim","at":"2026-12-23T11:03:50.426038Z","agent":"claude-opus-5-6@macbook"}

@@ -1,0 +1,74 @@
+namespace controlsys
+
+priv fn aimed_loop(t: Aimed) -> ControlLoop fails { Error } {
+    let one = Matrix.identity(t.m)
+    let continuous = System.of(matrix(t.n, t.n, t.a), matrix(t.n, t.m, t.b), matrix(t.m, t.n, t.c), Matrix.zeros(t.m, t.m), 0.0)?
+    let plant = if t.dt > 0.0 { continuous.c2d(t.dt, .ZeroOrderHold)? } else { continuous }
+    let k = one.scale(t.k)
+    let controller = if t.dt > 0.0 { System.of(one.clone(), one.scale(t.dt), k.clone(), k.clone(), t.dt)? } else { System.of(Matrix.zeros(t.m, t.m), one.clone(), k.clone(), k.clone(), 0.0)? }
+    ControlLoop { plant, controller }
+}
+
+test "goals have the values Go controlsys gives them" {
+    for t in aimed_fixtures() {
+        let l = aimed_loop(t)?
+        let lag = System.of(matrix_of(-2.0), matrix_of(1.0), matrix_of(3.0), matrix_of(0.5), 0.0)?
+        if t.dt > 0.0 { lag = lag.c2d(t.dt, .ZeroOrderHold)? }
+        let wide = System.gain(if t.m == 1 { matrix_of(1.0) } else { matrix(2, 2, [1.0, 0.0, 0.0, 2.0]) }, t.dt)?
+        let aims: Vec<Aim> = [
+            .Track { time: 2.0, dc: 0.01, peak: 1.5 },
+            .LimitGain { most: 1.7 },
+            .WeightGain { left: .Some(wide.clone()), right: .Some(wide) },
+            .Reject { by: lag.clone() },
+            .LimitSensitivity { below: lag.clone() },
+            .ShapeLoop { like: lag, decades: 0.2 },
+            .Cross { low: 0.5, high: 3.0 },
+            .Cross { low: 1.0, high: 1.0 },
+            .PlacePoles { decay: 0.3, damping: 0.4, rate: 50.0 },
+            .LimitOvershoot { percent: 20.0 },
+            .KeepMargins { gain: 6.0, phase: 40.0 },
+        ]
+        for i in 0..t.values.len() {
+            let v = l.value_of(Goal { name: "it", aim: aims[i].clone(), focus: .Some((0.02, 25.0)) })?
+            // Go controlsys measures the overshoot of channels that settle at rounding errors.
+            if t.values[i] > 1e20 {
+                assert v.value < 1.0
+                continue
+            }
+            assert (v.value - t.values[i]).abs() <= 1e-6 * (1.0 + t.values[i])
+        }
+        if t.best > 0.0 {
+            let k = Tunable.gain("K", matrix_of(0.2))?
+            k.set_bounds("K(1,1)", 0.2, 2.0)?
+            let track = Goal { name: "track", aim: .Track { time: 2.0, dc: 0.01, peak: 1.5 }, focus: .Some((0.02, 25.0)) }
+            let poles = Goal { name: "poles", aim: .PlacePoles { decay: 2.5, damping: 0.9, rate: std.f64.INFINITY } }
+            let found = systune(l.plant, k, [track], [poles], Search { points: 7, refine: false })?
+            assert (found.controller.value("K(1,1)")? - t.best).abs() <= 1e-12 && (found.soft - t.soft).abs() <= 1e-6 && (found.hard - t.hard).abs() <= 1e-9
+            assert (t.hard > 0.0) == (found.missed == ["poles"])
+        }
+    }
+}
+
+test "goals name signals and places, and unstable loops meet none" {
+    let plant = System.of(matrix(2, 2, [-1.0, 0.0, 0.0, -2.0]), Matrix.identity(2), Matrix.identity(2), Matrix.zeros(2, 2), 0.0)?
+    plant.set_output_names(["y"])?
+    let controller = System.gain(matrix(2, 2, [3.0, 0.0, 0.0, 4.0]), 0.0)?
+    controller.set_input_names(["left", "right"])?
+    let l = ControlLoop { plant, controller }
+    let first = l.value_of(Goal { name: "one", aim: .LimitGain { most: 1.0 }, input: .Some("left"), output: .Some("y(1)") })?
+    assert (first.value - 0.75).abs() <= 1e-9 && first.met()
+    let all = l.value_of(Goal { name: "all", aim: .LimitGain { most: 0.5 }, output: .Some("y") })?
+    assert (all.value - 1.5).abs() <= 1e-9 && !all.met()
+    assert (l.value_of(Goal { name: "cross", aim: .LimitGain { most: 0.5 }, input: .Some("left"), output: .Some("y(2)") })?.value) == 0.0
+    assert (try { let _ = l.value_of(Goal { name: "no", aim: .LimitGain { most: 0.5 }, input: .Some("up") })?; false } catch { e => e == Error.UnknownName })
+    assert (try { let _ = l.value_of(Goal { name: "no", aim: .LimitGain { most: 0.0 } })?; false } catch { e => e == Error.InvalidGoal })
+    let wrong = ControlLoop { plant: l.plant.clone(), controller: System.gain(matrix(2, 2, [-3.0, 0.0, 0.0, 4.0]), 0.0)? }
+    assert wrong.value_of(Goal { name: "gain", aim: .LimitGain { most: 9.0 } })?.value == std.f64.INFINITY
+
+    // Cut at the plant's input, a loop of one output and two inputs has two channels.
+    let thin = System.of(matrix_of(-1.0), matrix(1, 2, [1.0, 1.0]), matrix_of(1.0), Matrix.zeros(1, 2), 0.0)?
+    let both = ControlLoop { plant: thin, controller: System.gain(matrix(2, 1, [1.0, 2.0]), 0.0)? }
+    assert both.open_at(.PlantInput)?.outputs() == 2 && both.open_at(.PlantOutput)?.outputs() == 1
+    assert (both.sensitivity_at(.PlantOutput)?.dc_gain()?.at(0, 0) - 0.25).abs() <= 1e-14
+    assert (both.closed_at(.PlantInput)?.dc_gain()?.at(1, 0) - 0.5).abs() <= 1e-14
+}

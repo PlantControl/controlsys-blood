@@ -1,0 +1,197 @@
+/// Controllers with named parameters that a search may change.
+namespace controlsys
+
+priv fn no_least() -> f64 { -std.f64.INFINITY }
+priv fn no_most() -> f64 { std.f64.INFINITY }
+
+/// A parameter. Those with the same name in one controller are the same parameter.
+@derive(std.Eq, std.Show)
+pub struct Knob {
+    pub name: str,
+    pub value: f64,
+    pub low: f64 = no_least(),
+    pub high: f64 = no_most(),
+    /// Whether a search may change it.
+    pub free: bool = true,
+}
+
+/// The entries of `a` that are free in a model with states: next to the diagonal, all of them, or the last column of a companion form.
+@derive(Copy, std.Eq, std.Show)
+pub enum StateShape { Tridiagonal, Full, Companion }
+
+@derive(Copy, std.Eq, std.Show)
+priv enum Form {
+    Gain { rows: u64, cols: u64, dt: f64 },
+    Pid { like: Pid, with_reference: bool },
+    /// A numerator with `zeros + 1` terms, then a denominator.
+    Fraction { zeros: u64, dt: f64 },
+    States { n: u64, m: u64, p: u64, dt: f64 },
+}
+
+/// A controller of a given form. Its parameters are in the order the constructor's comment lists them. Go controlsys
+/// `TunableGain`, `TunablePID`, `TunablePID2`, `TunableTF` and `TunableSS`.
+@derive(std.Eq, std.Show)
+pub struct Tunable { pub knobs: Vec<Knob>, priv form: Form, priv inputs: Vec<str>, priv outputs: Vec<str> }
+
+/// A matrix of gains, `name(i,j)` counted from 1.
+pub fn Tunable.gain(name: str, start: Matrix, dt: f64 = 0.0) -> Tunable fails { Error } {
+    let s = System.gain(start.clone(), dt)?
+    let knobs: Vec<Knob> = []
+    add_entries(mut knobs, name, start, .Full)
+    Tunable { knobs, form: .Gain { rows: start.rows, cols: start.cols, dt }, inputs: s.input_names(), outputs: s.output_names() }
+}
+
+/// `name.p`, `name.i`, `name.d` and `name.filter`, then `name.b` and `name.c` if the controller takes `r` and `y` and not
+/// their difference. What `kind` has no use for is fixed at 0, and so is the filter of a kind that has none.
+pub fn Tunable.pid(name: str, kind: PidKind, start: Pid, with_reference: bool = false) -> Tunable fails { Error } {
+    let (has_p, has_i) = (kind != PidKind.I, kind == PidKind.I || kind == PidKind.PI || kind == PidKind.PID || kind == PidKind.PIDF)
+    let (has_d, filtered) = (kind == PidKind.PD || kind == PidKind.PDF || kind == PidKind.PID || kind == PidKind.PIDF, kind == PidKind.PDF || kind == PidKind.PIDF)
+    let knobs: Vec<Knob> = [
+        Knob { name: "${name}.p", value: if has_p { start.p } else { 0.0 }, free: has_p },
+        Knob { name: "${name}.i", value: if has_i { start.i } else { 0.0 }, free: has_i },
+        Knob { name: "${name}.d", value: if has_d { start.d } else { 0.0 }, free: has_d },
+        Knob { name: "${name}.filter", value: if filtered { start.filter } else { 0.0 }, low: 0.0, free: filtered },
+    ]
+    if with_reference {
+        knobs.push(Knob { name: "${name}.b", value: start.b })
+        knobs.push(Knob { name: "${name}.c", value: start.c, free: has_d })
+    }
+    let out = Tunable { knobs, form: .Pid { like: start, with_reference }, inputs: if with_reference { ["", ""] } else { [""] }, outputs: [""] }
+    let _ = out.system()?
+    out
+}
+
+/// A fraction with a denominator that starts with 1, which stays. `name.num(k)`, then `name.den(k)`, from the highest power
+/// down.
+pub fn Tunable.fraction(name: str, start: Fraction, dt: f64 = 0.0) -> Tunable fails { Error } {
+    let (num, den) = (start.num.coefficients(), start.den.coefficients())
+    if start.den.is_zero() { fail .ZeroPolynomial }
+    if num.len() > den.len() { fail .Improper }
+    let knobs: Vec<Knob> = []
+    for k in 0..num.len() { knobs.push(Knob { name: "${name}.num(${k + 1})", value: num[k] / den[0] }) }
+    for k in 0..den.len() { knobs.push(Knob { name: "${name}.den(${k + 1})", value: den[k] / den[0], free: k > 0 }) }
+    let out = Tunable { knobs, form: .Fraction { zeros: num.len() - 1, dt }, inputs: [""], outputs: [""] }
+    let _ = out.system()?
+    out
+}
+
+/// A model with states, taken into states of the shape asked for. `name.a(i,j)`, then `name.b(i,j)`, `name.c(i,j)` and `name.d(i,j)`.
+/// `Uncontrollable` if no companion form exists, and `Inaccurate` if poles too near each other leave more than a tridiagonal `a`.
+pub fn Tunable.states(name: str, start: System, shape: StateShape) -> Tunable fails { Error } {
+    if start.has_delay() { fail .DelayUnsupported }
+    let s = if start.states() == 0 { start.clone() } else {
+        match shape {
+            .Full => start.clone(),
+            .Tridiagonal => start.modal_form()?.system.clone(),
+            .Companion => start.companion_form()?.system.clone(),
+        }
+    }
+    let knobs: Vec<Knob> = []
+    add_entries(mut knobs, "${name}.a", s.a, shape)
+    for k in knobs { if !k.free && shape == StateShape.Tridiagonal && k.value != 0.0 { fail .Inaccurate { estimate: k.value.abs() } } }
+    add_entries(mut knobs, "${name}.b", s.b, .Full)
+    add_entries(mut knobs, "${name}.c", s.c, .Full)
+    add_entries(mut knobs, "${name}.d", s.d, .Full)
+    Tunable { knobs, form: .States { n: s.states(), m: s.inputs(), p: s.outputs(), dt: s.dt }, inputs: start.input_names(), outputs: start.output_names() }
+}
+
+priv fn add_entries(mut knobs: Vec<Knob>, name: str, m: Matrix, shape: StateShape) {
+    for i in 0..m.rows {
+        for j in 0..m.cols {
+            let free = match shape {
+                .Full => true,
+                .Tridiagonal => i <= j + 1 && j <= i + 1,
+                .Companion => j + 1 == m.cols || i == j + 1,
+            }
+            knobs.push(Knob { name: "${name}(${i + 1},${j + 1})", value: m.at(i, j), free })
+        }
+    }
+}
+
+/// The names of the controller's inputs and outputs.
+pub fn Tunable.set_names(mut t: Tunable, inputs: [str], outputs: [str]) fails { Error } {
+    let s = t.system()?
+    s.set_input_names(inputs)?
+    s.set_output_names(outputs)?
+    t.inputs = s.input_names()
+    t.outputs = s.output_names()
+}
+
+/// The value of a parameter.
+pub fn Tunable.value(t: Tunable, name: str) -> f64 fails { Error } {
+    for k in t.knobs { if k.name == name { return k.value } }
+    fail .UnknownName
+}
+
+/// `OutOfBounds` for a value outside the parameter's bounds.
+pub fn Tunable.set_value(mut t: Tunable, name: str, value: f64) fails { Error } {
+    if !value.is_finite() { fail .NotFinite }
+    let known = false
+    for k in mut t.knobs {
+        if k.name != name { continue }
+        if value < k.low || value > k.high { fail .OutOfBounds }
+        k.value = value
+        known = true
+    }
+    if !known { fail .UnknownName }
+}
+
+/// Bounds the parameter, whose value must lie within, and frees it.
+pub fn Tunable.set_bounds(mut t: Tunable, name: str, low: f64, high: f64) fails { Error } {
+    let known = false
+    for k in mut t.knobs {
+        if k.name != name { continue }
+        if !(low <= k.value && k.value <= high) { fail .OutOfBounds }
+        k.low = low
+        k.high = high
+        k.free = true
+        known = true
+    }
+    if !known { fail .UnknownName }
+}
+
+/// The controller with every free parameter drawn evenly from between its bounds, which must be finite.
+pub fn Tunable.random(t: Tunable, seed: u64) -> Tunable fails { Error } {
+    let out = t.clone()
+    let draw = std.rand.seeded(seed)
+    for k in t.knobs {
+        if !k.free { continue }
+        if !k.low.is_finite() || !k.high.is_finite() { fail .OutOfBounds }
+        out.set_value(k.name, draw.range_f64(k.low, k.high))?
+    }
+    out
+}
+
+/// Keeps a parameter where it is.
+pub fn Tunable.fix(mut t: Tunable, name: str) fails { Error } {
+    let known = false
+    for k in mut t.knobs {
+        if k.name != name { continue }
+        k.free = false
+        known = true
+    }
+    if !known { fail .UnknownName }
+}
+
+/// The controller with the present values.
+pub fn Tunable.system(t: Tunable) -> System fails { Error } {
+    let v = [k.value for k in t.knobs]
+    let s = match t.form {
+        .Gain { rows, cols, dt } => System.gain(matrix_from(rows, cols, v), dt)?,
+        .Pid { like, with_reference } => {
+            let k = Pid { p: v[0], i: v[1], d: v[2], filter: v[3], ..like }
+            if with_reference { Pid { b: v[4], c: v[5], ..k }.with_reference()? } else { k.system()? }
+        },
+        .Fraction { zeros, dt } => {
+            let f = Fraction { num: Poly.of(v[..zeros + 1])?, den: Poly.of(v[zeros + 1..])? }
+            TransferFunction.of(1, 1, [f], dt)?.system()?
+        },
+        .States { n, m, p, dt } => {
+            let (b, c, d) = (n * n, n * n + n * m, n * n + n * m + p * n)
+            System.of(matrix_from(n, n, v[..b]), matrix_from(n, m, v[b..c]), matrix_from(p, n, v[c..d]), matrix_from(p, m, v[d..]), dt)?
+        },
+    }
+    s.set_input_names(t.inputs)?
+    s.set_output_names(t.outputs)?
+    s
+}

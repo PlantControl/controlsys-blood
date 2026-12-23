@@ -1,0 +1,101 @@
+namespace controlsys
+
+test "tunable controllers build what they were started from" {
+    let point = at(0.3, 1.1)
+    let pid = Pid { p: 2.0, i: 0.5, d: 0.3, filter: 0.1, b: 0.7, c: 0.2 }
+    let t = Tunable.pid("C", .PIDF, pid)?
+    assert t.system()? == pid.system()? && t.value("C.filter")? == 0.1
+    assert Tunable.pid("C", .PIDF, pid, true)?.system()? == pid.with_reference()?
+    let pi = Tunable.pid("C", .PI, pid)?
+    assert pi.system()? == Pid { p: 2.0, i: 0.5, d: 0.0 }.system()? && pi.knobs[2].free == false
+    assert Tunable.gain("K", matrix(2, 1, [1.0, 2.0]))?.value("K(2,1)")? == 2.0
+
+    let f = Fraction { num: poly([2.0, 6.0])?, den: poly([2.0, 6.0, 8.0])? }
+    let g = Tunable.fraction("F", f)?
+    assert g.value("F.num(2)")? == 3.0 && g.value("F.den(3)")? == 4.0 && !g.knobs[2].free
+    let want = f.num.at(point).div(f.den.at(point))
+    assert g.system()?.response_at(point)?[0].sub(want).abs() <= 1e-14
+
+    let s = System.of(matrix(3, 3, [-1.0, 0.4, 0.2, 0.1, -2.0, 1.5, -0.3, -1.0, -3.0]), matrix(3, 1, [1.0, 2.0, -1.0]), matrix(1, 3, [0.5, 1.0, 1.0]), matrix_of(0.3), 0.0)?
+    for shape in [StateShape.Tridiagonal, StateShape.Full, StateShape.Companion] {
+        let m = Tunable.states("M", s, shape)?
+        assert m.system()?.response_at(point)?[0].sub(s.response_at(point)?[0]).abs() <= 1e-13
+        let count: u64 = 0
+        for k in m.knobs { if k.free { count += 1 } }
+        assert count == (match shape {
+            .Tridiagonal => 14u64,
+            .Full => 16u64,
+            .Companion => 12u64,
+        })
+    }
+}
+
+test "parameters are set by name within their bounds" {
+    let t = Tunable.gain("K", matrix(1, 2, [1.0, 2.0]))?
+    t.set_names(["e(1)", "e(2)"], ["u"])?
+    assert t.system()?.input_names() == ["e(1)", "e(2)"]
+    t.set_bounds("K(1,1)", 0.0, 3.0)?
+    t.set_value("K(1,1)", 2.5)?
+    assert t.system()?.d.data == [2.5, 2.0]
+    assert (try { t.set_value("K(1,1)", 3.5)?; false } catch { e => e == Error.OutOfBounds })
+    assert (try { t.set_value("K(2,1)", 3.5)?; false } catch { e => e == Error.UnknownName })
+    assert (try { t.set_bounds("K(1,2)", 3.0, 4.0)?; false } catch { e => e == Error.OutOfBounds })
+    assert (try { let _ = t.random(1)?; false } catch { e => e == Error.OutOfBounds })
+    t.fix("K(1,2)")?
+    let drawn = t.random(7)?
+    let v = drawn.value("K(1,1)")?
+    assert v >= 0.0 && v < 3.0 && v != 2.5 && drawn.value("K(1,2)")? == 2.0 && drawn == t.random(7)?
+
+    // Two parameters of one name are one.
+    t.knobs[1] = Knob { name: "K(1,1)", value: 2.5, low: 0.0, high: 3.0 }
+    t.set_value("K(1,1)", 1.5)?
+    assert t.system()?.d.data == [1.5, 1.5]
+}
+
+test "a hard goal that is out of reach is named, and the best design is there" {
+    let plant = System.of(matrix_of(-2.0), matrix_of(1.0), matrix_of(1.0), matrix_of(0.0), 0.0)?
+    let k = Tunable.gain("K", matrix_of(0.1))?
+    k.set_bounds("K(1,1)", 0.1, 5.0)?
+    let track = Goal { name: "track", aim: .Track { time: 1.0, dc: 0.001, peak: 1.0 } }
+    let far = systune(plant, k, [track.clone()], [Goal { name: "fast", aim: .PlacePoles { decay: 100.0, damping: 0.0, rate: std.f64.INFINITY } }])?
+    // The pole is -(2 + k).
+    assert far.missed == ["fast"] && far.controller.value("K(1,1)")? == 5.0 && (far.hard - (100.0 / 7.0 - 1.0)).abs() <= 1e-9
+    assert far.closed_loop.poles()?[0].re == -7.0 && far.goals.len() == 2 && far.goals[1].name == "fast"
+    let near = systune(plant, k, [track.clone()], [Goal { name: "fast", aim: .PlacePoles { decay: 3.0, damping: 0.0, rate: 4.5 } }])?
+    // Tracking wants all the gain the limit leaves, which lies between the points of the grid.
+    assert near.missed.is_empty() && near.hard == 0.0 && (near.controller.value("K(1,1)")? - 2.5).abs() <= 2e-3
+    let rough = systune(plant, k, [track.clone()], [Goal { name: "fast", aim: .PlacePoles { decay: 3.0, damping: 0.0, rate: 4.5 } }], Search { refine: false })?
+    assert near.soft < rough.soft && rough.trials == 5
+}
+
+test "a loop is tuned to its crossover band and margins" {
+    let plant = System.of(matrix(2, 2, [0.0, 1.0, 0.0, -1.0]), matrix(2, 1, [0.0, 1.0]), matrix(1, 2, [1.0, 0.0]), matrix_of(0.0), 0.0)?
+    let k = Tunable.gain("K", matrix_of(0.1))?
+    k.set_bounds("K(1,1)", 0.1, 5.0)?
+    let found = looptune(plant, k, (0.5, 2.0), [])?
+    assert found.missed.is_empty() && found.hard == 0.0
+    let m = series(found.controller.system()?, plant)?.margin()?
+    assert m.phase is .Some(p) && p.margin >= 45.0 && p.frequency >= 0.5 && p.frequency <= 2.0
+    // Margins this wide leave no room for the band.
+    let tight = looptune(plant, k, (3.0, 4.0), [], 12.0, 60.0)?
+    assert !tight.missed.is_empty() && tight.hard > 0.0
+    // Only gains above 1 hold an unstable plant, so the grid's others are passed over.
+    let fall = System.of(matrix_of(1.0), matrix_of(1.0), matrix_of(1.0), matrix_of(0.0), 0.0)?
+    let held = grid_tune(fall, k, [Goal { name: "gain", aim: .LimitGain { most: 1.5 } }])?
+    assert held.controller.value("K(1,1)")? > 3.0 && held.missed.is_empty()
+    k.set_value("K(1,1)", 0.5)?
+    k.set_bounds("K(1,1)", 0.1, 0.9)?
+    assert (try { let _ = grid_tune(fall, k, [Goal { name: "gain", aim: .LimitGain { most: 1.5 } }])?; false } catch { e => e == Error.Unattainable })
+}
+
+test "searches refuse what they cannot do" {
+    let plant = System.of(matrix_of(-2.0), matrix_of(1.0), matrix_of(1.0), matrix_of(0.0), 0.0)?
+    let k = Tunable.gain("K", matrix_of(0.1))?
+    let goal = Goal { name: "gain", aim: .LimitGain { most: 1.0 } }
+    assert (try { let _ = systune(plant, k, [goal.clone()], [])?; false } catch { e => e == Error.OutOfBounds })
+    k.set_bounds("K(1,1)", 0.1, 1.0)?
+    assert (try { let _ = systune(plant, k, [], [])?; false } catch { e => e == Error.InvalidSearch })
+    assert (try { let _ = systune(plant, k, [goal.clone()], [], Search { points: 9, most: 8 })?; false } catch { e => e == Error.InvalidSearch })
+    k.fix("K(1,1)")?
+    assert (try { let _ = systune(plant, k, [goal.clone()], [])?; false } catch { e => e == Error.InvalidSearch })
+}

@@ -93,6 +93,12 @@ pub enum Error {
     InvalidController,
     /// No controller of the kind asked for meets the targets.
     Unattainable,
+    /// A parameter outside its bounds, or without the finite bounds that a search needs.
+    OutOfBounds,
+    /// A goal with a number out of range.
+    InvalidGoal,
+    /// A search with nothing to change, no goals, or more trials than allowed.
+    InvalidSearch,
     /// A result beyond the range of `f64`.
     Overflow,
     /// The eigenvalue iteration did not converge.

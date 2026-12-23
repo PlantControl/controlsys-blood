@@ -1,0 +1,234 @@
+/// What a feedback loop should do, and how near it comes.
+namespace controlsys
+
+/// Where a loop is cut open or a signal enters it.
+@derive(Copy, std.Eq, std.Show)
+pub enum Place { PlantOutput, PlantInput }
+
+/// Below, `L` is the loop cut open at the goal's place, `S = 1 / (1 + L)` and `T = L / (1 + L)`. Without signals named, `T` has all of them.
+@derive(std.Eq, std.Show)
+pub enum Aim {
+    /// The largest gain of `T - I` stays below `(peak s + r dc) / (s + r)`, where `r = 2 / time`.
+    Track { time: f64, dc: f64, peak: f64 },
+    /// The largest gain of `T` stays below `most`.
+    LimitGain { most: f64 },
+    /// The largest gain of `left T right` stays below 1.
+    WeightGain { left: Option<System>, right: Option<System> },
+    /// Disturbances are reduced by at least the gain of a single loop `by`: the largest gain of `S` stays below `1 / |by|`.
+    Reject { by: System },
+    /// The largest gain of `S` stays below that of `below`.
+    LimitSensitivity { below: System },
+    /// `L` follows the gain of `like`, and passes 1 within `decades` of where that does.
+    ShapeLoop { like: System, decades: f64 },
+    /// The gain of `L` falls through 1 between `low` and `high`.
+    Cross { low: f64, high: f64 },
+    /// Gain in decibels and phase in degrees may change this much, both at once, as `disk_margin` has it.
+    KeepMargins { gain: f64, phase: f64 },
+    /// All closed-loop poles have a decay rate of `decay`, a damping ratio of `damping` and a size below `rate`, or their
+    /// equivalents in continuous time.
+    PlacePoles { decay: f64, damping: f64, rate: f64 },
+    /// No step in `T` goes more than `percent` of its size too far. Channels that settle at 0, next to the others, have no size
+    /// and do not count.
+    LimitOvershoot { percent: f64 },
+}
+
+/// Go controlsys `TuningGoal`, and MATLAB's classes of that name.
+@derive(std.Eq, std.Show)
+pub struct Goal {
+    pub name: str,
+    pub aim: Aim,
+    pub place: Place = .PlantOutput,
+    /// One input and one output of `T`, or a signal `y` with the channels `y(1)`, `y(2)` and so on. None for all.
+    pub input: Option<str> = .None,
+    pub output: Option<str> = .None,
+    /// The frequencies at which gains matter. None for all that the model's dynamics suggest.
+    pub focus: Option<(f64, f64)> = .None,
+}
+
+/// How near a goal is: it is met by a `value` up to 1, and one twice as strict has twice the value.
+@derive(std.Eq, std.Show)
+pub struct GoalValue { pub name: str, pub value: f64 }
+
+pub fn GoalValue.met(v: GoalValue) -> bool { v.value <= 1.0 }
+
+/// By how much the value is too large.
+priv fn missed_by(v: GoalValue) -> f64 { std.num.max(v.value - 1.0, 0.0) }
+
+/// A plant and a controller in negative feedback. Go controlsys `GeneralizedClosedLoop`.
+@derive(std.Eq, std.Show)
+pub struct ControlLoop { pub plant: System, pub controller: System }
+
+/// How many frequencies stand for all where a goal weighs a gain.
+priv const GOAL_FREQUENCIES: u64 = 100
+
+/// Cut open at `place`: the plant after the controller, or the controller after the plant. Go controlsys `OpenLoop`.
+pub fn ControlLoop.open_at(l: ControlLoop, place: Place) -> System fails { Error } {
+    match place {
+        .PlantOutput => series(l.controller, l.plant)?,
+        .PlantInput => series(l.plant, l.controller)?,
+    }
+}
+
+/// `T = L / (1 + L)`. Go controlsys `ComplementarySensitivity`.
+pub fn ControlLoop.closed_at(l: ControlLoop, place: Place) -> System fails { Error } { closed_around(l.open_at(place)?)? }
+
+/// `S = 1 / (1 + L)`. Go controlsys `Sensitivity`.
+pub fn ControlLoop.sensitivity_at(l: ControlLoop, place: Place) -> System fails { Error } { sensitivity_of(l.open_at(place)?)? }
+
+priv fn closed_around(open: System) -> System fails { Error } { feedback(open, System.gain(Matrix.identity(open.outputs()), open.dt)?, .Negative)? }
+priv fn sensitivity_of(open: System) -> System fails { Error } {
+    if open.inputs() != open.outputs() { fail .DimensionMismatch }
+    feedback(System.gain(Matrix.identity(open.outputs()), open.dt)?, open, .Negative)?
+}
+
+/// The value of a goal for a loop. It is infinite if the loop is unstable, whatever the goal, where Go controlsys gives
+/// gains over its frequencies that mean nothing. Go controlsys `TuningGoal.Evaluate`.
+pub fn ControlLoop.value_of(l: ControlLoop, goal: Goal) -> GoalValue fails { Error } {
+    goal.check()?
+    let open = l.open_at(goal.place)?
+    let closed = closed_around(open)?
+    let worth = if closed.is_stable()? { goal.measured(open, closed)? } else { std.f64.INFINITY }
+    GoalValue { name: goal.name.clone(), value: worth }
+}
+
+priv fn Goal.check(g: Goal) fails { Error } {
+    if g.focus is .Some((low, high)) && !(low > 0.0 && high > low && high.is_finite()) { fail .InvalidFrequency }
+    let fine = match g.aim {
+        .Track { time, dc, peak } => good(time) && good(dc) && good(peak),
+        .LimitGain { most } => good(most),
+        .WeightGain { .. } => true,
+        .Reject { by } => is_single(by)?,
+        .LimitSensitivity { below } => is_single(below)?,
+        .ShapeLoop { like, decades } => is_single(like)? && good(decades),
+        .Cross { low, high } => good(low) && high >= low && good(high),
+        .KeepMargins { gain, phase } => gain >= 0.0 && gain.is_finite() && phase >= 0.0 && phase < 90.0,
+        .PlacePoles { decay, damping, rate } => decay >= 0.0 && decay.is_finite() && damping >= 0.0 && damping <= 1.0 && rate > 0.0,
+        .LimitOvershoot { percent } => good(percent),
+    }
+    if !fine { fail .InvalidGoal }
+}
+
+priv fn good(x: f64) -> bool { x > 0.0 && x.is_finite() }
+
+priv fn is_single(s: System) -> bool fails { Error } {
+    check_loop(s)?
+    true
+}
+
+/// For a stable loop.
+priv fn Goal.measured(g: Goal, open: System, closed: System) -> f64 fails { Error } {
+    let t = closed.select_by_index(signals(g.input, closed.names.input)?, signals(g.output, closed.names.output)?)?
+    match g.aim {
+        .Track { time, dc, peak } => {
+            if t.inputs() != t.outputs() { fail .DimensionMismatch }
+            let error = parallel(t, System.gain(Matrix.identity(t.inputs()).scale(-1.0), t.dt)?)?
+            let omega = g.frequencies(t)?
+            let r = 2.0 / time
+            let weights: Vec<f64> = [std.f64.hypot(w, r) / std.f64.hypot(peak * w, r * dc) for w in omega]
+            weighed_peak(error, omega, weights)?
+        },
+        .LimitGain { most } => {
+            if g.focus is .None { return t.peak_gain()?.gain / most }
+            let omega = g.frequencies(t)?
+            let weights: Vec<f64> = [1.0 / most for _ in omega]
+            weighed_peak(t, omega, weights)?
+        },
+        .WeightGain { left, right } => {
+            let whole = t.clone()
+            if right is .Some(w) { whole = series(w, whole)? }
+            if left is .Some(w) { whole = series(whole, w)? }
+            if g.focus is .None { return whole.peak_gain()?.gain }
+            let omega = g.frequencies(whole)?
+            let weights: Vec<f64> = [1.0f64 for _ in omega]
+            weighed_peak(whole, omega, weights)?
+        },
+        .Reject { by } => {
+            let omega = g.frequencies(open)?
+            weighed_peak(sensitivity_of(open)?, omega, sizes_at(by, omega)?)?
+        },
+        .LimitSensitivity { below } => {
+            let omega = g.frequencies(open)?
+            let weights: Vec<f64> = [1.0 / v for v in sizes_at(below, omega)?]
+            weighed_peak(sensitivity_of(open)?, omega, weights)?
+        },
+        .ShapeLoop { like, decades } => {
+            let omega = g.frequencies(open)?
+            let slack = std.f64.pow(10.0, decades)
+            let target = sizes_at(like, omega)?
+            let weights: Vec<f64> = [v / slack for v in target]
+            let low = weighed_peak(sensitivity_of(open)?, omega, weights)?
+            let above: Vec<f64> = [1.0 / (v * slack) for v in target]
+            std.num.max(low, weighed_peak(closed, omega, above)?)
+        },
+        .Cross { low, high } => {
+            // The loop shape `sqrt(low high) / s`. A single frequency is given a tenth of a decade.
+            let omega = g.frequencies(open)?
+            let slack = if low == high { std.f64.pow(10.0, 0.1) } else { 1.0 }
+            let weights: Vec<f64> = [low / (w * slack) for w in omega]
+            let first = weighed_peak(sensitivity_of(open)?, omega, weights)?
+            let above: Vec<f64> = [w / (high * slack) for w in omega]
+            std.num.max(first, weighed_peak(closed, omega, above)?)
+        },
+        .KeepMargins { gain, phase } => {
+            let most = std.f64.pow(10.0, gain / 20.0)
+            let needed = std.num.max(2.0 * (most - 1.0) / (most + 1.0), 2.0 * std.f64.tan(phase * std.f64.PI / 360.0))
+            needed / open.disk_margin(0.0)?.alpha
+        },
+        .PlacePoles { decay, damping, rate } => {
+            let worst: f64 = 0.0
+            for p in closed.poles()? {
+                let z = pole_rate(closed, p)
+                let size = z.abs()
+                if z.re > -std.f64.INFINITY { worst = std.num.max(worst, std.num.max(decay / -z.re, damping * size / -z.re)) } else { worst = std.num.max(worst, damping) }
+                if rate.is_finite() { worst = std.num.max(worst, size / rate) }
+            }
+            worst
+        },
+        .LimitOvershoot { percent } => {
+            let worst: f64 = 0.0
+            let all = t.step_info(.Automatic, StepLimits.usual())?
+            let size: f64 = 0.0
+            for v in all { size = std.num.max(size, v.steady.abs()) }
+            for v in all { if v.steady.abs() > 1e-8 * size { worst = std.num.max(worst, v.overshoot) } }
+            worst / percent
+        },
+    }
+}
+
+/// The numbers of the signal called `name`, or of the channels of it.
+priv fn signals(name: Option<str>, names: [str]) -> Vec<u64> fails { Error } {
+    let .Some(n) = name else { return [i for i in 0..names.len()] }
+    for k in names { if k == n { return found([n.clone()], names)? } }
+    let which: Vec<u64> = []
+    while index_of(names, "${n}(${which.len() + 1})") is .Some(i) { which.push(i) }
+    if which.is_empty() { fail .UnknownName }
+    which
+}
+
+priv fn Goal.frequencies(g: Goal, s: System) -> Vec<f64> fails { Error } {
+    let .Some((low, high)) = g.focus else { return s.default_frequencies(GOAL_FREQUENCIES)? }
+    let end = if s.is_continuous() { high } else { std.num.min(high, std.f64.PI / s.dt) }
+    if low >= end { fail .InvalidFrequency }
+    let last = (GOAL_FREQUENCIES - 1).to_f64()
+    let out: Vec<f64> = [std.num.min(low * std.f64.pow(end / low, k.to_f64() / last), end) for k in 0..GOAL_FREQUENCIES]
+    out
+}
+
+/// The largest gain times the weight at the same frequency. Infinite where the model has a pole.
+priv fn weighed_peak(s: System, omega: [f64], weight: [f64]) -> f64 fails { Error } {
+    let r = try { s.frequency_response(omega)? } catch {
+        Error.AtPole => return std.f64.INFINITY,
+        e => fail e,
+    }
+    let sizes = r.singular_values()?
+    let worst: f64 = 0.0
+    if sizes.cols == 0 { return worst }
+    for k in 0..omega.len() { worst = std.num.max(worst, sizes.at(k, 0) * weight[k]) }
+    worst
+}
+
+/// The gain of a single loop at each frequency.
+priv fn sizes_at(s: System, omega: [f64]) -> Vec<f64> fails { Error } {
+    let r = s.frequency_response(omega)?
+    [v.abs() for v in r.values]
+}

@@ -1,0 +1,161 @@
+/// Searches for the parameters of a controller that meet goals.
+namespace controlsys
+
+/// How a search goes about it.
+@derive(Copy, std.Eq, std.Show)
+pub struct Search {
+    /// Values for each free parameter, evenly between its bounds. 1 leaves the grid out and starts from the present values.
+    pub points: u64 = 5,
+    /// The search fails with `InvalidSearch` if the grid has more points than this.
+    pub most: u64 = 100_000,
+    /// Whether to improve on the best point of the grid, by steps along one parameter at a time that get shorter.
+    pub refine: bool = true,
+}
+
+/// The best controller found.
+@derive(std.Eq, std.Show)
+pub struct TunedLoop {
+    pub controller: Tunable,
+    /// From the reference to the plant's output.
+    pub closed_loop: System,
+    /// The soft goals, then the hard ones.
+    pub goals: Vec<GoalValue>,
+    /// The names of the hard goals that no controller found meets together. If there are any, this controller is the one
+    /// that misses them least.
+    pub missed: Vec<str>,
+    /// How far the soft and the hard goals are missed, in all.
+    pub soft: f64,
+    pub hard: f64,
+    pub trials: u64,
+}
+
+/// Tunes a controller in negative feedback around `plant`, so that the hard goals are met and the soft ones are missed as little as possible.
+/// Look at `missed`: a hard goal out of reach is named there, and no failure. Only stable loops count; `Unattainable`
+/// if there is none. Free parameters need finite bounds. Go controlsys `Systune`, which searches the grid alone.
+pub fn systune(plant: System, controller: Tunable, soft: [Goal], hard: [Goal], search: Search = Search {}) -> TunedLoop fails { Error } {
+    if soft.is_empty() && hard.is_empty() { fail .InvalidSearch }
+    let (names, low, high) = free_knobs(controller)
+    if names.is_empty() || search.points == 0 { fail .InvalidSearch }
+    let whole: u64 = 1
+    for i in 0..names.len() {
+        if !low[i].is_finite() || !high[i].is_finite() { fail .OutOfBounds }
+        if whole > search.most / search.points { fail .InvalidSearch }
+        whole *= search.points
+    }
+    let best: Vec<Candidate> = []
+    let trials: u64 = 0
+    for n in 0..whole {
+        let point: Vec<f64> = []
+        let left = n
+        for i in 0..names.len() {
+            let k = left % search.points
+            left /= search.points
+            point.push(if search.points == 1 { controller.value(names[i])? } else if k + 1 == search.points { high[i] } else { low[i] + (high[i] - low[i]) * k.to_f64() / (search.points - 1).to_f64() })
+        }
+        trials += 1
+        let .Some(c) = candidate(plant, controller, names, point, soft, hard)? else { continue }
+        if best.is_empty() || better(c, best[0]) { best = [c.clone()] }
+    }
+    if best.is_empty() { fail .Unattainable }
+    if search.refine {
+        let step = if search.points == 1 { 0.25f64 } else { 0.5 / (search.points - 1).to_f64() }
+        while step > 1e-4 && best[0].hard + best[0].soft > 0.0 {
+            let moved = false
+            for i in 0..names.len() {
+                for way in [1.0f64, -1.0f64] {
+                    let point = best[0].point.clone()
+                    point[i] = std.num.max(low[i], std.num.min(point[i] + way * step * (high[i] - low[i]), high[i]))
+                    if point[i] == best[0].point[i] { continue }
+                    trials += 1
+                    let .Some(c) = candidate(plant, controller, names, point, soft, hard)? else { continue }
+                    if better(c, best[0]) {
+                        best = [c.clone()]
+                        moved = true
+                    }
+                }
+            }
+            if !moved { step *= 0.5 }
+        }
+    }
+    let b = best[0]
+    let tuned = with_values(controller, names, b.point)?
+    let missed: Vec<str> = [v.name.clone() for v in b.values[soft.len()..] if !v.met()]
+    TunedLoop {
+        closed_loop: ControlLoop { plant: plant.clone(), controller: tuned.system()? }.closed_at(.PlantOutput)?,
+        controller: tuned,
+        goals: b.values.clone(),
+        missed,
+        soft: b.soft,
+        hard: b.hard,
+        trials,
+    }
+}
+
+/// `systune` for goals that are all soft, on the grid alone. `missed` names those not met. Go controlsys `GridTune`.
+pub fn grid_tune(plant: System, controller: Tunable, goals: [Goal], points: u64 = 5) -> TunedLoop fails { Error } {
+    let out = systune(plant, controller, goals, [], Search { points, refine: false })?
+    out.missed = [v.name.clone() for v in out.goals if !v.met()]
+    out
+}
+
+/// Tunes a loop to cross over between the frequencies of `band`, with margins of `gain` decibels and `phase` degrees by
+/// `disk_margin`, and to meet `goals`, all of them hard. The first two goals are called `crossover` and `margins`. Go controlsys `Looptune`.
+pub fn looptune(
+    plant: System,
+    controller: Tunable,
+    band: (f64, f64),
+    goals: [Goal],
+    gain: f64 = 7.6,
+    phase: f64 = 45.0,
+    search: Search = Search {},
+) -> TunedLoop fails { Error } {
+    let all: Vec<Goal> = [Goal { name: "crossover", aim: .Cross { low: band.0, high: band.1 } }, Goal { name: "margins", aim: .KeepMargins { gain, phase } }]
+    for g in goals { all.push(g.clone()) }
+    systune(plant, controller, [], all, search)?
+}
+
+@derive(std.Eq)
+priv struct Candidate { point: Vec<f64>, values: Vec<GoalValue>, soft: f64, hard: f64 }
+
+priv fn better(a: Candidate, b: Candidate) -> bool { if a.hard != b.hard { a.hard < b.hard } else { a.soft < b.soft } }
+
+priv fn free_knobs(t: Tunable) -> (Vec<str>, Vec<f64>, Vec<f64>) {
+    let (names, low, high): (Vec<str>, Vec<f64>, Vec<f64>) = ([], [], [])
+    for k in t.knobs {
+        if !k.free || names.contains(k.name) { continue }
+        names.push(k.name.clone())
+        low.push(k.low)
+        high.push(k.high)
+    }
+    (names, low, high)
+}
+
+priv fn with_values(t: Tunable, names: [str], point: [f64]) -> Tunable fails { Error } {
+    let out = t.clone()
+    for i in 0..names.len() { out.set_value(names[i], point[i])? }
+    out
+}
+
+/// None for values that give no controller, or no stable loop.
+priv fn candidate(plant: System, controller: Tunable, names: [str], point: [f64], soft: [Goal], hard: [Goal]) -> Option<Candidate> fails { Error } {
+    let out = Candidate { point: point.to_vec(), values: [], soft: 0.0, hard: 0.0 }
+    try {
+        let l = ControlLoop { plant: plant.clone(), controller: with_values(controller, names, point)?.system()? }
+        for g in soft {
+            let v = l.value_of(g)?
+            out.soft += missed_by(v)
+            out.values.push(v)
+        }
+        for g in hard {
+            let v = l.value_of(g)?
+            out.hard += missed_by(v)
+            out.values.push(v)
+        }
+    } catch {
+        Error.AlgebraicLoop => return .None,
+        Error.Improper => return .None,
+        Error.InvalidController => return .None,
+        e => fail e,
+    }
+    if out.soft.is_finite() && out.hard.is_finite() { .Some(out) } else { .None }
+}
