@@ -7,7 +7,7 @@ priv fn mass(name: str, m: f64) -> Component fails { Error } {
     )?
     s.set_input_names(["push", ""])?
     s.set_output_names(["position", ""])?
-    Component { name: name.clone(), model: s.descriptor()?, ports: [Port { name: "end", kind: .Displacement, inputs: [1], outputs: [1] }] }
+    Component { name: name.clone(), model: s.descriptor(), ports: [Port { name: "end", kind: .Displacement, inputs: [1], outputs: [1] }] }
 }
 
 /// Resistance between two ports: `v1 - v2 = r i1` and `i1 + i2 = 0`.
@@ -19,7 +19,7 @@ priv fn resistor(name: str, r: f64) -> Component fails { Error } {
 test "a mass on a spring and damper has its textbook transfer function" {
     // The spring and damper alone: c x' + k x = f, with c = 3 and k = 8.
     let spring = System.of(matrix(1, 1, [-8.0 / 3.0]), matrix(1, 1, [1.0 / 3.0]), Matrix.identity(1), Matrix.zeros(1, 1), 0.0)?
-    let mount = Component { name: "mount", model: spring.descriptor()?, ports: [Port { name: "end", kind: .Displacement, inputs: [0], outputs: [0] }] }
+    let mount = Component { name: "mount", model: spring.descriptor(), ports: [Port { name: "end", kind: .Displacement, inputs: [0], outputs: [0] }] }
     let g = assemble([mass("cart", 2.0)?, mount], [Joint.Between { from: "cart.end", to: "mount.end" }])?
     assert g.input_names() == ["cart.push"]
     assert g.output_names() == ["cart.position"]
@@ -30,7 +30,7 @@ test "a mass on a spring and damper has its textbook transfer function" {
 
 test "currents divide between resistors at a common node and ground" {
     let store = System.of(Matrix.zeros(1, 1), matrix(1, 2, [1.0, 1.0]), matrix(2, 1, [1.0, 1.0]), Matrix.zeros(2, 2), 0.0)?
-    let capacitor = Component { name: "c", model: store.descriptor()?, ports: [Port { name: "a", kind: .Effort, inputs: [1], outputs: [1] }] }
+    let capacitor = Component { name: "c", model: store.descriptor(), ports: [Port { name: "a", kind: .Effort, inputs: [1], outputs: [1] }] }
     let parts = [capacitor, resistor("r1", 2.0)?, resistor("r2", 3.0)?, resistor("r3", 6.0)?]
     let joints: Vec<Joint> = [
         Joint.Between { from: "c.a", to: "r1.a" }, Joint.Between { from: "r1.b", to: "r2.a" }, Joint.Between { from: "r3.a", to: "r2.a" },

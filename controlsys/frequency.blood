@@ -82,8 +82,8 @@ priv struct Equations {
 }
 
 /// Takes the states and the delayed signals together, so that a pole that the delays move away does no
-/// harm.
-priv fn equations(l: Looped, at: Point) -> Equations fails { Error } {
+/// harm. `before` is what stands before the derivative, or nothing for the identity.
+priv fn equations(l: Looped, at: Point, before: Option<Matrix>) -> Equations fails { Error } {
     let (n, q) = (l.h.states(), l.tau.len())
     let (m, p, k) = (l.h.inputs() - q, l.h.outputs() - q, n + q)
     let back: Vec<dblas.Complex> = []
@@ -98,7 +98,11 @@ priv fn equations(l: Looped, at: Point) -> Equations fails { Error } {
         for j in 0..n { lhs[i * k + j] = real(-from.at(row, j)) }
         for j in 0..q { lhs[i * k + n + j] = back[j].scale(-into.at(row, m + j)) }
         if i < n {
-            lhs[i * k + i] = dblas.Complex { re: at.from_dc.re + (at.dc - l.h.a.at(i, i)), im: at.from_dc.im }
+            if before is .Some(e) {
+                for j in 0..n { lhs[i * k + j] = at.from_dc.scale(e.at(i, j)).add(real(at.dc * e.at(i, j) - l.h.a.at(i, j))) }
+            } else {
+                lhs[i * k + i] = dblas.Complex { re: at.from_dc.re + (at.dc - l.h.a.at(i, i)), im: at.from_dc.im }
+            }
         } else {
             lhs[i * k + i] = lhs[i * k + i].add(dblas.Complex.one())
         }
@@ -117,10 +121,10 @@ priv fn equations(l: Looped, at: Point) -> Equations fails { Error } {
     Equations { k, lhs, rhs, sizes, leave, back }
 }
 
-/// `ready` saves time where it gives an answer sure to `SWEEP_ACCURACY`.
-priv fn respond(s: System, l: Looped, at: Point, ready: Option<Hessenberg>) -> Vec<dblas.Complex> fails { Error } {
+/// `ready` saves time where it gives an answer sure to `SWEEP_ACCURACY`. `before` is as in `equations`.
+priv fn respond(s: System, l: Looped, at: Point, ready: Option<Hessenberg>, before: Option<Matrix> = .None) -> Vec<dblas.Complex> fails { Error } {
     let (m, p) = (s.inputs(), s.outputs())
-    let e = equations(l, at)?
+    let e = equations(l, at, before)?
     let y = Vec.filled(p * m, dblas.Complex.zero())
     for i in 0..p { for j in 0..m { y[i * m + j] = real(l.h.d.at(i, j)) } }
     if e.k > 0 && m > 0 {

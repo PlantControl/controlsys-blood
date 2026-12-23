@@ -25,7 +25,7 @@ pub enum Joint { Between { from: str, to: str }, Ground { port: str } }
 priv struct Socket { label: str, kind: PortKind, inputs: Vec<u64>, outputs: Vec<u64>, node: Option<u64>, grounded: bool }
 
 /// Joins the parts. At each node the displacements or efforts are equal and the forces or flows add up to zero. Signals
-/// of ports not joined stay inputs and outputs, named `component.signal`. Go controlsys `AssemblePhysical`.
+/// of ports not joined stay inputs and outputs, named `component.signal`. Parts with delays are refused. Go controlsys `AssemblePhysical`.
 pub fn assemble(components: [Component], joints: [Joint]) -> Descriptor fails { Error } {
     if components.is_empty() { fail .DimensionMismatch }
     for i in 0..components.len() { for j in 0..i { if components[i].name == components[j].name { fail .AmbiguousName } } }
@@ -62,14 +62,15 @@ pub fn assemble(components: [Component], joints: [Joint]) -> Descriptor fails { 
             }
         }
     }
-    let (b1, b2) = (chosen_columns(whole.b, free), chosen_columns(whole.b, held))
-    let (d1, d2) = (chosen_columns(whole.d, free), chosen_columns(whole.d, held))
+    let all = whole.model
+    let (b1, b2) = (chosen_columns(all.b, free), chosen_columns(all.b, held))
+    let (d1, d2) = (chosen_columns(all.d, free), chosen_columns(all.d, held))
     let out = Descriptor.of(
-        diagonal(whole.e, Matrix.zeros(q, q)), blocks(whole.a, b2, into.mul(whole.c), into.mul(d2).add(1.0, across)),
-        stacked(b1, into.mul(d1)), chosen_rows(beside(whole.c, d2), open), chosen_rows(d1, open), whole.dt,
+        diagonal(whole.e, Matrix.zeros(q, q)), blocks(all.a, b2, into.mul(all.c), into.mul(d2).add(1.0, across)),
+        stacked(b1, into.mul(d1)), chosen_rows(beside(all.c, d2), open), chosen_rows(d1, open), all.dt,
     )?
-    out.names.input = [whole.names.input[k].clone() for k in free]
-    out.names.output = [whole.names.output[k].clone() for k in open]
+    out.model.names.input = [all.names.input[k].clone() for k in free]
+    out.model.names.output = [all.names.output[k].clone() for k in open]
     out
 }
 
@@ -96,24 +97,26 @@ priv fn chosen_rows(m: Matrix, which: [u64]) -> Matrix {
 
 /// All parts in one model, with nothing joined.
 priv fn all_parts(components: [Component]) -> Descriptor fails { Error } {
+    for c in components { if c.model.has_delay() { fail .DelayUnsupported } }
     let out = components[0].model.clone()
-    out.names = labelled(components[0])
+    out.model.names = labelled(components[0])
     for k in 1..components.len() {
         let g = components[k].model
-        if g.dt != out.dt { fail .DomainMismatch }
+        if g.model.dt != out.model.dt { fail .DomainMismatch }
         let names = labelled(components[k])
-        let (input, output, state) = (out.names.input.clone(), out.names.output.clone(), out.names.state.clone())
+        let (input, output, state) = (out.input_names(), out.output_names(), out.model.state_names())
         for v in names.input { input.push(v.clone()) }
         for v in names.output { output.push(v.clone()) }
         for v in names.state { state.push(v.clone()) }
-        out = Descriptor.of(diagonal(out.e, g.e), diagonal(out.a, g.a), diagonal(out.b, g.b), diagonal(out.c, g.c), diagonal(out.d, g.d), g.dt)?
-        out.names = Names { input, output, state }
+        out = Descriptor { e: diagonal(out.e, g.e), model: side_by_side(out.model, g.model)? }
+        out.model.names = Names { input, output, state }
     }
     out
 }
 
 priv fn labelled(c: Component) -> Names {
-    Names { input: with_label(c.name, c.model.names.input, "input"), output: with_label(c.name, c.model.names.output, "output"), state: with_label(c.name, c.model.names.state, "state") }
+    let names = c.model.model.names.clone()
+    Names { input: with_label(c.name, names.input, "input"), output: with_label(c.name, names.output, "output"), state: with_label(c.name, names.state, "state") }
 }
 
 priv fn with_label(label: str, names: [str], kind: str) -> Vec<str> {

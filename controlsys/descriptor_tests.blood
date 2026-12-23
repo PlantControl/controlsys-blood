@@ -70,7 +70,7 @@ test "what grows with the frequency is found, term by term" {
 test "an E that can be inverted keeps the states and their names" {
     let s = System.of(matrix(2, 2, [0.0, 1.0, -4.0, -1.0]), matrix(2, 1, [0.0, 1.0]), matrix(1, 2, [1.0, 0.0]), matrix(1, 1, [0.0]), 0.0)?
     s.set_state_names(["x", "v"])?
-    let g = s.descriptor()?
+    let g = s.descriptor()
     assert g.system()? == s
     let heavy = Descriptor.of(matrix(2, 2, [1.0, 0.0, 0.0, 2.0]), s.a.clone(), s.b.clone(), s.c.clone(), s.d.clone(), 0.0)?
     assert heavy.system()?.a.data == [0.0, 1.0, -2.0, -0.5]
@@ -100,4 +100,110 @@ test "descriptor models that settle nothing are refused" {
     assert (try { let _ = System.gain(Matrix.zeros(1, 1), 0.0)?.inverse()?.split()?; false } catch { e => e == Error.SingularPencil })
     assert (try { let _ = Descriptor.of(Matrix.zeros(2, 2), Matrix.zeros(1, 1), Matrix.identity(1), Matrix.identity(1), Matrix.zeros(1, 1), 0.0)?; false } catch { e => e == Error.DimensionMismatch })
     assert (try { let _ = System.gain(Matrix.zeros(1, 2), 0.0)?.inverse()?; false } catch { e => e == Error.DimensionMismatch })
+}
+
+/// The largest gap between the responses of the two, relative to that of `t` at each frequency.
+priv fn gap(g: Descriptor, t: FrequencyResponse) -> f64 fails { Error } {
+    let (got, size, worst) = (g.frequency_response(t.omega)?, t.outputs * t.inputs, 0.0f64)
+    for k in 0..t.omega.len() {
+        worst = std.num.max(worst, off(flat(got.values[k * size..(k + 1) * size]), flat(t.values[k * size..(k + 1) * size]).data))
+    }
+    worst
+}
+
+/// `s` with a delay on every signal, and on one that goes around inside it.
+priv fn all_delayed(dt: f64) -> System fails { Error } {
+    let (inner, unit) = (explicit(dt)?, if dt == 0.0 { 0.35f64 } else { 1.0 })
+    let h = System.of(inner.a.clone(), beside(inner.b, noise(4, 1, 6.0)), stacked(inner.c, noise(1, 4, 7.0)), noise(3, 3, 8.0).scale(0.4), dt)?
+    let s = System.from_delay_model(h, [3.0 * unit])?
+    s.set_input_delay([unit, 2.0 * unit])?
+    s.set_output_delay([0.0, 4.0 * unit])?
+    s.set_path_delay(matrix(2, 2, [0.0, 5.0, 1.0, 0.0]).scale(unit))?
+    s
+}
+
+/// `s` in equations and unknowns mixed by `tangled`, with its delays.
+priv fn tangled_with_delays(s: System, extra: Matrix, b: Matrix, c: Matrix) -> Descriptor fails { Error } {
+    let l = opened(s)?
+    let g = tangled(l.h, extra, beside(b, Matrix.zeros(b.rows, 1)), stacked(c, Matrix.zeros(1, c.cols)))?
+    let out = Descriptor.from_delay_model(g, l.tau)?
+    out.set_input_delay(s.input_delay())?
+    out.set_output_delay(s.output_delay())?
+    out.set_path_delay(s.path_delay())?
+    out
+}
+
+test "delays stay exact with any E, and go along to the explicit model" {
+    for dt in [0.0f64, 0.1] {
+        let s = all_delayed(dt)?
+        let want = s.frequency_response([0.0, 0.3, 1.7, 9.0, 31.0])?
+        assert s.descriptor().system()? == s
+        for extra in [Matrix.zeros(0, 0), rate_chain(3)] {
+            let g = tangled_with_delays(s, extra, noise(extra.rows, 2, 4.0), Matrix.zeros(2, extra.rows))?
+            assert gap(g, want)? <= 1e-10
+            let t = g.system()?
+            assert t.states() == 4 && differ(t, s, want.omega)? <= 1e-10
+            assert t.input_delay() == s.input_delay() && t.output_delay() == s.output_delay() && t.path_delay() == s.path_delay()
+            let (h, tau) = g.delay_model()?
+            assert !h.has_delay() && h.states() == 2 * g.states()
+            assert gap(Descriptor.from_delay_model(h, tau)?, want)? <= 1e-10
+        }
+    }
+}
+
+test "what grows with the frequency is delayed as the rest is" {
+    let s = all_delayed(0.0)?
+    let g = tangled_with_delays(s, rate_chain(2), noise(2, 2, 4.0), noise(2, 2, 5.0))?
+    let parts = g.split()?
+    assert parts.rest.len() == 1 && parts.proper.has_internal_delay()
+    let (w, bare) = (2.3f64, parts.proper.clone())
+    let (got, late) = (g.response_at(dblas.Complex { re: 0.0, im: w })?, bare.total_delay()?)
+    let sum = bare.response_at(dblas.Complex { re: 0.0, im: w })?
+    for k in 0..4 {
+        let turn = dblas.Complex { re: std.f64.cos(w * late.data[k]), im: -std.f64.sin(w * late.data[k]) }
+        sum[k] = sum[k].add(turn.mul(dblas.Complex { re: 0.0, im: w * parts.rest[0].data[k] }))
+        assert sum[k].sub(got[k]).abs() <= 1e-10 * got[k].abs()
+    }
+    // z = x' and y = z(t - 1) + x: what goes around the delay grows, so no explicit model gives it.
+    let h = scalar(-1.0, 1.0, 1.0, 0.0, 0.0)?.inverse()?
+    let two = Descriptor.of(h.e.clone(), h.model.a.clone(), beside(h.model.b, Matrix.zeros(2, 1)), stacked(Matrix.zeros(1, 2), h.model.c), matrix(2, 2, [1.0, 1.0, 0.0, 0.0]), 0.0)?
+    let rate = Descriptor.from_delay_model(two, [1.0])?
+    assert (try { let _ = rate.split()?; false } catch { e => e == Error.DelayUnsupported })
+    // u + e^(-s) (s + 1) u
+    let at = rate.response_at(dblas.Complex { re: 0.0, im: w })?[0]
+    let want = dblas.Complex { re: std.f64.cos(w), im: -std.f64.sin(w) }.mul(dblas.Complex { re: 1.0, im: w }).add(dblas.Complex.one())
+    assert at.sub(want).abs() <= 1e-13
+}
+
+test "the inverse keeps delays inside the model, and refuses to undo others" {
+    let s = all_delayed(0.0)?
+    assert (try { let _ = s.inverse()?; false } catch { e => e == Error.DelayUnsupported })
+    let l = opened(s)?
+    let inner = System.from_delay_model(l.h, l.tau)?
+    let flatter = l.h.clone()
+    flatter.d = blocks(matrix(2, 2, [1.0, 2.0, 2.0, 4.0]), part(l.h.d, 0, 2, 2, 1), part(l.h.d, 2, 0, 1, 2), part(l.h.d, 2, 2, 1, 1))
+    let one: Vec<f64> = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    for t in [inner, System.from_delay_model(flatter, l.tau)?] {
+        let back = t.inverse()?
+        assert back.has_internal_delay()
+        for w in [0.1f64, 1.0, 9.0] {
+            let product = series_responses(t.frequency_response([w])?, back.frequency_response([w])?)?
+            assert off(flat(product.values), one) <= 1e-11
+        }
+    }
+}
+
+test "a delayed transfer function and its descriptor model go back and forth" {
+    let f = TransferFunction.single([1.0, 0.0, 0.0, 2.0], [1.0, 1.0], 0.0)?
+    f.set_delay(matrix(1, 1, [0.7]))?
+    let g = f.descriptor()?
+    assert gap(g, f.frequency_response([0.0, 0.4, 3.0])?)? <= 1e-13
+    assert g.transfer_function()?.delay().data == [0.7]
+}
+
+test "parts with delays are not joined" {
+    let late = scalar(-1.0, 1.0, 1.0, 0.0, 0.0)?
+    late.set_input_delay([1.0])?
+    let c = Component { name: "late", model: late.descriptor(), ports: [Port { name: "a", kind: .Effort, inputs: [0], outputs: [0] }] }
+    assert (try { let _ = assemble([c], [.Ground { port: "late.a" }])?; false } catch { e => e == Error.DelayUnsupported })
 }

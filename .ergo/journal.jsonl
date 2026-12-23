@@ -263,3 +263,7 @@
 {"version":1,"task_id":"QEZ4PG","kind":"done","at":"2026-12-23T11:13:21.996678Z","agent":"claude-opus-5-6@macbook","text":"era, estimate_response, fit_process, fit_states. Noise-free records return the model; noisy fits at least as near as Go's. Multi-input H1 differs from Go, whose estimate is wrong there (static gain [1 2] not recovered)."}
 {"version":1,"task_id":"UK6CE3","kind":"claim","at":"2026-12-23T11:13:22.02631Z","agent":"claude-opus-5-6@macbook"}
 {"version":1,"task_id":"UK6CE3","kind":"done","at":"2026-12-23T11:13:22.049852Z","agent":"claude-opus-5-6@macbook","text":"linearize, Ekf with predict and update. Equals the Kalman filter and batch least squares on linear models."}
+{"version":1,"task_id":"UYTHJY","kind":"created","at":"2026-12-23T14:43:39.599001Z"}
+{"version":1,"task_id":"R6RRAE","kind":"created","at":"2026-12-23T14:43:39.622673Z"}
+{"version":1,"task_id":"TVX6YD","kind":"created","at":"2026-12-23T14:43:39.643796Z"}
+{"version":1,"task_id":"R6RRAE","kind":"claim","at":"2026-12-23T14:44:27.969005Z","agent":"coordinator@main"}

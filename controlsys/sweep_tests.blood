@@ -42,7 +42,7 @@ test "a sweep answers as a dense solution at each frequency" {
 /// The size of the last correction beside the solution.
 priv fn quick_doubt(s: System, l: Looped, r: Hessenberg, w: f64) -> f64 fails { Error } {
     let at = on_axis(s.dt, w)?
-    let .Some((x, step)) = solve_quickly(r, l, equations(l, at)?, at, 2) else { fail .Singular }
+    let .Some((x, step)) = solve_quickly(r, l, equations(l, at, .None)?, at, 2) else { fail .Singular }
     let worst: f64 = 0.0
     for i in 0..x.len() { worst = std.num.max(worst, step[i].abs() / x[i].abs()) }
     worst
