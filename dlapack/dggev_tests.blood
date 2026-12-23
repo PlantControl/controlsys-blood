@@ -1,0 +1,225 @@
+namespace dlapack
+
+/// The largest column of `beta * op(A) * v - alpha * op(B) * v`, for vectors in the packed layout.
+priv fn pencil_error(trans: blas.Transpose, n: u64, a: [f64], b: [f64], wr: [f64], wi: [f64], beta: [f64], v: [f64], ldv: u64) -> f64
+    needs { blas.Blas } fails { blas.Error } {
+    let (d, e, r, w) = (Vec.filled(n * n, 0.0f64), Vec.filled(n * n, 0.0f64), Vec.filled(n * n, 0.0f64), Vec.filled(n * ldv, 0.0f64))
+    let sign = if trans is .Trans { -1.0f64 } else { 1.0 }
+    for i in 0..n {
+        d[i * (n + 1)] = wr[i]
+        if wi[i] > 0.0 {
+            // Both of a pair must share a scale for the packed product, so use the first one's.
+            e[i * (n + 1)] = beta[i]
+            e[(i + 1) * (n + 1)] = beta[i]
+            d[i * n + i + 1] = sign * wi[i]
+            d[(i + 1) * n + i] = -sign * wi[i]
+        } else if wi[i] < 0.0 {
+            d[i * (n + 1)] = wr[i - 1]
+        } else {
+            e[i * (n + 1)] = beta[i]
+        }
+    }
+    blas.Blas.dgemm(trans, .NoTrans, n, n, n, 1.0, a, n, v, ldv, 0.0, mut w, ldv)?
+    blas.Blas.dgemm(.NoTrans, .NoTrans, n, n, n, 1.0, w, ldv, e, n, 0.0, mut r, n)?
+    blas.Blas.dgemm(trans, .NoTrans, n, n, n, 1.0, b, n, v, ldv, 0.0, mut w, ldv)?
+    blas.Blas.dgemm(.NoTrans, .NoTrans, n, n, n, -1.0, w, ldv, d, n, 1.0, mut r, n)?
+    dlange(.One, n, n, r, n)
+}
+
+/// Checks both sets of vectors and `|A| * beta + |alpha| * |B|` for scale, and the layout of padding.
+priv fn solves_pair(n: u64, a: [f64], b: [f64], mut wr: [f64], mut wi: [f64], mut beta: [f64]) -> bool needs { blas.Blas } fails { blas.Error } {
+    let ld = n + 2
+    let (vl, vr) = (Vec.filled(n * ld, std.f64.NAN), Vec.filled(n * ld, std.f64.NAN))
+    if !dggev(.Compute, .Compute, n, a, n, b, n, mut wr, mut wi, mut beta, mut vl, ld, mut vr, ld) { return false }
+    let size: f64 = 0.0
+    let (an, bn) = (dlange(.One, n, n, a, n) + dlange(.Inf, n, n, a, n), dlange(.One, n, n, b, n) + dlange(.Inf, n, n, b, n))
+    for i in 0..n {
+        if !(beta[i] >= 0.0) { return false }
+        size = worse(size, beta[i] * an + (wr[i].abs() + wi[i].abs()) * bn)
+        if wi[i] < 0.0 && (wi[i - 1] <= 0.0) { return false }
+    }
+    let room = 30.0 * n.to_f64() * EPS * size
+    if !(pencil_error(.NoTrans, n, a, b, wr, wi, beta, vr, ld)? <= room) { return false }
+    if !(pencil_error(.Trans, n, a, b, wr, wi, beta, vl, ld)? <= room) { return false }
+    let (ar, ai, be) = (Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64))
+    let (none, also): ([f64; 0], [f64; 0]) = ([], [])
+    if !dggev(.Omit, .Omit, n, a, n, b, n, mut ar, mut ai, mut be, mut none, 1, mut also, 1) { return false }
+    close(ar, wr, 0.0) && close(ai, wi, 0.0) && close(be, beta, 0.0) && vr[n].is_nan() && vl[n + 1].is_nan()
+}
+
+test "dggev matches gonum's eigenvalues, with beta exactly zero for infinite ones" {
+    provide { blas.Ref } {
+        for t in pair_fixtures() {
+            let n = t.n
+            let (wr, wi, beta) = (Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64))
+            assert solves_pair(n, t.a, t.b, mut wr, mut wi, mut beta)?
+            // Compare finite eigenvalues as sets, and count the infinite ones.
+            let (gr, gi, hr, hi): (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) = ([], [], [], [])
+            for i in 0..n {
+                if beta[i] != 0.0 {
+                    gr.push(wr[i] / beta[i])
+                    gi.push(wi[i] / beta[i])
+                }
+                if t.beta[i] != 0.0 {
+                    hr.push(t.alphar[i] / t.beta[i])
+                    hi.push(t.alphai[i] / t.beta[i])
+                }
+            }
+            assert gr.len() == hr.len()
+            assert same_spectrum(gr, gi, hr, hi, 1e-11)
+        }
+    }
+}
+
+test "dggev solves both eigenvector equations for random pairs, singular B included" {
+    provide { blas.Ref } {
+        for n in [2u64, 3, 5, 10, 25, 40] {
+            let (a, b) = (random(n * n, n), random(n * n, n + 100))
+            let (wr, wi, beta) = (Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64))
+            assert solves_pair(n, a, b, mut wr, mut wi, mut beta)?
+            for i in 0..n { b[i * n + n / 2] = 0.0 }
+            for j in 0..n { b[(n - 1) * n + j] = 0.0 }
+            assert solves_pair(n, a, b, mut wr, mut wi, mut beta)?
+            let infinite: u64 = 0
+            for v in beta { if v == 0.0 { infinite += 1 } }
+            assert infinite >= 1
+        }
+    }
+}
+
+test "dhgeqz gives a triangular pair, orthogonally equivalent to the original" {
+    provide { blas.Ref } {
+        for n in [2u64, 7, 20] {
+            let (a, b) = (random(n * n, n + 5), random(n * n, n + 6))
+            let r = reduce_pencil(.Compute, .Compute, n, a, n, 1.0, b, n, 1.0)
+            let (wr, wi, beta) = (Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64))
+            assert dhgeqz(r.lo, r.hi, mut r.pencil, mut wr, mut wi, mut beta)
+            assert is_generalized_schur(r.pencil)
+            dggbak(.Permute, n, r.lo, r.hi, r.left, n, mut r.pencil.q, n)
+            dggbak(.Permute, n, r.lo, r.hi, r.right, n, mut r.pencil.z, n)
+            assert equivalence_error(a, b, r.pencil)? <= 30.0 * n.to_f64() * EPS * n.to_f64()
+        }
+    }
+}
+
+/// Whether the pair is quasi-triangular and triangular, with a positive diagonal of `B` in 2x2 blocks.
+priv fn is_generalized_schur(p: Pencil) -> bool {
+    let n = p.n
+    for i in 0..n {
+        for j in 0..i { if p.b[i * n + j] != 0.0 || (j + 1 < i && p.a[i * n + j] != 0.0) { return false } }
+        if !(p.b[i * n + i] >= 0.0) { return false }
+        if i > 0 && p.a[i * n + i - 1] != 0.0 {
+            if p.b[(i - 1) * n + i] != 0.0 || p.b[i * n + i] == 0.0 { return false }
+            if i > 1 && p.a[(i - 1) * n + i - 2] != 0.0 { return false }
+        }
+    }
+    true
+}
+
+/// How far `Q * S * Z^T` and `Q * T * Z^T` are from the pair, and `Q` and `Z` from orthogonal.
+priv fn equivalence_error(a: [f64], b: [f64], p: Pencil) -> f64 needs { blas.Blas } fails { blas.Error } {
+    let n = p.n
+    let worst = std.num.max(orthogonality_error(n, p.q)?, orthogonality_error(n, p.z)?)
+    for first in [true, false] {
+        let r = Vec.filled(n * n, 0.0f64)
+        let w = Vec.filled(n * n, 0.0f64)
+        for i in 0..n * n { r[i] = if first { a[i] } else { b[i] } }
+        if first {
+            blas.Blas.dgemm(.NoTrans, .NoTrans, n, n, n, 1.0, p.q, n, p.a, n, 0.0, mut w, n)?
+        } else {
+            blas.Blas.dgemm(.NoTrans, .NoTrans, n, n, n, 1.0, p.q, n, p.b, n, 0.0, mut w, n)?
+        }
+        blas.Blas.dgemm(.NoTrans, .Trans, n, n, n, 1.0, w, n, p.z, n, -1.0, mut r, n)?
+        worst = worse(worst, dlange(.One, n, n, r, n))
+    }
+    worst
+}
+
+test "dggev finishes on singular pairs" {
+    provide { blas.Ref } {
+        let n: u64 = 5
+        let (a, b) = (random(n * n, 1), random(n * n, 2))
+        // A shared null vector makes A - lambda * B singular for every lambda.
+        for i in 0..n {
+            a[i * n + 2] = a[i * n] + a[i * n + 1]
+            b[i * n + 2] = b[i * n] + b[i * n + 1]
+        }
+        let (wr, wi, beta) = (Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64))
+        assert solves_pair(n, a, b, mut wr, mut wi, mut beta)?
+        let zero = Vec.filled(n * n, 0.0f64)
+        assert solves_pair(n, zero, zero, mut wr, mut wi, mut beta)?
+        assert close(beta, Vec.filled(n, 0.0f64), 0.0)
+    }
+}
+
+test "dggev is safe near the ends of the range and refuses NaN" {
+    let n: u64 = 6
+    let (a, b) = (random(n * n, 3), random(n * n, 4))
+    let (wr, wi, beta) = (Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64))
+    let (ar, ai, be) = (wr.clone(), wi.clone(), beta.clone())
+    let (none, also): ([f64; 0], [f64; 0]) = ([], [])
+    assert dggev(.Omit, .Omit, n, a, n, b, n, mut wr, mut wi, mut beta, mut none, 1, mut also, 1)
+    for (sa, sb) in [(1e-300f64, 1.0f64), (1e300, 1.0), (1.0, 1e-300), (1.0, 1e300), (1e-200, 1e-200), (1e200, 1e200)] {
+        let (c, d) = ([x * sa for x in a], [x * sb for x in b])
+        assert dggev(.Omit, .Omit, n, c, n, d, n, mut ar, mut ai, mut be, mut none, 1, mut also, 1)
+        for i in 0..n {
+            assert near((ar[i] / sa) / (be[i] / sb), wr[i] / beta[i], 1e-11)
+            assert near((ai[i] / sa) / (be[i] / sb), wi[i] / beta[i], 1e-11)
+        }
+    }
+    b[7] = std.f64.NAN
+    assert !dggev(.Omit, .Omit, n, a, n, b, n, mut ar, mut ai, mut be, mut none, 1, mut also, 1)
+}
+
+test "dggbal scaling evens out a badly scaled pair and dggbak undoes it" {
+    let n: u64 = 4
+    let (a, b) = (random(n * n, 11), random(n * n, 12))
+    let weights: [f64; 4] = [1.0, 1e6, 1e-5, 1e3]
+    let (c, d) = (a.clone(), b.clone())
+    for i in 0..n {
+        for j in 0..n {
+            c[i * n + j] *= weights[i] / weights[3 - j]
+            d[i * n + j] *= weights[i] / weights[3 - j]
+        }
+    }
+    let (e, f) = (c.clone(), d.clone())
+    let (left, right) = (Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64))
+    assert dggbal(.Scale, n, mut e, n, mut f, n, mut left, mut right) == (0, 4)
+    assert dlange(.MaxAbs, n, n, e, n) <= 1e3
+    let least: f64 = 1.0
+    for i in 0..n { least = std.num.min(least, e[i * n + i].abs()) }
+    assert least >= 1e-5
+    for i in 0..n { for j in 0..n { assert e[i * n + j] == left[i] * c[i * n + j] * right[j] } }
+    let v = identity(n)
+    dggbak(.Scale, n, 0, 4, right, n, mut v, n)
+    for i in 0..n { assert v[i * (n + 1)] == right[i] }
+}
+
+test "dlag2 finds real and complex eigenvalues of 2x2 pairs" {
+    for t in [([2.0f64, 1.0, 0.5, 3.0], [1.0f64, 0.3, 2.0]), ([1.0, 5.0, -5.0, 1.0], [2.0, 0.1, 1.0]), ([1e-200, 2e-200, 3e-200, 4e-200], [1.0, 1.0, 1e-3])] {
+        let (a, b) = t
+        let e = dlag2(a, b, SAFE_MIN)
+        // Check det(s * A - w * B) = 0 relative to its terms.
+        let (m11, m22) = (e.s1 * a[0] - e.w1 * b[0], e.s1 * a[3] - e.w1 * b[2])
+        let (m12, m21) = (e.s1 * a[1] - e.w1 * b[1], e.s1 * a[2])
+        let real = m11 * m22 - e.wi * e.wi * b[0] * b[2] - m12 * m21
+        let size = (e.s1 * a[0]).abs() + (e.w1 * b[0]).abs() + (e.s1 * a[1]).abs() + (e.wi * b[0]).abs() + (e.s1 * a[3]).abs() + (e.w1 * b[2]).abs()
+        assert real.abs() <= 1e-14 * size * size
+        assert (e.wi != 0.0) == (a[1] * a[2] < 0.0)
+    }
+}
+
+test "dgetc2 and dgesc2 solve with complete pivoting and flag near singularity" {
+    let a: [f64; 9] = [1e-20, 1.0, 2.0, 3.0, 0.0, 4.0, 5.0, 6.0, 0.0]
+    let rhs: [f64; 3] = [8.0, 15.0, 17.0]
+    let (ipiv, jpiv): ([u64; 3], [u64; 3]) = ([0; 3], [0; 3])
+    assert dgetc2(3, mut a, 3, mut ipiv, mut jpiv)
+    assert dgesc2(3, a, 3, mut rhs, ipiv, jpiv) == 1.0
+    assert close(rhs, [1.0, 2.0, 3.0], 1e-14)
+    let flat: [f64; 4] = [1.0, 2.0, 2.0, 4.0]
+    assert !dgetc2(2, mut flat, 2, mut ipiv[0..2], mut jpiv[0..2])
+    let big: [f64; 2] = [1e300, 1e300]
+    let scale = dgesc2(2, flat, 2, mut big, ipiv[0..2], jpiv[0..2])
+    assert scale <= 1.0
+    assert big[0].is_finite() && big[1].is_finite()
+}

@@ -1,0 +1,91 @@
+/// Complex numbers, and the complex BLAS routines LAPACK needs.
+namespace dblas
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Complex { pub re: f64, pub im: f64 }
+
+pub fn Complex.zero() -> Complex { Complex { re: 0.0, im: 0.0 } }
+
+pub fn Complex.one() -> Complex { Complex { re: 1.0, im: 0.0 } }
+
+pub fn Complex.neg(x: Complex) -> Complex { Complex { re: -x.re, im: -x.im } }
+
+pub fn Complex.conj(x: Complex) -> Complex { Complex { re: x.re, im: -x.im } }
+
+pub fn Complex.add(x: Complex, y: Complex) -> Complex { Complex { re: x.re + y.re, im: x.im + y.im } }
+
+pub fn Complex.sub(x: Complex, y: Complex) -> Complex { Complex { re: x.re - y.re, im: x.im - y.im } }
+
+pub fn Complex.mul(x: Complex, y: Complex) -> Complex {
+    Complex { re: x.re * y.re - x.im * y.im, im: x.re * y.im + x.im * y.re }
+}
+
+pub fn Complex.scale(x: Complex, by: f64) -> Complex { Complex { re: x.re * by, im: x.im * by } }
+
+/// `x / y`, which overflows only if the quotient does. Not finite if `y` is zero.
+pub fn Complex.div(x: Complex, y: Complex) -> Complex {
+    let size = std.num.max(y.re.abs(), y.im.abs())
+    let (c, d) = (y.re / size, y.im / size)
+    // The larger of c and d is 1, so only the sums in the numerator can overflow.
+    let half = if std.num.max(x.re.abs(), x.im.abs()) > 1e300 { 0.5f64 } else { 1.0 }
+    let (a, b) = (x.re * half, x.im * half)
+    let (re, im, den) = if c.abs() >= d.abs() {
+        let r = d / c
+        (a + b * r, b - a * r, (c + d * r) * half)
+    } else {
+        let r = c / d
+        (a * r + b, b * r - a, (c * r + d) * half)
+    }
+    Complex { re: re / den / size, im: im / den / size }
+}
+
+/// `|re| + |im|`, the size complex BLAS compares by.
+pub fn Complex.abs1(x: Complex) -> f64 { x.re.abs() + x.im.abs() }
+
+/// Which form of a complex matrix to use.
+@derive(Copy, std.Eq, std.Show)
+pub enum Form { NoTrans, Trans, ConjTrans }
+
+priv fn entry(form: Form, a: [Complex], lda: u64, i: u64, j: u64) -> Complex {
+    match form {
+        .NoTrans => a[i * lda + j]
+        .Trans => a[j * lda + i]
+        .ConjTrans => a[j * lda + i].conj()
+    }
+}
+
+/// `C = alpha * op(A) * op(B) + beta * C` for complex matrices, with `C` `m x n` and `k` the shared
+/// dimension. `C` is not read when `beta` is zero.
+pub fn zgemm(
+    form_a: Form, form_b: Form, m: u64, n: u64, k: u64, alpha: Complex, a: [Complex], lda: u64,
+    b: [Complex], ldb: u64, beta: Complex, mut c: [Complex], ldc: u64,
+) requires fits_matrix(m, n, ldc, c.len())
+    && (if form_a == .NoTrans { fits_matrix(m, k, lda, a.len()) } else { fits_matrix(k, m, lda, a.len()) })
+    && (if form_b == .NoTrans { fits_matrix(k, n, ldb, b.len()) } else { fits_matrix(n, k, ldb, b.len()) }) {
+    for i in 0..m {
+        for j in 0..n { c[i * ldc + j] = if beta == Complex.zero() { beta } else { beta.mul(c[i * ldc + j]) } }
+        for l in 0..k {
+            let t = alpha.mul(entry(form_a, a, lda, i, l))
+            for j in 0..n { c[i * ldc + j] = c[i * ldc + j].add(t.mul(entry(form_b, b, ldb, l, j))) }
+        }
+    }
+}
+
+/// Solves `op(A) * X = B` for complex `X` in place of the `m x n` matrix `b`, with `A` triangular.
+/// Handles only the left side, the one an LU solve needs.
+pub fn ztrsm(uplo: Uplo, form: Form, diag: Diag, m: u64, n: u64, a: [Complex], lda: u64, mut b: [Complex], ldb: u64)
+    requires fits_matrix(m, m, lda, a.len()) && fits_matrix(m, n, ldb, b.len()) {
+    let forward = (uplo is .Lower) == (form == .NoTrans)
+    for step in 0..m {
+        let i = if forward { step } else { m - 1 - step }
+        let known = if forward { 0..i } else { i + 1..m }
+        for k in known {
+            let t = entry(form, a, lda, i, k)
+            for j in 0..n { b[i * ldb + j] = b[i * ldb + j].sub(t.mul(b[k * ldb + j])) }
+        }
+        if diag is .NonUnit {
+            let d = entry(form, a, lda, i, i)
+            for j in 0..n { b[i * ldb + j] = b[i * ldb + j].div(d) }
+        }
+    }
+}

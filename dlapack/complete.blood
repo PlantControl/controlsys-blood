@@ -1,0 +1,71 @@
+/// Small systems solved with complete pivoting.
+namespace dlapack
+
+/// Factors `A = P * L * U * Q` in place with complete pivoting: step `i` swapped row `i` with
+/// `ipiv[i]` and column `i` with `jpiv[i]`. Pivots that are too small are raised, so the factors can
+/// always be used; returns false if one was, which means `A` is close to singular.
+pub fn dgetc2(n: u64, mut a: [f64], lda: u64, mut ipiv: [u64], mut jpiv: [u64]) -> bool
+    requires dblas.fits_matrix(n, n, lda, a.len()) && ipiv.len() == n && jpiv.len() == n {
+    pivot_fully(n, mut a, lda, mut ipiv, mut jpiv, 0.0)
+}
+
+/// `dgetc2` with a floor on the size of a pivot.
+priv fn pivot_fully(n: u64, mut a: [f64], lda: u64, mut ipiv: [u64], mut jpiv: [u64], floor: f64) -> bool {
+    let (least, ok) = (std.num.max(floor, SAFE_MIN / EPS), true)
+    for i in 0..n {
+        let (row, column, top) = (i, i, 0.0f64)
+        for r in i..n {
+            for c in i..n {
+                if a[r * lda + c].abs() > top {
+                    top = a[r * lda + c].abs()
+                    row = r
+                    column = c
+                }
+            }
+        }
+        if i == 0 { least = std.num.max(least, EPS * top) }
+        ipiv[i] = row
+        jpiv[i] = column
+        if row != i { dblas.dswap_in(n, mut a, row * lda, 1, i * lda, 1) }
+        if column != i { dblas.dswap_in(n, mut a, column, lda, i, lda) }
+        if !(a[i * lda + i].abs() >= least) {
+            ok = false
+            a[i * lda + i] = least
+        }
+        for r in i + 1..n {
+            let l = a[r * lda + i] / a[i * lda + i]
+            a[r * lda + i] = l
+            for c in i + 1..n { a[r * lda + c] -= l * a[i * lda + c] }
+        }
+    }
+    ok
+}
+
+/// Solves `A * x = scale * rhs` in place of `rhs`, using the factors from `dgetc2`. Returns `scale`,
+/// at most 1 and chosen to avoid overflow.
+pub fn dgesc2(n: u64, a: [f64], lda: u64, mut rhs: [f64], ipiv: [u64], jpiv: [u64]) -> f64
+    requires dblas.fits_matrix(n, n, lda, a.len()) && rhs.len() == n && ipiv.len() == n && jpiv.len() == n {
+    if n == 0 { return 1.0 }
+    for i in 0..n { if ipiv[i] != i { swap(mut rhs, i, ipiv[i]) } }
+    let top: f64 = 0.0
+    for i in 0..n {
+        for j in 0..i { rhs[i] -= a[i * lda + j] * rhs[j] }
+        top = worse(top, rhs[i].abs())
+    }
+    let scale: f64 = 1.0
+    if 2.0 * (SAFE_MIN / EPS) * top > a[n * lda - lda + n - 1].abs() {
+        scale = 0.5 / top
+        dblas.dscal(n, scale, mut rhs, 1)
+    }
+    for step in 0..n {
+        let i = n - 1 - step
+        let inverse = 1.0 / a[i * lda + i]
+        rhs[i] *= inverse
+        for j in i + 1..n { rhs[i] -= rhs[j] * (a[i * lda + j] * inverse) }
+    }
+    for step in 0..n {
+        let i = n - 1 - step
+        if jpiv[i] != i { swap(mut rhs, i, jpiv[i]) }
+    }
+    scale
+}

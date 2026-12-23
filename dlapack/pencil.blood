@@ -1,0 +1,684 @@
+/// Matrix pairs `A - lambda * B`, and the QZ iteration that finds their eigenvalues.
+namespace dlapack
+
+priv const QZ_PASSES_PER_VALUE: u64 = 60
+
+/// Two matrices of order `n`, stored in rows of length `n`, and the orthogonal matrices applied to
+/// them so far: the original pair is `Q * A * Z^T` and `Q * B * Z^T`. An empty `q` or `z` is not kept.
+///
+/// gonum passes the four as slices with their own strides, and flags for which to keep.
+pub struct Pencil { pub n: u64, pub a: Vec<f64>, pub b: Vec<f64>, pub q: Vec<f64>, pub z: Vec<f64> }
+
+priv fn is_pencil(p: Pencil) -> bool {
+    let size = p.n * p.n
+    p.a.len() == size && p.b.len() == size && (p.q.len() == size || p.q.len() == 0) && (p.z.len() == size || p.z.len() == 0)
+}
+
+/// Rotates rows `i` and `k` of both matrices, from column `from` on, and the columns of `q` to match.
+priv fn turn_pencil_rows(mut p: Pencil, i: u64, k: u64, from: u64, c: f64, s: f64) {
+    let n = p.n
+    dblas.drot_in(n - from, mut p.a, i * n + from, 1, k * n + from, 1, c, s)
+    dblas.drot_in(n - from, mut p.b, i * n + from, 1, k * n + from, 1, c, s)
+    if p.q.len() > 0 { dblas.drot_in(n, mut p.q, i, n, k, n, c, s) }
+}
+
+/// Rotates columns `i` and `k` of the first `rows` rows of both matrices, and those of `z`.
+priv fn turn_pencil_columns(mut p: Pencil, i: u64, k: u64, rows: u64, c: f64, s: f64) {
+    let n = p.n
+    dblas.drot_in(rows, mut p.a, i, n, k, n, c, s)
+    dblas.drot_in(rows, mut p.b, i, n, k, n, c, s)
+    if p.z.len() > 0 { dblas.drot_in(n, mut p.z, i, n, k, n, c, s) }
+}
+
+/// Balances a matrix pair before its eigenvalues are found, and returns the block `(lo, hi)` still to
+/// be reduced: outside it both matrices are already upper triangular. `left` and `right` hold the
+/// scaling factors of the rows and columns inside the block, and the indices they were swapped with
+/// outside it.
+///
+/// Scales by powers of 2, which round nothing, where gonum uses powers of 10.
+pub fn dggbal(job: Balance, n: u64, mut a: [f64], lda: u64, mut b: [f64], ldb: u64, mut left: [f64], mut right: [f64]) -> (u64, u64)
+    requires dblas.fits_matrix(n, n, lda, a.len()) && dblas.fits_matrix(n, n, ldb, b.len()) && left.len() == n && right.len() == n {
+    for i in 0..n {
+        left[i] = 1.0
+        right[i] = 1.0
+    }
+    let (lo, hi) = (0u64, n)
+    if job != .Scale {
+        while hi > 1 {
+            let .Some((i, j)) = lonely(.Left, lo, hi, a, lda, b, ldb) else { break }
+            exchange(i, j, hi - 1, n, lo, hi, mut a, lda, mut b, ldb, mut left, mut right)
+            hi -= 1
+        }
+        while hi > 1 && lo < hi {
+            let .Some((j, i)) = lonely(.Right, lo, hi, a, lda, b, ldb) else { break }
+            exchange(i, j, lo, n, lo, hi, mut a, lda, mut b, ldb, mut left, mut right)
+            lo += 1
+        }
+        if hi == 1 {
+            left[0] = 0.0
+            right[0] = 0.0
+            lo = 0
+            hi = 0
+        }
+    }
+    if job != .Permute && hi > lo + 1 { scale_pencil(lo, hi, n, mut a, lda, mut b, ldb, mut left, mut right) }
+    (lo, hi)
+}
+
+/// Finds the last row, or the first column, of the active block with at most one place where either
+/// matrix is nonzero, and that place, which is the end of the row or column if there is none.
+priv fn lonely(side: dblas.Side, lo: u64, hi: u64, a: [f64], lda: u64, b: [f64], ldb: u64) -> Option<(u64, u64)> {
+    for step in lo..hi {
+        let line = if side == .Left { lo + hi - 1 - step } else { step }
+        let (count, place) = (0u64, hi - 1)
+        for other in lo..hi {
+            let (i, j) = if side == .Left { (line, other) } else { (other, line) }
+            if a[i * lda + j] != 0.0 || b[i * ldb + j] != 0.0 {
+                count += 1
+                place = other
+            }
+        }
+        if count <= 1 { return .Some((line, place)) }
+    }
+    .None
+}
+
+priv fn exchange(
+    i: u64, j: u64, to: u64, n: u64, lo: u64, hi: u64, mut a: [f64], lda: u64, mut b: [f64], ldb: u64, mut left: [f64], mut right: [f64],
+) {
+    left[to] = i.to_f64()
+    right[to] = j.to_f64()
+    if i != to {
+        dblas.dswap_in(n - lo, mut a, i * lda + lo, 1, to * lda + lo, 1)
+        dblas.dswap_in(n - lo, mut b, i * ldb + lo, 1, to * ldb + lo, 1)
+    }
+    if j != to {
+        dblas.dswap_in(hi, mut a, j, lda, to, lda)
+        dblas.dswap_in(hi, mut b, j, ldb, to, ldb)
+    }
+}
+
+/// Scales rows and columns of the active block to bring its entries near 1, by Ward's conjugate
+/// gradient iteration on their logarithms.
+priv fn scale_pencil(
+    lo: u64, hi: u64, n: u64, mut a: [f64], lda: u64, mut b: [f64], ldb: u64, mut left: [f64], mut right: [f64],
+) {
+    let m = hi - lo
+    let (row, column) = (Vec.filled(m, 0.0f64), Vec.filled(m, 0.0f64))
+    let (gr, gc) = (Vec.filled(m, 0.0f64), Vec.filled(m, 0.0f64))
+    let (pr, pc) = (Vec.filled(m, 0.0f64), Vec.filled(m, 0.0f64))
+    let count = Vec.filled(m * m, 0.0f64)
+    for i in 0..m {
+        for j in 0..m {
+            for v in [a[(lo + i) * lda + lo + j], b[(lo + i) * ldb + lo + j]] {
+                if v == 0.0 || !v.is_finite() { continue }
+                count[i * m + j] += 1.0
+                gr[i] -= v.abs().log2()
+                gc[j] -= v.abs().log2()
+            }
+        }
+    }
+    let coef = 1.0 / (2.0 * m.to_f64())
+    let previous: f64 = 0.0
+    for step in 0..m + 2 {
+        let (er, ec) = (0.0f64, 0.0f64)
+        for i in 0..m {
+            er += gr[i]
+            ec += gc[i]
+        }
+        let gamma = coef * (dblas.dot(gr, gr) + dblas.dot(gc, gc)) - coef * coef * (er * er + ec * ec + 0.5 * (er - ec) * (er - ec))
+        if !(gamma > 0.0) { break }
+        let beta = if step == 0 { 0.0 } else { gamma / previous }
+        for i in 0..m {
+            pr[i] = beta * pr[i] + coef * gr[i] + 0.5 * coef * coef * (ec - 3.0 * er)
+            pc[i] = beta * pc[i] + coef * gc[i] + 0.5 * coef * coef * (er - 3.0 * ec)
+        }
+        let (kr, kc) = (Vec.filled(m, 0.0f64), Vec.filled(m, 0.0f64))
+        for i in 0..m {
+            for j in 0..m {
+                let t = count[i * m + j] * (pr[i] + pc[j])
+                kr[i] += t
+                kc[j] += t
+            }
+        }
+        let alpha = gamma / (dblas.dot(pr, kr) + dblas.dot(pc, kc))
+        let change: f64 = 0.0
+        for i in 0..m {
+            row[i] += alpha * pr[i]
+            column[i] += alpha * pc[i]
+            change = std.num.max(change, std.num.max((alpha * pr[i]).abs(), (alpha * pc[i]).abs()))
+        }
+        // Within half a power of 10, gonum's own test for convergence.
+        if !(change >= 1.66) { break }
+        dblas.axpy(-alpha, kr, mut gr)
+        dblas.axpy(-alpha, kc, mut gc)
+        previous = gamma
+    }
+    for i in 0..m {
+        let (rows, columns) = (0.0f64, 0.0f64)
+        for j in lo..n { rows = std.num.max(rows, std.num.max(a[(lo + i) * lda + j].abs(), b[(lo + i) * ldb + j].abs())) }
+        for j in 0..hi { columns = std.num.max(columns, std.num.max(a[j * lda + lo + i].abs(), b[j * ldb + lo + i].abs())) }
+        left[lo + i] = power_of_two(row[i], rows)
+        right[lo + i] = power_of_two(column[i], columns)
+    }
+    for i in lo..hi {
+        dblas.dscal(n - lo, left[i], mut a[i * lda + lo..i * lda + n], 1)
+        dblas.dscal(n - lo, left[i], mut b[i * ldb + lo..i * ldb + n], 1)
+    }
+    for i in 0..hi {
+        for j in lo..hi {
+            a[i * lda + j] *= right[j]
+            b[i * ldb + j] *= right[j]
+        }
+    }
+}
+
+/// The power of 2 nearest `2^exponent` that keeps an element of size `top` in range.
+priv fn power_of_two(exponent: f64, top: f64) -> f64 {
+    let highest = if top > 0.0 { std.num.min(1020.0, 1020.0 - top.log2()) } else { 1020.0 }
+    std.num.max(std.num.min(exponent.round(), highest.floor()), -1020.0).exp2()
+}
+
+/// Turns eigenvectors of a balanced pair, in the rows of `v`, into those of the original. `scale` is
+/// `left` or `right` from `dggbal`, to match the eigenvectors.
+pub fn dggbak(job: Balance, n: u64, lo: u64, hi: u64, scale: [f64], m: u64, mut v: [f64], ldv: u64)
+    requires lo <= hi && hi <= n && scale.len() == n && dblas.fits_matrix(n, m, ldv, v.len()) {
+    dgebak(job, .Right, n, lo, hi, scale, m, mut v, ldv)
+}
+
+/// Reduces `A` to upper Hessenberg form in the rows and columns `lo..hi`, keeping `B`, which must be
+/// upper triangular, that way.
+pub fn dgghrd(lo: u64, hi: u64, mut p: Pencil) requires lo <= hi && hi <= p.n && is_pencil(p) {
+    let n = p.n
+    for column in lo..hi {
+        if column + 2 >= hi { break }
+        for step in 0..hi - column - 2 {
+            let row = hi - 1 - step
+            let r = dlartg(p.a[(row - 1) * n + column], p.a[row * n + column])
+            turn_pencil_rows(mut p, row - 1, row, column, r.cs, r.sn)
+            p.a[(row - 1) * n + column] = r.r
+            p.a[row * n + column] = 0.0
+            restore_triangle(mut p, row - 1, hi)
+        }
+    }
+}
+
+/// Clears the element of `B` below the diagonal at `(j + 1, j)` by rotating those two columns.
+priv fn restore_triangle(mut p: Pencil, j: u64, rows: u64) {
+    let n = p.n
+    let at = (j + 1) * n + j
+    let r = dlartg(p.b[at + 1], p.b[at])
+    turn_pencil_columns(mut p, j + 1, j, rows, r.cs, r.sn)
+    p.b[at + 1] = r.r
+    p.b[at] = 0.0
+}
+
+/// The eigenvalues `(w1 +- i * wi) / s1`, or if they are real `w1 / s1` and `w2 / s2`, of a pair of
+/// 2x2 matrices. The scales `s1` and `s2` keep them, and their products with the pair, in range.
+@derive(Copy)
+pub struct Pair2 { pub s1: f64, pub s2: f64, pub w1: f64, pub w2: f64, pub wi: f64 }
+
+/// Finds the eigenvalues of `[a[0] a[1]; a[2] a[3]] - lambda * [b[0] b[1]; 0 b[2]]`. `tiny` is the
+/// smallest number whose reciprocal is safe. A diagonal element of `B` that is too small is raised.
+pub fn dlag2(a: [f64; 4], b: [f64; 3], tiny: f64) -> Pair2 {
+    let (least, most) = (tiny.sqrt(), 1.0 / tiny.sqrt())
+    let grow = 1.0 / std.num.max(std.num.max(a[0].abs() + a[2].abs(), a[1].abs() + a[3].abs()), tiny)
+    let (a11, a12, a21, a22) = (grow * a[0], grow * a[1], grow * a[2], grow * a[3])
+    let (b11, b12, b22) = (b[0], b[1], b[2])
+    let floor = least * std.num.max(std.num.max(b11.abs(), b12.abs()), std.num.max(b22.abs(), least))
+    if b11.abs() < floor { b11 = floor.copysign(b11) }
+    if b22.abs() < floor { b22 = floor.copysign(b22) }
+    let norm = std.num.max(std.num.max(b11.abs(), b12.abs() + b22.abs()), tiny)
+    let size = std.num.max(b11.abs(), b22.abs())
+    b11 /= size
+    b12 /= size
+    b22 /= size
+
+    let (i1, i2) = (1.0 / b11, 1.0 / b22)
+    let (r1, r2) = (a11 * i1, a22 * i2)
+    let ss = a21 * (i1 * i2)
+    let first = r1.abs() <= r2.abs()
+    let shift = if first { r1 } else { r2 }
+    let corner = if first { (a22 - shift * b22) * i2 - ss * b12 } else { -ss * b12 }
+    let p = 0.5 * (if first { corner } else { (a11 - shift * b11) * i1 + corner })
+    let q = ss * (a12 - shift * b12)
+    let (discriminant, r) = (0.0f64, 0.0f64)
+    if (p * least).abs() >= 1.0 {
+        discriminant = (least * p) * (least * p) + q * tiny
+        r = discriminant.abs().sqrt() * most
+    } else if p * p + q.abs() <= tiny {
+        discriminant = (most * p) * (most * p) + q / tiny
+        r = discriminant.abs().sqrt() * least
+    } else {
+        discriminant = p * p + q
+        r = discriminant.abs().sqrt()
+    }
+    let (w1, w2, wi) = (shift + p, shift + p, 0.0f64)
+    if discriminant >= 0.0 || r == 0.0 {
+        let big = shift + (p + r.copysign(p))
+        let small = shift + (p - r.copysign(p))
+        if 0.5 * big.abs() > std.num.max(small.abs(), tiny) { small = (a11 * a22 - a12 * a21) * (i1 * i2) / big }
+        let (low, high) = (std.num.min(big, small), std.num.max(big, small))
+        w1 = if p > corner { low } else { high }
+        w2 = if p > corner { high } else { low }
+    } else {
+        wi = r
+    }
+
+    let c1 = size * (tiny * std.num.max(1.0, grow))
+    let c2 = tiny * std.num.max(1.0, norm)
+    let c4 = if grow <= 1.0 && size <= 1.0 { std.num.min(1.0, (grow / tiny) * size) } else { 1.0 }
+    let c5 = if grow <= 1.0 || size <= 1.0 { std.num.min(1.0, grow * size) } else { 1.0 }
+    let (wide, narrow) = (std.num.max(grow, size), std.num.min(grow, size))
+    let (scales, by): ([f64; 2], [f64; 2]) = ([0.0; 2], [0.0; 2])
+    for k in 0..2 {
+        let w = if k == 0 { w1.abs() + wi } else { w2.abs() + wi }
+        let bound = (1.0 + 1e-5) * (w * c2 + size * tiny)
+        let s = std.num.max(std.num.max(tiny, c1), std.num.max(bound, std.num.min(c4, 0.5 * std.num.max(w, c5))))
+        by[k] = 1.0 / s
+        scales[k] = if s > 1.0 { (wide * by[k]) * narrow } else { (narrow * by[k]) * wide }
+    }
+    Pair2 { s1: scales[0], s2: scales[1], w1: w1 * by[0], w2: w2 * by[1], wi: wi * by[0] }
+}
+
+priv fn pencil_block(p: Pencil, at: u64) -> ([f64; 4], [f64; 3]) {
+    let d = at * p.n + at
+    let e = d + p.n
+    ([p.a[d], p.a[d + 1], p.a[e], p.a[e + 1]], [p.b[d], p.b[d + 1], p.b[e + 1]])
+}
+
+/// Thresholds below which an element of `A` or `B` counts as zero.
+@derive(Copy)
+priv struct Negligible { a: f64, b: f64, below: f64 }
+
+/// Whether the element of `A` left of the diagonal in row `i` may be set to zero.
+priv fn is_split(p: Pencil, i: u64, tiny: Negligible) -> bool {
+    let d = i * p.n + i
+    p.a[d - 1].abs() <= std.num.max(tiny.below, EPS * (p.a[d].abs() + p.a[d - p.n - 1].abs()))
+}
+
+/// Finds where the block ending at `last` that cannot be split starts. A zero on the diagonal of `B`
+/// is first moved to its end; `.None` means that, or a split, has left something to deflate there.
+priv fn active_block(mut p: Pencil, lo: u64, last: u64, tiny: Negligible) -> Option<u64> {
+    let n = p.n
+    for step in 0..last - lo {
+        let j = last - 1 - step
+        let d = j * n + j
+        let split = j == lo || is_split(p, j, tiny)
+        if split && j > lo { p.a[d - 1] = 0.0 }
+        if !(p.b[d].abs() < tiny.b) {
+            if split { return .Some(j) }
+            continue
+        }
+        p.b[d] = 0.0
+        // Two small elements in a row below the diagonal are as good as one zero.
+        let two = false
+        if !split {
+            let (x, y) = (p.a[d - 1].abs(), p.a[d].abs())
+            let top = std.num.max(x, y)
+            if top < 1.0 && top != 0.0 {
+                x /= top
+                y /= top
+            }
+            two = x * (p.a[d + n].abs() / tiny.a) <= y
+        }
+        if !split && !two {
+            // Chase the zero down the diagonal of B.
+            for k in j..last {
+                let r = dlartg(p.b[k * n + k + 1], p.b[(k + 1) * n + k + 1])
+                turn_pencil_rows(mut p, k, k + 1, k - 1, r.cs, r.sn)
+                p.b[k * n + k + 1] = r.r
+                p.b[(k + 1) * n + k + 1] = 0.0
+                let s = dlartg(p.a[(k + 1) * n + k], p.a[(k + 1) * n + k - 1])
+                turn_pencil_columns(mut p, k, k - 1, k + 2, s.cs, s.sn)
+                p.a[(k + 1) * n + k] = s.r
+                p.a[(k + 1) * n + k - 1] = 0.0
+            }
+            return .None
+        }
+        for k in j..last {
+            let r = dlartg(p.a[k * n + k], p.a[(k + 1) * n + k])
+            turn_pencil_rows(mut p, k, k + 1, k, r.cs, r.sn)
+            p.a[k * n + k] = r.r
+            p.a[(k + 1) * n + k] = 0.0
+            if two && k == j { p.a[d - 1] *= r.cs }
+            if p.b[(k + 1) * n + k + 1].abs() >= tiny.b { return if k + 1 == last { .None } else { .Some(k + 1) } }
+            p.b[(k + 1) * n + k + 1] = 0.0
+        }
+        return .None
+    }
+    .None
+}
+
+/// Makes the diagonal of `B` nonnegative in column `j`, whose elements are in the first `rows` rows.
+priv fn make_positive(mut p: Pencil, j: u64, rows: u64) {
+    let n = p.n
+    if !(p.b[j * n + j] < 0.0) { return }
+    for i in 0..rows {
+        p.a[i * n + j] = -p.a[i * n + j]
+        p.b[i * n + j] = -p.b[i * n + j]
+    }
+    if p.z.len() > 0 { for i in 0..n { p.z[i * n + j] = -p.z[i * n + j] } }
+}
+
+/// Makes `B` diagonal and positive in the 2x2 block at `j`.
+priv fn standardize_pencil(mut p: Pencil, j: u64) {
+    let n = p.n
+    let d = j * n + j
+    let s = dlasv2(p.b[d], p.b[d + 1], p.b[d + n + 1])
+    turn_pencil_rows(mut p, j, j + 1, j, s.csl, s.snl)
+    turn_pencil_columns(mut p, j, j + 1, j + 2, s.csr, s.snr)
+    p.b[d] = s.large
+    p.b[d + 1] = 0.0
+    p.b[d + n] = 0.0
+    p.b[d + n + 1] = s.small
+    make_positive(mut p, j, j + 2)
+    make_positive(mut p, j + 1, j + 2)
+}
+
+/// Finds the pair of complex eigenvalues `(alpha +- i * im) / beta` of a standardized block, each
+/// with its own scale: `[ar1, ai1, beta1, ar2, ai2, beta2]`.
+priv fn complex_pair(a: [f64; 4], b1: f64, b2: f64, e: Pair2) -> [f64; 6] {
+    let c11r = e.s1 * a[0] - e.w1 * b1
+    let c11i = -e.wi * b1
+    let (c12, c21) = (e.s1 * a[1], e.s1 * a[2])
+    let c22r = e.s1 * a[3] - e.w1 * b2
+    let c22i = -e.wi * b2
+    let (cz, zr, zi) = (0.0f64, 1.0f64, 0.0f64)
+    if c11r.abs() + c11i.abs() + c12.abs() > c21.abs() + c22r.abs() + c22i.abs() {
+        let t = dlapy2(c12, dlapy2(c11r, c11i))
+        cz = c12 / t
+        zr = -c11r / t
+        zi = -c11i / t
+    } else {
+        let size = dlapy2(c22r, c22i)
+        if size > SAFE_MIN {
+            let t = dlapy2(size, c21)
+            cz = size / t
+            zr = -c21 * (c22r / size) / t
+            zi = c21 * (c22i / size) / t
+        }
+    }
+    let an = a[0].abs() + a[1].abs() + a[2].abs() + a[3].abs()
+    let (cq, qr, qi) = (cz * b1, zr * b2, -zi * b2)
+    if !(e.s1 * an > (e.w1.abs() + e.wi.abs()) * (b1 + b2)) {
+        let (a1r, a1i) = (cz * a[0] + zr * a[1], zi * a[1])
+        let (a2r, a2i) = (cz * a[2] + zr * a[3], zi * a[3])
+        let size = dlapy2(a1r, a1i)
+        if size > SAFE_MIN {
+            cq = size
+            qr = (a1r / size) * a2r + (a1i / size) * a2i
+            qi = (a1i / size) * a2r - (a1r / size) * a2i
+        } else {
+            cq = 0.0
+            qr = 1.0
+            qi = 0.0
+        }
+    }
+    let t = dlapy2(cq, dlapy2(qr, qi))
+    cq /= t
+    qr /= t
+    qi /= t
+    let (tr, ti) = (qr * zr - qi * zi, qr * zi + qi * zr)
+    let beta1 = dlapy2(cq * cz * b1 + tr * b2, ti * b2)
+    let beta2 = dlapy2(cq * cz * b2 + tr * b1, ti * b1)
+    let inverse = 1.0 / e.s1
+    [e.w1 * beta1 * inverse, e.wi * beta1 * inverse, beta1, e.w1 * beta2 * inverse, -(e.wi * beta2) * inverse, beta2]
+}
+
+/// Brings `A` to quasi-triangular and `B` to triangular form by the QZ iteration, starting from a pair
+/// that `dgghrd` reduced in `lo..hi`. The eigenvalues are `(alphar + i * alphai) / beta` with `beta`
+/// not negative, and zero if the eigenvalue is infinite. 2x2 blocks hold complex pairs, and have a
+/// diagonal in `B`. Returns false if the iteration did not converge.
+///
+/// Always forms the triangular pair; gonum can stop at the eigenvalues.
+pub fn dhgeqz(lo: u64, hi: u64, mut p: Pencil, mut alphar: [f64], mut alphai: [f64], mut beta: [f64]) -> bool
+    requires lo <= hi && hi <= p.n && is_pencil(p) && alphar.len() == p.n && alphai.len() == p.n && beta.len() == p.n {
+    let n = p.n
+    let size = hi - lo
+    let (an, bn) = (0.0f64, 0.0f64)
+    if size > 0 {
+        an = dlange(.Frobenius, size, size, p.a[lo * n + lo..n * n], n)
+        bn = dlange(.Frobenius, size, size, p.b[lo * n + lo..n * n], n)
+    }
+    if !an.is_finite() || !bn.is_finite() { return false }
+    let tiny = Negligible { a: std.num.max(SAFE_MIN, EPS * an), b: std.num.max(SAFE_MIN, EPS * bn), below: SAFE_MIN }
+    let b_scale = 1.0 / std.num.max(SAFE_MIN, bn)
+    let typical = an / std.num.max(1, size).to_f64()
+
+    let end = hi
+    let (stalled, extra) = (0u64, 0.0f64)
+    let passes = QZ_PASSES_PER_VALUE * size
+    for _ in 0..passes {
+        if end <= lo { break }
+        let last = end - 1
+        let d = last * n + last
+        if last == lo || is_split(p, last, tiny) {
+            if last > lo { p.a[d - 1] = 0.0 }
+            end = last
+            stalled = 0
+            extra = 0.0
+            continue
+        }
+        if p.b[d].abs() <= tiny.b {
+            // An infinite eigenvalue.
+            p.b[d] = 0.0
+            let r = dlartg(p.a[d], p.a[d - 1])
+            turn_pencil_columns(mut p, last, last - 1, last + 1, r.cs, r.sn)
+            p.a[d] = r.r
+            p.a[d - 1] = 0.0
+            end = last
+            stalled = 0
+            extra = 0.0
+            continue
+        }
+        let .Some(first) = active_block(mut p, lo, last, tiny) else { continue }
+
+        stalled += 1
+        let (a, b) = pencil_block(p, last - 1)
+        let shifts = dlag2(a, b, 100.0 * SAFE_MIN)
+        let (s, w) = (shifts.s1, shifts.w1)
+        let complex = shifts.wi != 0.0 && stalled % EXCEPTIONAL_SHIFT_EVERY != 0
+        if stalled % EXCEPTIONAL_SHIFT_EVERY == 0 {
+            extra = if passes.to_f64() * SAFE_MIN * a[2].abs() < b[0].abs() { a[2] / b[0] } else { extra + 1.0 / (SAFE_MIN * passes.to_f64()) }
+            s = 1.0
+            w = extra
+        } else if !complex && ((shifts.w1 / shifts.s1) * b[2] - a[3]).abs() > ((shifts.w2 / shifts.s2) * b[2] - a[3]).abs() {
+            s = shifts.s2
+            w = shifts.w2
+        }
+        if complex && first + 1 == last {
+            standardize_pencil(mut p, first)
+            let (c, e) = pencil_block(p, first)
+            if dlag2(c, e, 100.0 * SAFE_MIN).wi == 0.0 { continue }
+            end = first
+            stalled = 0
+            extra = 0.0
+            continue
+        }
+
+        // A block much smaller than the rest of A needs its own scale, or the shift may underflow.
+        let (scale, tol) = (1.0 / std.num.max(SAFE_MIN, an), tiny.a)
+        if p.a[first * n + first].abs() < typical && p.a[d].abs() < typical {
+            let norm = dlange(.Frobenius, end - first, end - first, p.a[first * n + first..n * n], n)
+            if norm < typical {
+                scale = 1.0 / std.num.max(SAFE_MIN, norm)
+                tol = EPS * std.num.max(SAFE_MIN, norm)
+                tiny.below = std.num.min(tiny.below, tol)
+            }
+        }
+        if complex {
+            double_sweep(mut p, first, last, scale, b_scale)
+        } else {
+            single_sweep(mut p, first, last, s, w, scale, b_scale, tol)
+        }
+    }
+    if end > lo { return false }
+    read_pencil(mut p, mut alphar, mut alphai, mut beta)
+    true
+}
+
+/// Makes the diagonal of `B` nonnegative and reads the eigenvalues off a triangular pair.
+priv fn read_pencil(mut p: Pencil, mut alphar: [f64], mut alphai: [f64], mut beta: [f64]) {
+    let n = p.n
+    let j: u64 = 0
+    while j < n {
+        if block_at(j, n, p.a, n).1 == 1 {
+            make_positive(mut p, j, j + 1)
+            alphar[j] = p.a[j * n + j]
+            alphai[j] = 0.0
+            beta[j] = p.b[j * n + j]
+            j += 1
+            continue
+        }
+        let (a, b) = pencil_block(p, j)
+        let e = complex_pair(a, b[0], b[2], dlag2(a, b, 100.0 * SAFE_MIN))
+        for k in 0..2 {
+            alphar[j + k] = e[k * 3]
+            alphai[j + k] = e[k * 3 + 1]
+            beta[j + k] = e[k * 3 + 2]
+        }
+        j += 2
+    }
+}
+
+/// Applies a rotation to rows `j` and `j + 1`, whose element left of the diagonal it was made to
+/// clear, and brings `B` back to triangular form.
+priv fn chase_step(mut p: Pencil, j: u64, last: u64, r: Rotation) {
+    turn_pencil_rows(mut p, j, j + 1, j, r.cs, r.sn)
+    restore_triangle(mut p, j, std.num.min(j + 2, last) + 1)
+}
+
+/// The rotation that moves the bulge out of column `j - 1`, after setting that column.
+priv fn next_rotation(mut p: Pencil, j: u64) -> Rotation {
+    let at = j * p.n + j - 1
+    let r = dlartg(p.a[at], p.a[at + p.n])
+    p.a[at] = r.r
+    p.a[at + p.n] = 0.0
+    r
+}
+
+/// One QZ sweep over `first..=last` with the real shift `w / s`.
+priv fn single_sweep(mut p: Pencil, first: u64, last: u64, s: f64, w: f64, a_scale: f64, b_scale: f64, tol: f64) {
+    let n = p.n
+    let most = 0.5 / SAFE_MIN
+    let by = std.num.min(1.0, std.num.min(a_scale, 1.0) * most / std.num.max(s, SAFE_MIN))
+    if w != 0.0 { by = std.num.min(by, std.num.min(b_scale, 1.0) * most / std.num.max(w.abs(), 1.0)) }
+    let (shift_s, shift_w) = (s * by, w * by)
+    let start = first
+    for step in 0..last - first - 1 {
+        // Start lower down where two small elements in a row make it safe.
+        let j = last - 1 - step
+        let d = j * n + j
+        let (x, y) = ((shift_s * p.a[d - 1]).abs(), (shift_s * p.a[d] - shift_w * p.b[d]).abs())
+        let top = std.num.max(x, y)
+        if top < 1.0 && top != 0.0 {
+            x /= top
+            y /= top
+        }
+        if ((a_scale * p.a[d + n]) * x).abs() <= a_scale * tol * y {
+            start = j
+            break
+        }
+    }
+    let d = start * n + start
+    let r = dlartg(shift_s * p.a[d] - shift_w * p.b[d], shift_s * p.a[d + n])
+    for j in start..last {
+        if j > start { r = next_rotation(mut p, j) }
+        chase_step(mut p, j, last, r)
+    }
+}
+
+/// One QZ sweep over `first..=last`, of order 3 at least, with the pair of complex shifts of its last
+/// 2x2 block.
+priv fn double_sweep(mut p: Pencil, first: u64, last: u64, scale: f64, b_scale: f64) {
+    let n = p.n
+    // The bulge of a block of subnormal size could vanish on the way. Powers of 2 round nothing.
+    let lift = scale * SAFE_MIN.sqrt() > 1.0
+    let up = 1.0 / SAFE_MIN.sqrt()
+    let a_scale = if lift { scale / up } else { scale }
+    if lift { scale_active(mut p, first, last, up) }
+    let (l, m, f, g) = (last * n + last, (last - 1) * n + last - 1, first * n + first, (first + 1) * n + first + 1)
+    let (bl, bm, bf, bg) = (b_scale * p.b[l], b_scale * p.b[m], b_scale * p.b[f], b_scale * p.b[g])
+    let (d11, d21) = (a_scale * p.a[m] / bm, a_scale * p.a[l - 1] / bm)
+    let (d12, d22) = (a_scale * p.a[m + 1] / bl, a_scale * p.a[l] / bl)
+    let u = p.b[m + 1] / p.b[l]
+    let (c11, c21) = (a_scale * p.a[f] / bf, a_scale * p.a[g - 1] / bf)
+    let (c12, c22, c32) = (a_scale * p.a[f + 1] / bg, a_scale * p.a[g] / bg, a_scale * p.a[g + n] / bg)
+    let v = p.b[f + 1] / p.b[g]
+    let head = (d11 - c11) * (d22 - c11) - d12 * d21 + d21 * u * c11 + (c12 - c11 * v) * c21
+    let tail: [f64; 2] = [((c22 - c11) - c21 * v - (d11 - c11) - (d22 - c11) + d21 * u) * c21, c32 * c21]
+    for j in first..last - 1 {
+        if j > first {
+            let at = j * n + j - 1
+            head = p.a[at]
+            tail = [p.a[at + n], p.a[at + 2 * n]]
+        }
+        let (beta, tau) = dlarfg(3, head, mut tail, 1)
+        if j > first {
+            let at = j * n + j - 1
+            p.a[at] = beta
+            p.a[at + n] = 0.0
+            p.a[at + 2 * n] = 0.0
+        }
+        let left: [f64; 3] = [1.0, tail[0], tail[1]]
+        let d = j * n + j
+        reflect_three(n - j, mut p.a, d, 1, n, left, tau)
+        reflect_three(n - j, mut p.b, d, 1, n, left, tau)
+        if p.q.len() > 0 { reflect_three(n, mut p.q, j, n, 1, left, tau) }
+
+        let (right, tau_right) = clearing_reflector(p, j)
+        reflect_three(std.num.min(j + 3, last) + 1, mut p.a, j, n, 1, right, tau_right)
+        reflect_three(j + 3, mut p.b, j, n, 1, right, tau_right)
+        if p.z.len() > 0 { reflect_three(n, mut p.z, j, n, 1, right, tau_right) }
+        p.b[d + n] = 0.0
+        p.b[d + 2 * n] = 0.0
+    }
+    let r = next_rotation(mut p, last - 1)
+    chase_step(mut p, last - 1, last, r)
+    if lift { scale_active(mut p, first, last, 1.0 / up) }
+}
+
+priv fn scale_active(mut p: Pencil, first: u64, last: u64, by: f64) {
+    for i in first..=last { dblas.dscal(last + 1 - first, by, mut p.a[i * p.n + first..i * p.n + last + 1], 1) }
+}
+
+/// The reflector on columns `j`, `j + 1` and `j + 2` that clears column `j` of `B` below its diagonal.
+priv fn clearing_reflector(p: Pencil, j: u64) -> ([f64; 3], f64) {
+    let n = p.n
+    let (r, s) = ((j + 1) * n + j, (j + 2) * n + j)
+    let x: [f64; 3] = [p.b[r], p.b[r + 1], p.b[r + 2]]
+    let y: [f64; 3] = [p.b[s], p.b[s + 1], p.b[s + 2]]
+    let top = std.num.max(std.num.max(x[1].abs(), x[2].abs()), std.num.max(y[1].abs(), y[2].abs()))
+    let (scale, u1, u2) = (0.0f64, 1.0f64, 0.0f64)
+    if top >= SAFE_MIN {
+        if std.num.max(x[1].abs(), x[2].abs()) < std.num.max(y[1].abs(), y[2].abs()) {
+            let held = x
+            x = y
+            y = held
+        }
+        let crossed = x[2].abs() > x[1].abs()
+        let (p1, p2) = if crossed { (2u64, 1u64) } else { (1u64, 2u64) }
+        let l = y[p1] / x[p1]
+        u2 = y[0] - l * x[0]
+        let pivot = y[p2] - l * x[p2]
+        if pivot.abs() < SAFE_MIN {
+            u2 = 1.0
+            u1 = -x[p2] / x[p1]
+        } else {
+            scale = 1.0
+            if pivot.abs() < u2.abs() { scale = (pivot / u2).abs() }
+            if x[p1].abs() < x[0].abs() { scale = std.num.min(scale, (x[p1] / x[0]).abs()) }
+            u2 = scale * u2 / pivot
+            u1 = (scale * x[0] - x[p2] * u2) / x[p1]
+        }
+        if crossed {
+            let held = u1
+            u1 = u2
+            u2 = held
+        }
+    }
+    let norm = (scale * scale + u1 * u1 + u2 * u2).sqrt()
+    let by = -1.0 / (scale + norm)
+    ([1.0, by * u1, by * u2], 1.0 + scale / norm)
+}

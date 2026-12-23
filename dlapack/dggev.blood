@@ -1,0 +1,229 @@
+/// Eigenvalues and eigenvectors of matrix pairs.
+namespace dlapack
+
+/// A pair reduced by `reduce_pencil`: where it still has to be iterated on, and how it was permuted.
+priv struct Reduced { pencil: Pencil, lo: u64, hi: u64, left: Vec<f64>, right: Vec<f64> }
+
+/// Copies, scales by `ga` and `gb`, permutes and reduces a pair to Hessenberg-triangular form.
+priv fn reduce_pencil(keep_q: Vectors, keep_z: Vectors, n: u64, a: [f64], lda: u64, ga: f64, b: [f64], ldb: u64, gb: f64) -> Reduced {
+    let (h, t) = (Vec.filled(n * n, 0.0f64), Vec.filled(n * n, 0.0f64))
+    for i in 0..n {
+        for j in 0..n {
+            h[i * n + j] = ga * a[i * lda + j]
+            t[i * n + j] = gb * b[i * ldb + j]
+        }
+    }
+    let (left, right) = (Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64))
+    let (lo, hi) = dggbal(.Permute, n, mut h, n, mut t, n, mut left, mut right)
+    let none: Vec<f64> = []
+    let (q, z) = (none.clone(), none)
+    if keep_q is .Compute { q = eye(n) }
+    if keep_z is .Compute { z = eye(n) }
+    if hi > lo {
+        let (rows, columns, at, len) = (hi - lo, n - lo, lo * n + lo, n * n)
+        let tau = Vec.filled(rows, 0.0f64)
+        dgeqrf(rows, columns, mut t[at..len], n, mut tau)
+        dormqr(.Left, .Trans, rows, columns, rows, t[at..len], n, tau, mut h[at..len], n)
+        if keep_q is .Compute {
+            dblas.dlacpy(rows, rows, t[at..len], n, mut q[at..len], n)
+            dorgqr(rows, rows, rows, mut q[at..len], n, tau)
+        }
+        for i in lo..hi { for j in lo..i { t[i * n + j] = 0.0 } }
+    }
+    let p = Pencil { n, a: h, b: t, q, z }
+    dgghrd(lo, hi, mut p)
+    Reduced { pencil: p, lo, hi, left, right }
+}
+
+priv fn eye(n: u64) -> Vec<f64> {
+    let out = Vec.filled(n * n, 0.0f64)
+    for i in 0..n { out[i * (n + 1)] = 1.0 }
+    out
+}
+
+/// The size to scale a matrix of size `size` to, so that squares and products of its elements are safe.
+priv fn safe_size(size: f64) -> f64 {
+    let low = SAFE_MIN.sqrt() / EPS
+    if size > 0.0 && size < low { low } else if size > 1.0 / low { 1.0 / low } else { size }
+}
+
+/// Finds the eigenvectors of a pair from `dhgeqz`, given its eigenvalues, in the layout of `dtrevc3`:
+/// right ones with `beta * A * x = alpha * B * x`, or left ones with `beta * u^H * A = alpha * u^H * B`.
+/// The largest element of each is about 1. If both `alpha` and `beta` are zero, which happens when
+/// the pair is singular, the vector is a column of the identity.
+///
+/// Finds them all, without multiplying by `q` or `z`, where gonum's `Dtgevc` can do either.
+pub fn dtgevc(side: dblas.Side, p: Pencil, alphar: [f64], alphai: [f64], beta: [f64], mut x: [f64], ldx: u64)
+    requires is_pencil(p) && alphar.len() == p.n && alphai.len() == p.n && beta.len() == p.n && dblas.fits_matrix(p.n, p.n, ldx, x.len()) {
+    let n = p.n
+    let (an, bn) = (dlange(.One, n, n, p.a, n), dlange(.One, n, n, p.b, n))
+    let (ga, gb) = (1.0 / std.num.max(an, SAFE_MIN), 1.0 / std.num.max(bn, SAFE_MIN))
+    let (s, t) = (Vec.filled(n * n, 0.0f64), Vec.filled(n * n, 0.0f64))
+    let (vr, vi, vb) = (Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64))
+    let left = side == .Left
+    // As in `dtrevc3`, the left vectors come from the reversed transpose.
+    for i in 0..n {
+        let to = if left { n - 1 - i } else { i }
+        for j in 0..n {
+            let at = if left { (n - 1 - j) * n + to } else { i * n + j }
+            s[at] = ga * p.a[i * n + j]
+            t[at] = gb * p.b[i * n + j]
+        }
+        vr[to] = ga * alphar[i]
+        vi[to] = if left { -ga * alphai[i] } else { ga * alphai[i] }
+        vb[to] = gb * beta[i]
+    }
+    let y = Vec.filled(n * n, 0.0f64)
+    pencil_vectors(n, s, t, vr, vi, vb, mut y)
+    for j in 0..n {
+        let (from, sign) = if !left {
+            (j, 1.0f64)
+        } else if alphai[j] > 0.0 {
+            (n - 2 - j, 1.0f64)
+        } else if alphai[j] < 0.0 {
+            (n - j, -1.0f64)
+        } else {
+            (n - 1 - j, 1.0f64)
+        }
+        for i in 0..n { x[i * ldx + j] = sign * y[(if left { n - 1 - i } else { i }) * n + from] }
+    }
+}
+
+/// Finds the right eigenvectors of a pair scaled to norm 1, by back substitution.
+priv fn pencil_vectors(n: u64, s: [f64], t: [f64], alphar: [f64], alphai: [f64], beta: [f64], mut x: [f64]) {
+    let limit = HUGE / (8.0 * std.num.max(1, n).to_f64())
+    let end = n
+    while end > 0 {
+        let (start, order) = block_at(end - 1, n, s, n)
+        let d = start * n + start
+        // Solve (f * S - (gr + i * gi) * T) * x = 0 with coefficients no larger than 1.
+        let size = std.num.max(beta[start], alphar[start].abs() + alphai[start].abs())
+        if order == 1 && s[d].abs() <= SAFE_MIN && t[d].abs() <= SAFE_MIN {
+            x[d] = 1.0
+            end = start
+            continue
+        }
+        let (f, gr, gi) = (beta[start] / size, alphar[start] / size, alphai[start] / size)
+        let (re, im) = (Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64))
+        if order == 1 {
+            re[start] = 1.0
+        } else {
+            let (c, dr, di) = (f * s[d + n], f * s[d + n + 1] - gr * t[d + n + 1], -gi * t[d + n + 1])
+            if c.abs() >= dr.abs() + di.abs() {
+                re[start + 1] = 1.0
+                re[start] = -dr / c
+                im[start] = -di / c
+            } else {
+                re[start] = 1.0
+                re[start + 1] = (gr * t[d] - f * s[d]) / (f * s[d + 1])
+                im[start + 1] = gi * t[d] / (f * s[d + 1])
+            }
+        }
+        let top: f64 = 1.0
+        for i in start..end { top = std.num.max(top, re[i].abs() + im[i].abs()) }
+        let below = start
+        while below > 0 {
+            let (at, rows) = block_at(below - 1, n, s, n)
+            if top > limit {
+                shrink(end, 1.0 / top, mut re, mut im)
+                top = 1.0
+            }
+            let m = rows * order
+            let (block, rhs): ([f64; 16], [f64; 4]) = ([0.0; 16], [0.0; 4])
+            for i in 0..rows {
+                let row = (at + i) * n
+                let (sr, tr) = (dblas.dot(s[row + below..row + end], re[below..end]), dblas.dot(t[row + below..row + end], re[below..end]))
+                rhs[i] = gr * tr - f * sr
+                if order == 2 {
+                    let (si, ti) = (dblas.dot(s[row + below..row + end], im[below..end]), dblas.dot(t[row + below..row + end], im[below..end]))
+                    rhs[i] -= gi * ti
+                    rhs[rows + i] = gr * ti + gi * tr - f * si
+                }
+                for j in 0..rows {
+                    let (sij, tij) = (s[row + at + j], t[row + at + j])
+                    block[i * 4 + j] = f * sij - gr * tij
+                    if order == 2 {
+                        block[(rows + i) * 4 + rows + j] = f * sij - gr * tij
+                        block[i * 4 + rows + j] = gi * tij
+                        block[(rows + i) * 4 + j] = -gi * tij
+                    }
+                }
+            }
+            let (ipiv, jpiv): ([u64; 4], [u64; 4]) = ([0; 4], [0; 4])
+            // A pivot raised here only moves the eigenvalue by a rounding error.
+            let _ = pivot_fully(m, mut block, 4, mut ipiv[0..m], mut jpiv[0..m], EPS)
+            let scale = dgesc2(m, block, 4, mut rhs[0..m], ipiv[0..m], jpiv[0..m])
+            if scale != 1.0 {
+                shrink(end, scale, mut re, mut im)
+                top *= scale
+            }
+            for i in 0..rows {
+                re[at + i] = rhs[i]
+                if order == 2 { im[at + i] = rhs[rows + i] }
+                top = std.num.max(top, re[at + i].abs() + im[at + i].abs())
+            }
+            below = at
+        }
+        let largest: f64 = 0.0
+        for i in 0..end { largest = worse(largest, re[i].abs() + im[i].abs()) }
+        for i in 0..end {
+            x[i * n + start] = re[i] / largest
+            if order == 2 { x[i * n + start + 1] = im[i] / largest }
+        }
+        end = start
+    }
+}
+
+/// Finds the eigenvalues `(alphar + i * alphai) / beta` of the pair `A - lambda * B` and, where `left`
+/// or `right` is `.Compute`, its eigenvectors, laid out in `vl` and `vr` as `dtrevc3` describes and
+/// scaled so that the largest `|re| + |im|` is 1. `beta` is never negative, and is zero for an
+/// infinite eigenvalue; if `alpha` is zero as well, the pair is singular and its other eigenvalues
+/// may mean nothing. Leaves `a` and `b` alone, where gonum destroys them. Returns false if the
+/// iteration did not converge or an element is NaN or infinite.
+pub fn dggev(
+    left: Vectors, right: Vectors, n: u64, a: [f64], lda: u64, b: [f64], ldb: u64,
+    mut alphar: [f64], mut alphai: [f64], mut beta: [f64], mut vl: [f64], ldvl: u64, mut vr: [f64], ldvr: u64,
+) -> bool requires dblas.fits_matrix(n, n, lda, a.len()) && dblas.fits_matrix(n, n, ldb, b.len())
+    && alphar.len() == n && alphai.len() == n && beta.len() == n
+    && (left is .Omit || dblas.fits_matrix(n, n, ldvl, vl.len())) && (right is .Omit || dblas.fits_matrix(n, n, ldvr, vr.len())) {
+    if n == 0 { return true }
+    let (sa, sb) = (dlange(.MaxAbs, n, n, a, lda), dlange(.MaxAbs, n, n, b, ldb))
+    if !sa.is_finite() || !sb.is_finite() { return false }
+    let (ta, tb) = (safe_size(sa), safe_size(sb))
+    let (ga, gb) = (if ta == sa { 1.0 } else { ta / sa }, if tb == sb { 1.0 } else { tb / sb })
+    let r = reduce_pencil(left, right, n, a, lda, ga, b, ldb, gb)
+    if !dhgeqz(r.lo, r.hi, mut r.pencil, mut alphar, mut alphai, mut beta) { return false }
+    let x = Vec.filled(if left is .Compute || right is .Compute { n * n } else { 0 }, 0.0f64)
+    if left is .Compute {
+        dtgevc(.Left, r.pencil, alphar, alphai, beta, mut x, n)
+        original_pencil_vectors(n, r.pencil.q, x, alphai, r.lo, r.hi, r.left, mut vl, ldvl)
+    }
+    if right is .Compute {
+        dtgevc(.Right, r.pencil, alphar, alphai, beta, mut x, n)
+        original_pencil_vectors(n, r.pencil.z, x, alphai, r.lo, r.hi, r.right, mut vr, ldvr)
+    }
+    if ta != sa {
+        dblas.dscal(n, sa / ta, mut alphar, 1)
+        dblas.dscal(n, sa / ta, mut alphai, 1)
+    }
+    if tb != sb { dblas.dscal(n, sb / tb, mut beta, 1) }
+    true
+}
+
+/// Turns eigenvectors of the reduced pair into those of the original.
+priv fn original_pencil_vectors(n: u64, q: [f64], x: [f64], alphai: [f64], lo: u64, hi: u64, scale: [f64], mut v: [f64], ldv: u64) {
+    dblas.dgemm(.NoTrans, .NoTrans, n, n, n, 1.0, q, n, x, n, 0.0, mut v, ldv)
+    dggbak(.Permute, n, lo, hi, scale, n, mut v, ldv)
+    for j in 0..n {
+        if alphai[j] < 0.0 { continue }
+        let columns = if alphai[j] > 0.0 { 2u64 } else { 1 }
+        let top: f64 = 0.0
+        for i in 0..n {
+            let size: f64 = 0.0
+            for k in 0..columns { size += v[i * ldv + j + k].abs() }
+            top = std.num.max(top, size)
+        }
+        if top == 0.0 { continue }
+        for i in 0..n { for k in 0..columns { v[i * ldv + j + k] /= top } }
+    }
+}

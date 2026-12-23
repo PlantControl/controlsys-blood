@@ -1,0 +1,54 @@
+/// LU factorization of complex matrices with partial pivoting.
+namespace dlapack
+
+/// Factors the `m x n` complex matrix `a` as `P * L * U` in place, row `i` having been swapped with
+/// row `ipiv[i]`. Returns false if a pivot is exactly zero, in which case `U` is singular.
+///
+/// Unblocked, for the small matrices of a frequency response; gonum's is blocked.
+pub fn zgetrf(m: u64, n: u64, mut a: [dblas.Complex], lda: u64, mut ipiv: [u64]) -> bool
+    requires dblas.fits_matrix(m, n, lda, a.len()) && ipiv.len() == smaller(m, n) {
+    let ok = true
+    for i in 0..ipiv.len() {
+        let p = i
+        for r in i + 1..m { if a[r * lda + i].abs1() > a[p * lda + i].abs1() { p = r } }
+        ipiv[i] = p
+        let pivot = a[p * lda + i]
+        if pivot.abs1() == 0.0 {
+            ok = false
+            continue
+        }
+        if p != i { zswap_rows(n, mut a, lda, i, p) }
+        for r in i + 1..m {
+            let l = a[r * lda + i].div(pivot)
+            a[r * lda + i] = l
+            for j in i + 1..n { a[r * lda + j] = a[r * lda + j].sub(l.mul(a[i * lda + j])) }
+        }
+    }
+    ok
+}
+
+priv fn zswap_rows(n: u64, mut a: [dblas.Complex], lda: u64, i: u64, k: u64) {
+    for j in 0..n {
+        let held = a[i * lda + j]
+        a[i * lda + j] = a[k * lda + j]
+        a[k * lda + j] = held
+    }
+}
+
+/// Solves `op(A) * X = B` for complex `X` in place of the `n x nrhs` matrix `b`, using the factors
+/// from `zgetrf`.
+pub fn zgetrs(form: dblas.Form, n: u64, nrhs: u64, a: [dblas.Complex], lda: u64, ipiv: [u64], mut b: [dblas.Complex], ldb: u64)
+    requires dblas.fits_matrix(n, n, lda, a.len()) && dblas.fits_matrix(n, nrhs, ldb, b.len()) && ipiv.len() == n {
+    if form == .NoTrans {
+        for i in 0..n { if ipiv[i] != i { zswap_rows(nrhs, mut b, ldb, i, ipiv[i]) } }
+        dblas.ztrsm(.Lower, form, .Unit, n, nrhs, a, lda, mut b, ldb)
+        dblas.ztrsm(.Upper, form, .NonUnit, n, nrhs, a, lda, mut b, ldb)
+        return
+    }
+    dblas.ztrsm(.Upper, form, .NonUnit, n, nrhs, a, lda, mut b, ldb)
+    dblas.ztrsm(.Lower, form, .Unit, n, nrhs, a, lda, mut b, ldb)
+    for step in 0..n {
+        let i = n - 1 - step
+        if ipiv[i] != i { zswap_rows(nrhs, mut b, ldb, i, ipiv[i]) }
+    }
+}

@@ -1,0 +1,49 @@
+namespace dblas
+
+priv fn c(re: f64, im: f64) -> Complex { Complex { re, im } }
+
+test "complex division neither overflows nor loses small numbers" {
+    assert c(1.0, 2.0).mul(c(3.0, -1.0)) == c(5.0, 5.0)
+    assert c(5.0, 5.0).div(c(3.0, -1.0)).sub(c(1.0, 2.0)).abs1() <= 1e-15
+    assert c(1e300, 1e300).div(c(1e300, 1e300)) == c(1.0, 0.0)
+    assert c(1.7e308, 1.7e308).div(c(1.7e308, 0.0)) == c(1.0, 1.0)
+    assert c(1.5e308, 1.5e308).div(c(1.0, 1.0)) == c(1.5e308, 0.0)
+    assert c(1e-300, 0.0).div(c(0.0, 1e-300)) == c(0.0, -1.0)
+    assert c(2e-300, 0.0).div(c(1e300, 1e-300)) == c(0.0, 0.0)
+    assert c(3.0, 4.0).div(c(4.0, 3.0)).sub(c(0.96, 0.28)).abs1() <= 1e-15
+}
+
+test "zgemm and ztrsm handle every form exactly on whole numbers" {
+    let a = [c(1.0, 1.0), c(2.0, 0.0), c(0.0, -1.0), c(3.0, 2.0)]
+    let b = [c(1.0, 0.0), c(0.0, 1.0), c(2.0, -1.0), c(1.0, 1.0)]
+    let out = Vec.filled(4, c(std.f64.NAN, 0.0))
+    zgemm(.NoTrans, .NoTrans, 2, 2, 2, .one(), a, 2, b, 2, .zero(), mut out, 2)
+    assert out == [c(5.0, -1.0), c(1.0, 3.0), c(8.0, 0.0), c(2.0, 5.0)]
+    zgemm(.ConjTrans, .Trans, 2, 2, 2, .one(), a, 2, b, 2, .one(), mut out, 2)
+    assert out == [c(5.0, -2.0), c(1.0, 1.0), c(12.0, 3.0), c(11.0, 4.0)]
+
+    for uplo in [Uplo.Lower, Uplo.Upper] {
+        for form in [Form.NoTrans, Form.Trans, Form.ConjTrans] {
+            for diag in [Diag.Unit, Diag.NonUnit] {
+                let nan = c(std.f64.NAN, std.f64.NAN)
+                let t = if uplo is .Lower { [c(0.0, 1.0), nan, c(2.0, 1.0), c(2.0, 0.0)] } else { [c(0.0, 1.0), c(2.0, 1.0), nan, c(2.0, 0.0)] }
+                if diag is .Unit {
+                    t[0] = nan
+                    t[3] = nan
+                }
+                let full = t
+                full[if uplo is .Lower { 1u64 } else { 2u64 }] = c(0.0, 0.0)
+                if diag is .Unit {
+                    full[0] = Complex.one()
+                    full[3] = Complex.one()
+                }
+                let x = [c(1.0, -2.0), c(3.0, 1.0)]
+                let rhs = [c(0.0, 0.0), c(0.0, 0.0)]
+                zgemm(form, .NoTrans, 2, 1, 2, .one(), full, 2, x, 1, .zero(), mut rhs, 1)
+                ztrsm(uplo, form, diag, 2, 1, t, 2, mut rhs, 1)
+                assert rhs[0].sub(x[0]).abs1() <= 1e-15
+                assert rhs[1].sub(x[1]).abs1() <= 1e-15
+            }
+        }
+    }
+}

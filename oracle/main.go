@@ -4,7 +4,7 @@ package main
 import "log"
 
 func main() {
-	for _, f := range []*file{luFixtures(), conditionFixtures(), choleskyFixtures(), qrFixtures(), spectrumFixtures(), sylvesterFixtures(), symmetricFixtures(), svdFixtures(), rankFixtures(), controlFixtures()} {
+	for _, f := range []*file{luFixtures(), conditionFixtures(), choleskyFixtures(), qrFixtures(), spectrumFixtures(), sylvesterFixtures(), symmetricFixtures(), svdFixtures(), rankFixtures(), pencilFixtures(), controlFixtures()} {
 		if err := f.write(); err != nil {
 			log.Fatal(err)
 		}

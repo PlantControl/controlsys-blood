@@ -1,0 +1,39 @@
+namespace dlapack
+
+priv fn random_complex(len: u64, seed: u64) -> Vec<dblas.Complex> {
+    let v = random(2 * len, seed)
+    [dblas.Complex { re: v[2 * i], im: v[2 * i + 1] } for i in 0..len]
+}
+
+test "zgetrf and zgetrs solve for every form of the matrix" {
+    for n in [1u64, 2, 7, 20] {
+        let (lda, ldx) = (n + 1, 3u64)
+        let a = random_complex(n * lda, n)
+        if n > 1 { a[0] = dblas.Complex.zero() }
+        let x = random_complex(n * ldx, n + 1)
+        let lu = a.clone()
+        let ipiv = Vec.filled(n, 0u64)
+        assert zgetrf(n, n, mut lu, lda, mut ipiv)
+        for form in [dblas.Form.NoTrans, dblas.Form.Trans, dblas.Form.ConjTrans] {
+            let b = Vec.filled(n * ldx, dblas.Complex.zero())
+            dblas.zgemm(form, .NoTrans, n, 2, n, .one(), a, lda, x, ldx, .zero(), mut b, ldx)
+            zgetrs(form, n, 2, lu, lda, ipiv, mut b, ldx)
+            for i in 0..n { for j in 0..2 { assert b[i * ldx + j].sub(x[i * ldx + j]).abs1() <= 1e-11 } }
+            assert b[2] == dblas.Complex.zero()
+        }
+    }
+}
+
+test "zgetrf reports an exactly singular matrix and factors rectangular ones" {
+    let i = dblas.Complex { re: 0.0, im: 1.0 }
+    let one = dblas.Complex.one()
+    let flat = [one, i, i, one.neg()]
+    let ipiv = Vec.filled(2, 0u64)
+    assert !zgetrf(2, 2, mut flat, 2, mut ipiv)
+    // The larger pivot, 2i, comes from the second row.
+    let tall = [one, i.scale(2.0), i]
+    let p = Vec.filled(1, 0u64)
+    assert zgetrf(3, 1, mut tall, 1, mut p)
+    assert p[0] == 1
+    assert tall[1] == dblas.Complex { re: 0.0, im: -0.5 }
+}
