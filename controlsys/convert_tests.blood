@@ -1,0 +1,89 @@
+namespace controlsys
+
+/// `A`, `B`, `C` and `D` in turn.
+priv fn all_of(s: System) -> Matrix {
+    let data = s.a.data.clone()
+    for m in [s.b.clone(), s.c.clone(), s.d.clone()] { for v in m.data { data.push(v) } }
+    Matrix { rows: data.len(), cols: 1, data }
+}
+
+priv fn ways() -> [System.Discretization; 4] { [.ZeroOrderHold, .FirstOrderHold, .Tustin, .TustinAt { frequency: 2.0 }] }
+
+test "conversions match Go controlsys, and d2c undoes c2d" {
+    for t in converted_fixtures() {
+        let s = System.of(matrix(4, 4, t.a), matrix(4, 2, t.b), matrix(2, 4, t.c), matrix(2, 2, t.d), 0.0)?
+        assert off(all_of(s.c2d(t.dt, .FirstOrderHold)?), t.ramp) <= 1e-13
+        assert off(all_of(s.c2d(t.dt, .Impulse)?), t.impulse) <= 1e-13
+        assert off(all_of(s.c2d(t.dt, .TustinAt { frequency: 2.0 })?), t.warped) <= 1e-13
+        assert off(s.c2d_states(t.dt, .FirstOrderHold)?, t.ramp_states) <= 1e-13
+        assert off(s.c2d_states(t.dt, .TustinAt { frequency: 2.0 })?, t.warped_states) <= 1e-13
+        assert off(all_of(s.c2d(t.dt, .ZeroOrderHold)?.d2d(t.dt * 0.7, .ZeroOrderHold)?), t.resampled) <= 1e-12
+        for way in ways() { assert off(all_of(s.c2d(t.dt, way)?.d2c(way)?), all_of(s).data) <= 1e-12 }
+    }
+}
+
+test "a triangle hold is exact for a ramp, from the shifted states" {
+    // y' = -y + u with u = t and y(0) = 3: y = t - 1 + 4 exp(-t).
+    let s = scalar(-1.0, 1.0, 1.0, 0.5, 0.0)?
+    let z = s.c2d(0.25, .FirstOrderHold)?
+    let start = s.c2d_states(0.25, .FirstOrderHold)?.mul(matrix(2, 1, [3.0, 0.0]))
+    let ramp = Matrix { rows: 9, cols: 1, data: [k.to_f64() * 0.25 for k in 0u64..9] }
+    let y = z.simulate(ramp, 0.25, start.data)?
+    for k in 0..9 {
+        let at = k.to_f64() * 0.25
+        assert (y.at(k, 0) - (at - 1.0 + 4.0 * std.f64.exp(-at) + 0.5 * at)).abs() <= 1e-14
+    }
+    // A step at time 0 enters the shifted states at once.
+    let shifted = s.c2d_states(0.25, .FirstOrderHold)?
+    let held = z.simulate(Matrix { rows: 5, cols: 1, data: Vec.filled(5, 1.0f64) }, 0.25, [shifted.at(0, 1)])?
+    assert (held.at(4, 0) - (1.0 - std.f64.exp(-1.0) + 0.5)).abs() <= 1e-15
+}
+
+test "the bilinear map is exact at its own frequency and the impulse response at the samples" {
+    let s = System.of(matrix(2, 2, [0.0, 1.0, -9.0, -0.3]), matrix(2, 1, [0.0, 1.0]), matrix(1, 2, [2.0, 1.0]), Matrix.zeros(1, 1), 0.0)?
+    assert differ(s.c2d(0.4, .TustinAt { frequency: 3.0 })?, s, [3.0])? <= 1e-13
+    assert differ(s.c2d(0.4, .Tustin)?, s, [3.0])? > 1e-2
+    assert (try { let _ = s.c2d(0.4, .TustinAt { frequency: 7.9 })?; false } catch { e => e == Error.InvalidFrequency })
+    let (c, z) = (s.impulse(.Every { dt: 0.4, count: 20 })?, s.c2d(0.4, .Impulse)?.impulse(.Every { dt: 0.4, count: 20 })?)
+    for k in 0..20 { assert (z.at(k, 0, 0) - 0.4 * c.at(k, 0, 0)).abs() <= 1e-14 }
+}
+
+test "delays and names survive the way back" {
+    let s = known("p", 1.0)?
+    s.set_input_delay([0.2, 0.0])?
+    s.set_path_delay(matrix(2, 2, [0.1, 0.0, 0.0, 0.3]))?
+    let back = s.c2d(0.1, .ZeroOrderHold)?.d2c(.ZeroOrderHold)?
+    assert back.input_names() == s.input_names() && back.state_names() == s.state_names()
+    assert off(back.path_delay(), s.path_delay().data) <= 1e-15 && (back.input_delay()[0] - 0.2).abs() <= 1e-16
+    assert differ(back, s, [0.0, 1.0, 10.0])? <= 1e-13
+}
+
+test "conversions with no way back are refused" {
+    for pole in [-0.5f64, 0.0] {
+        let z = scalar(pole, 1.0, 1.0, 0.0, 0.1)?
+        assert (try { let _ = z.d2c(.ZeroOrderHold)?; false } catch { e => e == Error.NoLogarithm })
+        assert (try { let _ = z.d2c(.FirstOrderHold)?; false } catch { e => e == Error.NoLogarithm })
+        assert z.d2c(.Tustin)?.states() == 1
+    }
+    assert (try { let _ = scalar(-1.0, 1.0, 1.0, 0.0, 0.1)?.d2c(.Tustin)?; false } catch { e => e == Error.Singular })
+    assert (try { let _ = scalar(0.5, 1.0, 1.0, 0.0, 0.1)?.d2c(.Impulse)?; false } catch { e => e == Error.NotInvertible })
+    assert (try { let _ = scalar(-0.5, 1.0, 1.0, 0.0, 0.0)?.d2c(.Tustin)?; false } catch { e => e == Error.WrongDomain })
+    // Two integrators, exactly.
+    let two = System.of(matrix(2, 2, [1.0, 0.1, 0.0, 1.0]), matrix(2, 1, [0.005, 0.1]), matrix(1, 2, [1.0, 0.0]), Matrix.zeros(1, 1), 0.1)?
+    for way in [System.Discretization.ZeroOrderHold, .Tustin] { assert two.d2c(way)?.poles()?.len() == 2 }
+    assert off(two.d2c(.ZeroOrderHold)?.a, [0.0, 1.0, 0.0, 0.0]) <= 1e-15 && off(two.d2c(.ZeroOrderHold)?.b, [0.0, 1.0]) <= 1e-15
+}
+
+test "the logarithm undoes the exponential" {
+    for size in [1e-6f64, 0.1, 1.0, 3.0] {
+        let a = matrix(3, 3, [-1.0, 2.0, 0.3, -1.5, -0.7, 0.9, 0.2, 0.4, -2.0]).scale(size / 3.0)
+        assert off(logm(expm(a)?)?, a.data) <= 2e-14 * std.num.max(size, 1.0)
+    }
+    // A pole far slower than the sample time, beside a fast one.
+    let slow = logm(expm(matrix(2, 2, [-1e-9, 1.0, 0.0, -20.0]))?)?
+    assert (slow.at(0, 0) + 1e-9).abs() <= 1e-15 && (slow.at(1, 1) + 20.0).abs() <= 1e-13
+    let turn = logm(matrix(2, 2, [std.f64.cos(3.1), std.f64.sin(3.1), -std.f64.sin(3.1), std.f64.cos(3.1)]))?
+    assert off(turn, [0.0, 3.1, -3.1, 0.0]) <= 1e-14
+    assert (logm(matrix(1, 1, [1e-300]))?.at(0, 0) - std.f64.ln(1e-300)).abs() <= 1e-12 && logm(Matrix.zeros(0, 0))?.rows == 0
+    assert (try { let _ = logm(matrix(2, 2, [-1.0, 0.0, 0.0, -1.0]))?; false } catch { e => e == Error.NoLogarithm })
+}

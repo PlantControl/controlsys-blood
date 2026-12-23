@@ -1,0 +1,93 @@
+/// The matrix logarithm.
+namespace controlsys
+
+/// How near the identity the series below serves, in the 1-norm, and how many of its terms that takes.
+priv const NEAR_IDENTITY: f64 = 0.25
+priv const LOG_TERMS: u64 = 10
+/// Square roots that bring any matrix of finite numbers that near.
+priv const MOST_ROOTS: u64 = 200
+
+/// The principal logarithm of `a`: the one whose eigenvalues have imaginary parts within pi. Fails with
+/// `NoLogarithm` if an eigenvalue is zero or negative. Square roots of the Schur form until it is near the
+/// identity, then a series.
+pub fn logm(a: Matrix) -> Matrix fails { Error } {
+    if a.rows != a.cols { fail .DimensionMismatch }
+    if !a.is_finite() { fail .NotFinite }
+    let n = a.rows
+    let (t, z, wr, wi) = (a.clone(), Matrix.zeros(n, n), Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64))
+    let r = dlapack.dgees(.Compute, n, mut t.data, ld(a), mut wr, mut wi, mut z.data, ld(a), { (_x: f64, _y: f64) -> bool => false })
+    if r.outcome != .Done { fail .NotConverged }
+    for i in 0..n { if wi[i] == 0.0 && wr[i] <= 0.0 { fail .NoLogarithm } }
+    let one = Matrix.identity(n)
+    let (x, roots, factor) = (t.clone(), 0u64, 2.0f64)
+    while !(norm1(x.add(-1.0, one)) <= NEAR_IDENTITY) {
+        if roots == MOST_ROOTS || !x.is_finite() { fail .NotConverged }
+        x = schur_root(x)
+        roots += 1
+        factor *= 2.0
+    }
+    // log x = 2 (y + y^3 / 3 + y^5 / 5 + ...) with y = (x - I) / (x + I).
+    let .Some(y) = solve(x.add(1.0, one), x.add(-1.0, one)) else { fail .NotConverged }
+    let (square, sum) = (y.mul(y), one.scale(1.0 / (2 * LOG_TERMS + 1).to_f64()))
+    for k in 0..LOG_TERMS { sum = square.mul(sum).add(1.0 / (2 * (LOG_TERMS - k) - 1).to_f64(), one) }
+    let log = y.mul(sum).scale(factor)
+    // The roots cost digits of eigenvalues near 1. Those are known from the start.
+    let i: u64 = 0
+    while i < n {
+        if i + 1 < n && t.at(i + 1, i) != 0.0 {
+            let (re, im) = (t.at(i, i), wi[i].abs())
+            let angle = std.f64.atan2(im, re)
+            let middle = log_size(re, im)
+            log.data[i * n + i] = middle
+            log.data[(i + 1) * n + i + 1] = middle
+            log.data[i * n + i + 1] = t.at(i, i + 1) * angle / im
+            log.data[(i + 1) * n + i] = t.at(i + 1, i) * angle / im
+            i += 2
+        } else {
+            log.data[i * n + i] = std.f64.ln(t.at(i, i))
+            i += 1
+        }
+    }
+    let out = z.mul(log).mul(z.transpose())
+    if !out.is_finite() { fail .Overflow }
+    out
+}
+
+/// The logarithm of the absolute value, without losing digits when it is near 1.
+priv fn log_size(re: f64, im: f64) -> f64 {
+    let size = std.f64.hypot(re, im)
+    if size < 0.5 || size > 2.0 { return std.f64.ln(size) }
+    let over = (re.abs() - 1.0) * (re.abs() + 1.0) + im * im
+    let sum = 1.0 + over
+    // The rounding error of the sum cancels in the quotient.
+    if sum == 1.0 { 0.5 * over } else { 0.5 * std.f64.ln(sum) * (over / (sum - 1.0)) }
+}
+
+/// The square root in Schur form of a matrix in Schur form without zero or negative eigenvalues, one
+/// column of blocks at a time.
+priv fn schur_root(t: Matrix) -> Matrix {
+    let n = t.rows
+    let u = Matrix.zeros(n, n)
+    let j: u64 = 0
+    while j < n {
+        let wide: u64 = if j + 1 < n && t.at(j + 1, j) != 0.0 { 2 } else { 1 }
+        if wide == 1 { u.data[j * n + j] = t.at(j, j).sqrt() } else {
+            let (re, above, below) = (t.at(j, j), t.at(j, j + 1), t.at(j + 1, j))
+            let im = above.abs().sqrt() * below.abs().sqrt()
+            let size = std.f64.hypot(re, im)
+            let root = if re > 0.0 { ((size + re) / 2.0).sqrt() } else { im / (2.0 * (size - re)).sqrt() }
+            u.data[j * n + j] = root
+            u.data[(j + 1) * n + j + 1] = root
+            u.data[j * n + j + 1] = above / (2.0 * root)
+            u.data[(j + 1) * n + j] = below / (2.0 * root)
+        }
+        if j > 0 {
+            let (done, corner, right) = (part(u, 0, 0, j, j), part(u, j, j, wide, wide), part(t, 0, j, j, wide))
+            // Eigenvalues of both have positive real parts, so nothing here is singular.
+            let (scale, _) = dlapack.dtrsyl(.NoTrans, .NoTrans, 1.0, j, wide, done.data, j, corner.data, wide, mut right.data, wide)
+            put(mut u, 0, j, right.scale(1.0 / scale))
+        }
+        j += wide
+    }
+    u
+}

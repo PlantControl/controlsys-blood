@@ -1,12 +1,18 @@
-/// The matrix exponential and conversion to discrete time.
+/// The matrix exponential, and conversion between continuous and discrete time.
 namespace controlsys
 
 @derive(Copy, Eq)
 pub enum System.Discretization {
     /// Exact for inputs held constant between samples.
     ZeroOrderHold,
+    /// Exact for inputs that run straight from sample to sample. The states are shifted; see `c2d_states`.
+    FirstOrderHold,
+    /// Keeps the impulse response at the samples, times `dt`. The impulse that `D` passes on is left out.
+    Impulse,
     /// The bilinear map `s = 2 / dt * (z - 1) / (z + 1)`.
     Tustin,
+    /// The bilinear map scaled to be exact at `frequency`, in rad/s.
+    TustinAt { frequency: f64 },
 }
 
 priv const PADE: [Vec<f64>; 5] = [
@@ -55,40 +61,81 @@ pub fn expm(a: Matrix) -> Matrix fails { Error } {
 /// Converts a continuous model to sample time `dt`. Delays must be whole numbers of samples; Go
 /// controlsys also converts others, rounding them for `.Tustin`, and models with internal delays, which are refused here.
 pub fn System.c2d(s: System, dt: f64, method: System.Discretization) -> System fails { Error } {
-    if !s.is_continuous() { fail .WrongDomain }
-    if !dt.is_finite() || dt <= 0.0 { fail .InvalidSampleTime }
-    if s.has_internal_delay() { fail .DelayUnsupported }
+    check_continuous(s, dt)?
     let delays = sampled_delays(s, dt)?
     let z = match method {
         .ZeroOrderHold => hold(s, dt)?,
-        .Tustin => tustin(s, dt)?,
+        .FirstOrderHold => ramp_hold(s, dt)?,
+        .Impulse => {
+            let a = expm(scaled_time(s.a, dt)?)?
+            computed(a.clone(), a.mul(s.b).scale(dt), s.c.clone(), s.c.mul(s.b).scale(dt), dt)?
+        },
+        .Tustin => tustin(s, dt, tustin_rate(dt, 0.0)?)?,
+        .TustinAt { frequency } => tustin(s, dt, tustin_rate(dt, frequency)?)?,
     }
     z.names = s.names.clone()
     delayed(move z, move delays)
 }
 
-/// Reads the discrete `A` and `B` from the exponential of `dt * [A B; 0 0]`.
-priv fn hold(s: System, dt: f64) -> System fails { Error } {
-    let (n, m) = (s.states(), s.inputs())
-    let reach = std.num.max(norm1(s.a) * dt, 1.0)
-    let size = norm1(s.b)
+priv fn check_continuous(s: System, dt: f64) fails { Error } {
+    if !s.is_continuous() { fail .WrongDomain }
+    if !dt.is_finite() || dt <= 0.0 { fail .InvalidSampleTime }
+    if s.has_internal_delay() { fail .DelayUnsupported }
+}
+
+priv fn scaled_time(a: Matrix, dt: f64) -> Matrix fails { Error } {
+    let out = a.scale(dt)
+    if !out.is_finite() { fail .Overflow }
+    out
+}
+
+/// What an input held constant for `dt` does to the states, and one that rises from 0 to 1 over it.
+priv struct Integrals { a: Matrix, constant: Matrix, rising: Matrix }
+
+/// Reads them from the exponential of `[A B 0; 0 0 I/dt; 0 0 0] * dt`. `rising` is empty unless `ramps`.
+priv fn integrals(a: Matrix, b: Matrix, dt: f64, ramps: bool) -> Integrals fails { Error } {
+    let (n, m) = (a.rows, b.cols)
+    let reach = std.num.max(norm1(a) * dt, 1.0)
+    let size = norm1(b)
     if !(reach.is_finite() && size.is_finite()) { fail .Overflow }
     // The result is linear in B. Shrinking a large B avoids squarings that would cost A accuracy.
     let shrink: f64 = 1.0
     while size * shrink * dt > reach { shrink *= 0.5 }
-    let e = expm(blocks(s.a.scale(dt), s.b.scale(shrink).scale(dt), Matrix.zeros(m, n), Matrix.zeros(m, m)))?
-    let (a, b) = (Matrix.zeros(n, n), Matrix.zeros(n, m))
-    for i in 0..n {
-        for j in 0..n { a.data[i * n + j] = e.at(i, j) }
-        for j in 0..m { b.data[i * m + j] = e.at(i, n + j) / shrink }
+    let extra = if ramps { 2 * m } else { m }
+    let all = Matrix.zeros(n + extra, n + extra)
+    put(mut all, 0, 0, a.scale(dt))
+    put(mut all, 0, n, b.scale(shrink).scale(dt))
+    if ramps { put(mut all, n, n + m, Matrix.identity(m)) }
+    let e = expm(all)?
+    Integrals {
+        a: part(e, 0, 0, n, n), constant: part(e, 0, n, n, m).scale(1.0 / shrink),
+        rising: if ramps { part(e, 0, n + m, n, m).scale(1.0 / shrink) } else { Matrix.zeros(n, 0) },
     }
-    computed(move a, move b, s.c.clone(), s.d.clone(), dt)?
 }
 
-/// Splits the scaling between B and C as Go controlsys does. Fails with `Singular` for a pole at `2 / dt`.
-priv fn tustin(s: System, dt: f64) -> System fails { Error } {
-    let beta = 2.0 / dt
-    if !(2.0 * beta).is_finite() { fail .Overflow }
+priv fn hold(s: System, dt: f64) -> System fails { Error } {
+    let v = integrals(s.a, s.b, dt, false)?
+    computed(v.a.clone(), v.constant.clone(), s.c.clone(), s.d.clone(), dt)?
+}
+
+/// Its states are those of `s` less `rising * u`, so that the next input is not needed to move on.
+priv fn ramp_hold(s: System, dt: f64) -> System fails { Error } {
+    let v = integrals(s.a, s.b, dt, true)?
+    let b = v.constant.add(1.0, v.a.mul(v.rising)).add(-1.0, v.rising)
+    computed(v.a.clone(), move b, s.c.clone(), s.d.add(1.0, s.c.mul(v.rising)), dt)?
+}
+
+/// What takes the place of `2 / dt` in the bilinear map to make it exact at `frequency`.
+priv fn tustin_rate(dt: f64, frequency: f64) -> f64 fails { Error } {
+    let angle = frequency * dt / 2.0
+    if !(frequency >= 0.0 && angle < std.f64.PI / 2.0) { fail .InvalidFrequency }
+    let rate = if angle == 0.0 { 2.0 / dt } else { frequency / angle.tan() }
+    if !(2.0 * rate).is_finite() || rate <= 0.0 { fail .Overflow }
+    rate
+}
+
+/// Splits the scaling between B and C as Go controlsys does. Fails with `Singular` for a pole at `beta`.
+priv fn tustin(s: System, dt: f64, beta: f64) -> System fails { Error } {
     let n = s.states()
     let .Some(inverse) = solve(s.a.add(-beta, Matrix.identity(n)), Matrix.identity(n)) else { fail .Singular }
     let wb = inverse.mul(s.b)
@@ -96,4 +143,94 @@ priv fn tustin(s: System, dt: f64) -> System fails { Error } {
         Matrix.identity(n).add(2.0 * beta, inverse).scale(-1.0), wb.scale(-2.0),
         s.c.mul(inverse).scale(-beta), s.d.add(-1.0, s.c.mul(wb)), dt,
     )?
+}
+
+/// Converts a discrete model to the continuous one that `c2d` takes back to it by the same method. Fails with
+/// `NoLogarithm` if a hold leaves a pole at zero or on the negative real axis, where Go controlsys adds
+/// states; with `Singular` if a bilinear map leaves one at -1; and with `NotInvertible` for `.Impulse`.
+/// Delays of whole samples become times. Internal delays are refused, which Go controlsys converts.
+pub fn System.d2c(s: System, method: System.Discretization) -> System fails { Error } {
+    if s.is_continuous() { fail .WrongDomain }
+    if s.has_internal_delay() { fail .DelayUnsupported }
+    let c = match method {
+        .ZeroOrderHold => unhold(s)?,
+        .FirstOrderHold => unramp(s)?,
+        .Impulse => fail .NotInvertible,
+        .Tustin => untustin(s, tustin_rate(s.dt, 0.0)?)?,
+        .TustinAt { frequency } => untustin(s, tustin_rate(s.dt, frequency)?)?,
+    }
+    let back = c.c2d(s.dt, method)?
+    let estimate = std.num.max(apart(back.a, s.a), apart(back.b, s.b))
+    if !(estimate <= ACCURACY) { fail .Inaccurate { estimate } }
+    c.names = s.names.clone()
+    let delays = Delays { input: [v * s.dt for v in s.delays.input], output: [v * s.dt for v in s.delays.output], path: s.delays.path.scale(s.dt) }
+    if !finite(delays.input) || !finite(delays.output) || !delays.path.is_finite() { fail .Overflow }
+    delayed(move c, move delays)
+}
+
+/// The difference relative to `b`.
+priv fn apart(a: Matrix, b: Matrix) -> f64 {
+    let size = norm1(b)
+    let gap = norm1(a.add(-1.0, b))
+    if gap == 0.0 { 0.0 } else { gap / size }
+}
+
+/// From the logarithm of `[A B; 0 I]`, whose top right block is linear in `B`.
+priv fn unhold(s: System) -> System fails { Error } {
+    let (n, m) = (s.states(), s.inputs())
+    let size = norm1(s.b)
+    if size == 0.0 { return computed(logm(s.a)?.scale(1.0 / s.dt), s.b.clone(), s.c.clone(), s.d.clone(), 0.0)? }
+    let (scale, rate) = (1.0 / size, 1.0 / s.dt)
+    if !scale.is_finite() || !size.is_finite() { fail .Overflow }
+    let log = logm(blocks(s.a, s.b.scale(scale), Matrix.zeros(m, n), Matrix.identity(m)))?
+    computed(part(log, 0, 0, n, n).scale(rate), part(log, 0, n, n, m).scale(rate).scale(1.0 / scale), s.c.clone(), s.d.clone(), 0.0)?
+}
+
+priv fn unramp(s: System) -> System fails { Error } {
+    let n = s.states()
+    let a = logm(s.a)?.scale(1.0 / s.dt)
+    if !a.is_finite() { fail .Overflow }
+    let v = integrals(a, Matrix.identity(n), s.dt, true)?
+    let .Some(b) = solve(v.constant.add(1.0, v.a.mul(v.rising)).add(-1.0, v.rising), s.b) else { fail .Singular }
+    let through = s.c.mul(v.rising.mul(b))
+    computed(move a, move b, s.c.clone(), s.d.add(-1.0, through), 0.0)?
+}
+
+priv fn untustin(s: System, beta: f64) -> System fails { Error } {
+    let one = Matrix.identity(s.states())
+    let shifted = s.a.add(1.0, one)
+    let .Some(inverse) = solve(shifted, one) else { fail .Singular }
+    let .Some(a) = solve(shifted, s.a.add(-1.0, one)) else { fail .Singular }
+    let wb = inverse.mul(s.b)
+    computed(a.scale(beta), wb.scale(beta), s.c.mul(inverse).scale(2.0), s.d.add(-1.0, s.c.mul(wb)), 0.0)?
+}
+
+/// The matrix that takes the states and inputs `[x; u]` of a continuous model at time 0 to the states of
+/// `c2d` with the same `dt` and `method`. Only `FirstOrderHold` and the bilinear maps shift the states. Go
+/// controlsys `C2DMap`.
+pub fn System.c2d_states(s: System, dt: f64, method: System.Discretization) -> Matrix fails { Error } {
+    check_continuous(s, dt)?
+    let one = Matrix.identity(s.states())
+    let map = match method {
+        .ZeroOrderHold => beside(one, s.b.scale(0.0)),
+        .Impulse => beside(one, s.b.scale(0.0)),
+        .FirstOrderHold => beside(one, integrals(s.a, s.b, dt, true)?.rising.scale(-1.0)),
+        .Tustin => bilinear_states(s, tustin_rate(dt, 0.0)?),
+        .TustinAt { frequency } => bilinear_states(s, tustin_rate(dt, frequency)?),
+    }
+    if !map.is_finite() { fail .Overflow }
+    map
+}
+
+priv fn bilinear_states(s: System, beta: f64) -> Matrix {
+    beside(Matrix.identity(s.states()).add(-1.0 / beta, s.a), s.b.scale(-1.0 / beta))
+}
+
+/// Converts a discrete model to sample time `dt`, by way of a continuous one. Fails as `d2c` does, and delays
+/// must come to whole samples again.
+pub fn System.d2d(s: System, dt: f64, method: System.Discretization) -> System fails { Error } {
+    if s.is_continuous() { fail .WrongDomain }
+    if !dt.is_finite() || dt <= 0.0 { fail .InvalidSampleTime }
+    if dt == s.dt { return s.clone() }
+    s.d2c(method)?.c2d(dt, method)?
 }

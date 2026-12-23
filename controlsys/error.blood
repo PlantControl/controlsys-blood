@@ -37,6 +37,13 @@ pub enum Error {
     /// A matrix that must be inverted, or an equation that must be solved, is singular to working
     /// precision.
     Singular,
+    /// A matrix without a principal logarithm, because an eigenvalue is zero or negative. For a discrete model
+    /// that is a pole no continuous model of the same order has.
+    NoLogarithm,
+    /// A conversion that loses what it would take to undo it.
+    NotInvertible,
+    /// A frequency that is negative, NaN or infinite, or beyond what the sample time allows.
+    InvalidFrequency,
     /// A model that must be stable is not.
     Unstable,
     NegativeDelay,
