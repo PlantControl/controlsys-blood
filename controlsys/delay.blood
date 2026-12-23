@@ -1,0 +1,120 @@
+/// Time delays at the inputs, the outputs and between them.
+namespace controlsys
+
+/// How near a delay must be to a whole number of samples, beyond the rounding of the division.
+priv const SAMPLE_ROUNDING: f64 = 1e-9
+
+/// The delay from input `j` to output `i` is `input[j] + path(i, j) + output[i]`. In seconds for a
+/// continuous model, and in whole samples for a discrete one.
+@derive(std.Eq, std.Show)
+priv struct Delays { input: Vec<f64>, output: Vec<f64>, path: Matrix }
+
+priv fn no_delays(outputs: u64, inputs: u64) -> Delays {
+    Delays { input: Vec.filled(inputs, 0.0f64), output: Vec.filled(outputs, 0.0f64), path: Matrix.zeros(outputs, inputs) }
+}
+
+priv fn delayed(move s: System, move delays: Delays) -> System {
+    s.delays = delays
+    s
+}
+
+priv fn check_delays(s: System, delays: [f64], count: u64) fails { Error } {
+    if delays.len() != count { fail .DimensionMismatch }
+    for v in delays {
+        if !v.is_finite() { fail .NotFinite }
+        if v < 0.0 { fail .NegativeDelay }
+        if !s.is_continuous() && v != v.round() { fail .FractionalDelay }
+    }
+}
+
+/// Delays each input by its own time. Replaces the input delays set before.
+pub fn System.set_input_delay(mut s: System, delays: [f64]) fails { Error } {
+    check_delays(s, delays, s.inputs())?
+    s.delays.input = [v for v in delays]
+}
+
+/// Delays each output by its own time. Replaces the output delays set before.
+pub fn System.set_output_delay(mut s: System, delays: [f64]) fails { Error } {
+    check_delays(s, delays, s.outputs())?
+    s.delays.output = [v for v in delays]
+}
+
+/// Delays the path from input `j` to output `i` by `delays(i, j)`, on top of the input's and output's
+/// own delays. Replaces the path delays set before.
+pub fn System.set_path_delay(mut s: System, delays: Matrix) fails { Error } {
+    if delays.rows != s.outputs() || delays.cols != s.inputs() { fail .DimensionMismatch }
+    check_delays(s, delays.data, delays.data.len())?
+    s.delays.path = delays.clone()
+}
+
+pub fn System.input_delay(s: System) -> Vec<f64> { s.delays.input.clone() }
+pub fn System.output_delay(s: System) -> Vec<f64> { s.delays.output.clone() }
+pub fn System.path_delay(s: System) -> Matrix { s.delays.path.clone() }
+
+pub fn System.has_delay(s: System) -> bool {
+    for v in s.delays.input { if v != 0.0 { return true } }
+    for v in s.delays.output { if v != 0.0 { return true } }
+    for v in s.delays.path.data { if v != 0.0 { return true } }
+    false
+}
+
+/// The whole delay from each input to each output.
+pub fn System.total_delay(s: System) -> Matrix fails { Error } {
+    let total = s.delays.path.clone()
+    for i in 0..total.rows { for j in 0..total.cols { total.data[i * total.cols + j] += s.delays.input[j] + s.delays.output[i] } }
+    if !total.is_finite() { fail .Overflow }
+    total
+}
+
+/// Whether two delays agree up to the rounding of the sums they came from.
+priv fn same_delay(a: f64, b: f64) -> bool { (a - b).abs() <= 8.0 * EPS * std.num.max(a, b) }
+
+/// The delays of `second * first`. They factor out of the product only if every path from an input to
+/// an output, through any signal between the models, takes the same time.
+priv fn series_delays(first: System, second: System) -> Delays fails { Error } {
+    let path = Matrix.zeros(second.outputs(), first.inputs())
+    for i in 0..path.rows {
+        for j in 0..path.cols {
+            for k in 0..first.outputs() {
+                let t = first.delays.path.at(k, j) + (first.delays.output[k] + second.delays.input[k]) + second.delays.path.at(i, k)
+                if !t.is_finite() { fail .Overflow }
+                if k == 0 { path.data[i * path.cols + j] = t }
+                if !same_delay(t, path.at(i, j)) { fail .NeedsInternalDelay }
+            }
+        }
+    }
+    Delays { input: first.input_delay(), output: second.output_delay(), path }
+}
+
+/// The delays of `s + t`, which must take the same time from each input to each output. What both have
+/// in common at the inputs and outputs stays there.
+priv fn parallel_delays(s: System, t: System) -> Delays fails { Error } {
+    let (a, b) = (s.total_delay()?, t.total_delay()?)
+    for i in 0..a.data.len() { if !same_delay(a.data[i], b.data[i]) { fail .NeedsInternalDelay } }
+    let input = [std.num.min(s.delays.input[j], t.delays.input[j]) for j in 0..s.inputs()]
+    let output = [std.num.min(s.delays.output[i], t.delays.output[i]) for i in 0..s.outputs()]
+    let path = s.delays.path.clone()
+    for i in 0..path.rows {
+        for j in 0..path.cols {
+            path.data[i * path.cols + j] += (s.delays.input[j] - input[j]) + (s.delays.output[i] - output[i])
+        }
+    }
+    Delays { input, output, path }
+}
+
+/// Delays in samples of length `dt`, which must be whole.
+priv fn sampled_delays(s: System, dt: f64) -> Delays fails { Error } {
+    let out = s.delays.clone()
+    for v in mut out.input { v = whole_samples(v, dt)? }
+    for v in mut out.output { v = whole_samples(v, dt)? }
+    for v in mut out.path.data { v = whole_samples(v, dt)? }
+    out
+}
+
+priv fn whole_samples(delay: f64, dt: f64) -> f64 fails { Error } {
+    let samples = delay / dt
+    if !samples.is_finite() { fail .Overflow }
+    let whole = samples.round()
+    if (samples - whole).abs() > SAMPLE_ROUNDING + 4.0 * EPS * whole { fail .FractionalDelay }
+    whole
+}

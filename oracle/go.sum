@@ -4,3 +4,5 @@ plantcontrol.org/v1/gonum v0.20.27 h1:Mbvd2/SUn4DKuQ0z/VOEl2jN3pla6BD8v7A2cFtKz6
 plantcontrol.org/v1/gonum v0.20.27/go.mod h1:o0pkKLcGQJB+qOCNpnz91g1WmRN0rbJfpuewX5BpJmE=
 plantcontrol.org/v2/controlsys/v2 v2.5.1 h1:ap/ezo+kHds6EgKl5Kwx0PHMjI6GACWhI/RyYatIC5k=
 plantcontrol.org/v2/controlsys/v2 v2.5.1/go.mod h1:CquQ27gpXVnf0/ZWffs0UMF9msf+FUXV8Q0J15lrbMI=
+plantcontrol.org/v2/controlsys/v2 v2.5.2-0.20261217001211-c4414ef12d57 h1:bTwreNrzxkaym0Qs5c8E1HTVCRtdiASUAXk/hMZah6A=
+plantcontrol.org/v2/controlsys/v2 v2.5.2-0.20261217001211-c4414ef12d57/go.mod h1:O3hEso5fscyCiBSFwUfzGgY93bC0t8u0CPG0bziYRHY=

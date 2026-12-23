@@ -1,0 +1,104 @@
+namespace controlsys
+
+priv fn delay_model(n: u64, seed: f64, input: [f64], output: [f64], path: [f64]) -> System fails { Error } {
+    let (b, c) = ([1.0 + i.to_f64() for i in 0..n], [seed for _ in 0..n])
+    let d = [seed + i.to_f64() for i in 0..n * n]
+    let s = System.of(matrix(1, 1, [-1.0]), matrix(1, n, b), matrix(n, 1, c), matrix(n, n, d), 0.0)?
+    s.set_input_delay(input)?
+    s.set_output_delay(output)?
+    s.set_path_delay(matrix(n, n, path))?
+    s
+}
+
+priv fn without_delays(s: System) -> System { delayed(s.clone(), no_delays(s.outputs(), s.inputs())) }
+
+test "connections and discretization keep the delays Go controlsys keeps, and refuse the rest" {
+    let (kept, refused) = (0u64, 0u64)
+    for t in delayed_fixtures() {
+        let s = delay_model(t.n, 0.5, t.input, t.output, t.path)?
+        let u = delay_model(t.n, 2.5, t.input2, t.output2, t.path2)?
+        assert s.has_delay()
+        if t.series_inside {
+            assert (try { let _ = series(s, u)?; false } catch { e => e == Error.NeedsInternalDelay })
+            refused += 1
+        } else {
+            let chained = series(s, u)?
+            assert off(chained.total_delay()?, t.series_total) <= 1e-14
+            assert without_delays(chained) == series(without_delays(s), without_delays(u))?
+            kept += 1
+        }
+        if t.parallel_inside {
+            assert (try { let _ = parallel(s, u)?; false } catch { e => e == Error.NeedsInternalDelay })
+            refused += 1
+        } else {
+            let sum = parallel(s, u)?
+            assert sum.input_delay() == t.parallel_input
+            assert sum.output_delay() == t.parallel_output
+            assert off(sum.total_delay()?, t.parallel_total) <= 1e-14
+            assert without_delays(sum) == parallel(without_delays(s), without_delays(u))?
+            kept += 1
+        }
+        for method in [System.Discretization.ZeroOrderHold, System.Discretization.Tustin] {
+            let z = s.c2d(t.dt, method)?
+            assert z.total_delay()?.data == t.samples
+            assert without_delays(z) == without_delays(s).c2d(t.dt, method)?
+        }
+    }
+    assert kept >= 5
+    assert refused >= 5
+}
+
+test "each kind of delay adds to the total of its own channels" {
+    let s = delay_model(2, 1.0, [1.0, 2.0], [10.0, 20.0], [100.0, 200.0, 300.0, 400.0])?
+    assert s.total_delay()?.data == [111.0, 212.0, 321.0, 422.0]
+    assert s.input_delay() == [1.0, 2.0]
+    assert s.output_delay() == [10.0, 20.0]
+    assert s.path_delay().at(1, 0) == 300.0
+    s.set_input_delay([0.0, 0.0])?
+    s.set_output_delay([0.0, 0.0])?
+    assert s.has_delay()
+    s.set_path_delay(Matrix.zeros(2, 2))?
+    assert !s.has_delay()
+    s.set_output_delay([0.0, 1.0])?
+    assert s.has_delay()
+    s.set_input_delay([1.7e308, 0.0])?
+    s.set_output_delay([1.7e308, 0.0])?
+    assert (try { let _ = s.total_delay()?; false } catch { e => e == Error.Overflow })
+}
+
+test "bad delays are refused and leave the model as it was" {
+    let s = delay_model(2, 1.0, [1.0, 2.0], [0.0, 0.0], [0.0, 0.0, 0.0, 0.0])?
+    let before = s.clone()
+    assert (try { s.set_input_delay([1.0])?; false } catch { e => e == Error.DimensionMismatch })
+    assert (try { s.set_output_delay([1.0, 2.0, 3.0])?; false } catch { e => e == Error.DimensionMismatch })
+    assert (try { s.set_path_delay(Matrix.zeros(1, 4))?; false } catch { e => e == Error.DimensionMismatch })
+    assert (try { s.set_input_delay([0.0, -1.0])?; false } catch { e => e == Error.NegativeDelay })
+    assert (try { s.set_output_delay([std.f64.NAN, 0.0])?; false } catch { e => e == Error.NotFinite })
+    assert (try { s.set_input_delay([std.f64.INFINITY, 0.0])?; false } catch { e => e == Error.NotFinite })
+    assert s == before
+
+    let z = s.c2d(0.5, .ZeroOrderHold)?
+    assert z.input_delay() == [2.0, 4.0]
+    assert (try { z.set_output_delay([0.5, 0.0])?; false } catch { e => e == Error.FractionalDelay })
+    z.set_output_delay([3.0, 0.0])?
+}
+
+test "delays that are not whole samples, or are in a loop, are refused" {
+    let s = delay_model(1, 1.0, [0.3], [0.0], [0.0])?
+    assert s.c2d(0.1, .ZeroOrderHold)?.input_delay() == [3.0]
+    for method in [System.Discretization.ZeroOrderHold, System.Discretization.Tustin] {
+        assert (try { let _ = s.c2d(0.2, method)?; false } catch { e => e == Error.FractionalDelay })
+    }
+    // Rounding must not hide a part of a sample in a long delay.
+    s.set_input_delay([10000000000.4])?
+    assert (try { let _ = s.c2d(1.0, .ZeroOrderHold)?; false } catch { e => e == Error.FractionalDelay })
+
+    s.set_input_delay([0.3])?
+    let plain = without_delays(s)
+    assert (try { let _ = feedback(s, plain, .Negative)?; false } catch { e => e == Error.NeedsInternalDelay })
+    assert (try { let _ = feedback(plain, s, .Negative)?; false } catch { e => e == Error.NeedsInternalDelay })
+    assert (try { let _ = s.lqr(Matrix.identity(1), Matrix.identity(1))?; false } catch { e => e == Error.DelayUnsupported })
+    assert s.gramian(.Controllability)? == plain.gramian(.Controllability)?
+    assert s.dc_gain()? == plain.dc_gain()?
+    assert s.is_stable()?
+}

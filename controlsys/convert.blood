@@ -52,14 +52,17 @@ pub fn expm(a: Matrix) -> Matrix fails { Error } {
     e
 }
 
-/// Converts a continuous model to sample time `dt`.
+/// Converts a continuous model to sample time `dt`. Delays must be whole numbers of samples; Go
+/// controlsys also converts others, rounding them for `.Tustin`.
 pub fn System.c2d(s: System, dt: f64, method: System.Discretization) -> System fails { Error } {
     if !s.is_continuous() { fail .WrongDomain }
     if !dt.is_finite() || dt <= 0.0 { fail .InvalidSampleTime }
-    match method {
+    let delays = sampled_delays(s, dt)?
+    let z = match method {
         .ZeroOrderHold => hold(s, dt)?,
         .Tustin => tustin(s, dt)?,
     }
+    delayed(move z, move delays)
 }
 
 /// Reads the discrete `A` and `B` from the exponential of `dt * [A B; 0 0]`.

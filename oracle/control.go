@@ -43,7 +43,7 @@ func eye(n int, by float64) *mat.Dense {
 // controlFixtures records what Go controlsys computes for each plant. Results it refuses are empty.
 func controlFixtures() *file {
 	f := &file{
-		path: "../controlsys/plant_fixtures_tests.blood", namespace: "controlsys", typ: "Plant", source: "controlsys v2.5.1",
+		path: "../controlsys/plant_fixtures_tests.blood", namespace: "controlsys", typ: "Plant", source: "controlsys v2.5.2-0.20261217",
 		fields: []string{
 			"name: str", "n: u64", "m: u64", "p: u64", "dt: f64", "stable: bool",
 			"a: Vec<f64>", "b: Vec<f64>", "c: Vec<f64>", "d: Vec<f64>", "re: Vec<f64>", "im: Vec<f64>", "dc: Vec<f64>",

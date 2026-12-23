@@ -132,8 +132,9 @@ priv fn stable_subspace(a: Matrix, g: Matrix, q: Matrix) -> Matrix fails { Error
 }
 
 /// Designs the state feedback `u = -gain * x` that minimizes the integral of `x^T Q x + u^T R u`
-/// for a continuous model. `Q` must be positive semidefinite, which is not checked.
+/// for a continuous model without delays. `Q` must be positive semidefinite, which is not checked.
 pub fn System.lqr(s: System, q: Matrix, r: Matrix) -> Riccati fails { Error } {
     if !s.is_continuous() { fail .WrongDomain }
+    if s.has_delay() { fail .DelayUnsupported }
     care(s.a, s.b, q, r)?
 }

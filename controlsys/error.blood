@@ -24,6 +24,13 @@ pub enum Error {
     Singular,
     /// A model that must be stable is not.
     Unstable,
+    NegativeDelay,
+    /// A delay that is not a whole number of samples.
+    FractionalDelay,
+    /// A model with delays where the operation allows none.
+    DelayUnsupported,
+    /// A connection whose exact result has delays inside it, which a model cannot hold yet.
+    NeedsInternalDelay,
     NotSymmetric,
     NotPositiveDefinite,
     /// A result beyond the range of `f64`.

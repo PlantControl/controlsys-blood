@@ -4,28 +4,34 @@ namespace controlsys
 @derive(Copy, Eq)
 pub enum Sign { Negative, Positive }
 
-/// The output of `first` drives `second`: `y = second * first * u`.
+/// The output of `first` drives `second`: `y = second * first * u`. Delays are kept, unless they differ
+/// between the signals that join the models, which fails with `NeedsInternalDelay`.
 pub fn series(first: System, second: System) -> System fails { Error } {
     if first.dt != second.dt { fail .DomainMismatch }
     if first.outputs() != second.inputs() { fail .DimensionMismatch }
-    computed(
+    let delays = series_delays(first, second)?
+    let s = computed(
         blocks(first.a, Matrix.zeros(first.states(), second.states()), second.b.mul(first.c), second.a),
         blocks(first.b, Matrix.zeros(first.states(), 0), second.b.mul(first.d), Matrix.zeros(second.states(), 0)),
         blocks(second.d.mul(first.c), second.c, Matrix.zeros(0, first.states()), Matrix.zeros(0, second.states())),
         second.d.mul(first.d), first.dt,
     )?
+    delayed(move s, move delays)
 }
 
-/// Both models share an input and their outputs add: `y = (s + t) * u`.
+/// Both models share an input and their outputs add: `y = (s + t) * u`. Delays are kept if
+/// both models have the same ones, and fail with `NeedsInternalDelay` otherwise.
 pub fn parallel(s: System, t: System) -> System fails { Error } {
     if s.dt != t.dt { fail .DomainMismatch }
     if s.inputs() != t.inputs() || s.outputs() != t.outputs() { fail .DimensionMismatch }
-    computed(
+    let delays = parallel_delays(s, t)?
+    let sum = computed(
         blocks(s.a, Matrix.zeros(s.states(), t.states()), Matrix.zeros(t.states(), s.states()), t.a),
         blocks(s.b, Matrix.zeros(s.states(), 0), t.b, Matrix.zeros(t.states(), 0)),
         blocks(s.c, t.c, Matrix.zeros(0, s.states()), Matrix.zeros(0, t.states())),
         s.d.add(1.0, t.d), s.dt,
     )?
+    delayed(move sum, move delays)
 }
 
 /// `(I - sign * a * b)^-1`. Fails when rounding in the products alone could make it singular.
@@ -41,10 +47,12 @@ priv fn loop_inverse(sign: f64, a: Matrix, b: Matrix) -> Matrix fails { Error } 
 }
 
 /// Closes `controller` around `plant`: the plant is driven by `u + sign * controller * y`. The
-/// result maps `u` to `y`, with the plant's states first.
+/// result maps `u` to `y`, with the plant's states first. Any delay would be inside the loop, so models
+/// that have one fail with `NeedsInternalDelay`.
 pub fn feedback(plant: System, controller: System, sign: Sign) -> System fails { Error } {
     if plant.dt != controller.dt { fail .DomainMismatch }
     if plant.outputs() != controller.inputs() || plant.inputs() != controller.outputs() { fail .DimensionMismatch }
+    if plant.has_delay() || controller.has_delay() { fail .NeedsInternalDelay }
     let s = if sign == .Negative { -1.0f64 } else { 1.0 }
     let at_output = loop_inverse(s, plant.d, controller.d)?
     let at_input = loop_inverse(s, controller.d, plant.d)?

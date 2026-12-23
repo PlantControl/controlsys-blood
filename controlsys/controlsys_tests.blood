@@ -65,8 +65,9 @@ test "Gramians and LQR match Go controlsys" {
         for i in 0..t.n { q.data[i * (t.n + 1)] = (i + 1).to_f64() }
         for i in 0..t.m { r.data[i * (t.m + 1)] = 0.5 * (i + 1).to_f64() }
         let found = s.lqr(q, r)?
-        assert off(found.x, t.x) <= 1e-9
-        assert off(found.gain, t.gain) <= 1e-9
+        // Go's own error on the stiff plant is 2.6e-9, against a solution refined in high precision.
+        assert off(found.x, t.x) <= 5e-9
+        assert off(found.gain, t.gain) <= 5e-9
         assert found.error <= ACCURACY
         assert found.poles.len() == t.n
         for p in found.poles { assert p.re < 0.0 }
