@@ -275,3 +275,11 @@
 {"version":1,"task_id":"ZMX5SD","kind":"created","at":"2026-12-23T14:59:12.270809Z"}
 {"version":1,"task_id":"ZMX5SD","kind":"claim","at":"2026-12-23T14:59:12.304004Z","agent":"coordinator@main"}
 {"version":1,"task_id":"ZMX5SD","kind":"done","at":"2026-12-23T15:02:20.676696Z","agent":"coordinator@main","text":"series, parallel, feedback, append, interconnect, connect for Descriptor; 356 tests pass; 4 planted bugs caught"}
+{"version":1,"task_id":"W6UBNP","kind":"created","at":"2026-12-23T15:22:33.125233Z"}
+{"version":1,"task_id":"FCQB5D","kind":"created","at":"2026-12-23T15:22:33.144653Z"}
+{"version":1,"task_id":"VJU6C3","kind":"created","at":"2026-12-23T15:22:33.163294Z"}
+{"version":1,"task_id":"XMVCWO","kind":"created","at":"2026-12-23T15:22:33.179203Z"}
+{"version":1,"task_id":"W6UBNP","kind":"done","at":"2026-12-23T15:27:53.294525Z","text":"step_info already worked with internal delays; doc corrected, exact test added; 364 tests pass"}
+{"version":1,"task_id":"FCQB5D","kind":"done","at":"2026-12-23T15:27:53.315108Z","text":"Wave.sampled, System.show_delayed_signals; 364 tests pass"}
+{"version":1,"task_id":"VJU6C3","kind":"done","at":"2026-12-23T15:27:53.332833Z","text":"assemble keeps delays of parts exact; 364 tests pass"}
+{"version":1,"task_id":"XMVCWO","kind":"done","at":"2026-12-23T15:27:53.349742Z","text":"check_settled covers internal delays; 364 tests pass"}

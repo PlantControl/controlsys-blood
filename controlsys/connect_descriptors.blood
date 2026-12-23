@@ -14,8 +14,7 @@ pub fn parallel_descriptors(s: Descriptor, t: Descriptor) -> Descriptor fails { 
 }
 
 /// `feedback` for descriptor models. Either may be improper. Where the direct paths alone would make an algebraic loop, the
-/// plant's inputs become unknowns after its states. Fails with `AlgebraicLoop` if the equations still settle nothing, which
-/// is not checked for models with delays inside: their response then fails.
+/// plant's inputs become unknowns after its states. Fails with `AlgebraicLoop` if the equations still settle nothing.
 pub fn feedback_descriptors(plant: Descriptor, controller: Descriptor, sign: Sign) -> Descriptor fails { Error } {
     let out = try { looped_back(plant, controller, sign)? } catch {
         Error.AlgebraicLoop => looped_back(without_direct(plant), controller, sign)?,
@@ -91,21 +90,38 @@ priv fn without_direct(g: Descriptor) -> Descriptor {
     Descriptor { e: diagonal(g.e, Matrix.zeros(m, m)), model }
 }
 
-/// Fails if `s E - A` is singular for every `s`, as far as a few of them show.
+/// Fails if `s E - A`, with the signals that enter delays inside as unknowns too, is singular for every `s`, as far as a
+/// few of them show.
 priv fn check_settled(g: Descriptor) fails { Error } {
-    let (n, a) = (g.states(), g.model.a.clone())
-    if n == 0 || g.has_internal_delay() { return }
-    let (es, size) = (norm1(g.e), norm1(a))
+    let v = g.model.internal.clone()
+    if g.states() + v.tau.len() == 0 { return }
+    let (es, size) = (norm1(g.e), norm1(g.model.a))
     let unit = if es > 0.0 && size > 0.0 { power(size / es) } else { 1.0 }
-    for by in [1.0f64, -1.0, 0.4, -0.4, 2.7, -2.7] {
-        let at = a.scale(-1.0).add(by * unit, g.e)
-        let one = Vec.filled(n, 1.0f64)
-        let settled = try {
-            let rows = even_rows(at)?
-            let columns = even_rows(sided(rows, at, one).transpose())?
-            solve(sided(rows, at, columns), Matrix.identity(n)) is .Some(_)
-        } catch { Error.Singular => false, e => fail e }
-        if settled { return }
-    }
+    let points: Vec<f64> = [unit, 0.4 * unit, 2.7 * unit]
+    if v.tau.is_empty() { for by in [-1.0f64, -0.4, -2.7] { points.push(by * unit) } }
+    let longest: f64 = 0.0
+    for t in v.tau { longest = std.num.max(longest, t) }
+    // Where the states are far faster than the delays, those would pass next to nothing at `unit`.
+    if longest > 0.0 { for by in [1.0f64, 0.4, 2.7] { points.push(if g.model.is_continuous() { by / longest } else { std.f64.exp(by / longest) }) } }
+    for s in points { if is_settled_at(g, v, s)? { return } }
     fail .AlgebraicLoop
+}
+
+/// Whether the equations have one solution at `s`, or `z` for a discrete model, which must be above zero if there are delays.
+priv fn is_settled_at(g: Descriptor, v: Internal, s: f64) -> bool fails { Error } {
+    let q = v.tau.len()
+    let growth = if g.model.is_continuous() || q == 0 { s } else { std.f64.ln(s) }
+    let left = [std.f64.exp(-growth * t) for t in v.tau]
+    let one = Vec.filled(q, 1.0f64)
+    let all = blocks(
+        g.model.a.scale(-1.0).add(s, g.e), sided(Vec.filled(g.states(), -1.0f64), v.b, left),
+        v.c.scale(-1.0), Matrix.identity(q).add(-1.0, sided(one, v.corner, left)),
+    )
+    if !all.is_finite() { return false }
+    let same = Vec.filled(all.rows, 1.0f64)
+    try {
+        let rows = even_rows(all)?
+        let columns = even_rows(sided(rows, all, same).transpose())?
+        solve(sided(rows, all, columns), Matrix.identity(all.rows)) is .Some(_)
+    } catch { Error.Singular => false, e => fail e }
 }
