@@ -30,8 +30,24 @@ priv fn wide_mul(a: Wide, b: Wide) -> Wide requires a.hi.cols == b.hi.rows {
         for k in 0..inner {
             let (x, small) = (a.hi.data[i * inner + k], a.lo.data[i * inner + k])
             if x == 0.0 && small == 0.0 { continue }
+            let (xs, smalls) = (std.simd.f64x4.splat(x), std.simd.f64x4.splat(small))
+            let whole = m - m % 4
+            let j: u64 = 0
+            while j < whole {
+                let y = std.simd.f64x4.load_slice(b.hi.data, k * m + j)
+                let p = xs.mul(y)
+                let lost = std.simd.f64x4.fma(xs, y, p.neg())
+                let sum = std.simd.f64x4.load_slice(out.hi.data, i * m + j)
+                let s = sum.add(p)
+                let v = s.sub(sum)
+                let e = sum.sub(s.sub(v)).add(p.sub(v))
+                let rest = lost.add(xs.mul(std.simd.f64x4.load_slice(b.lo.data, k * m + j)).add(smalls.mul(y)))
+                std.simd.f64x4.store_slice(s, mut out.hi.data, i * m + j)
+                std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(out.lo.data, i * m + j).add(e.add(rest)), mut out.lo.data, i * m + j)
+                j += 4
+            }
             let (x1, x2) = halves(x)
-            for j in 0..m {
+            for j in whole..m {
                 let y = b.hi.data[k * m + j]
                 let (y1, y2) = halves(y)
                 let p = x * y

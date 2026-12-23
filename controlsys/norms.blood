@@ -145,6 +145,7 @@ pub fn System.peak_gain(s: System) -> Peak fails { Error } {
     let near: Vec<f64> = [0.0]
     if !h.is_continuous() { near.push(std.f64.PI / h.dt) }
     for p in poles {
+        if p.im < 0.0 { continue }
         near.push(axis_frequency(h, p))
         if h.is_continuous() { near.push(p.abs()) }
     }
@@ -155,7 +156,7 @@ pub fn System.peak_gain(s: System) -> Peak fails { Error } {
         // Where the gain passes a level just above the best so far, and halfway between those points. None
         // is left out for lying off the axis: near a peak, rounding alone moves them.
         let level = best.gain * (1.0 + PEAK_TOLERANCE)
-        let at = [axis_frequency(h, z) for z in crossings(even, h.is_continuous(), level)?]
+        let at = [axis_frequency(h, z) for z in probes(even, h.is_continuous(), level)? if !is_mirrored(h, z)]
         ascend(mut at)
         for i in 1..at.len() { at.push(0.5 * (at[i - 1] + at[i])) }
         let next = highest(h, at, best)?
@@ -173,6 +174,15 @@ priv fn ascend(mut w: Vec<f64>) {
 priv fn axis_frequency(h: System, p: dblas.Complex) -> f64 {
     if h.is_continuous() { p.im.abs() } else { std.f64.atan2(p.im, p.re).abs() / h.dt }
 }
+
+/// Whether another of the `crossings` has the same frequency: the conjugate, or the mirror image in the stability boundary
+/// if rounding cannot have moved the two there from one place on it.
+priv fn is_mirrored(h: System, z: dblas.Complex) -> bool {
+    z.im < 0.0 || (if h.is_continuous() { -z.re > MIRROR_GAP * z.abs() } else { 1.0 - z.abs() > MIRROR_GAP })
+}
+
+/// Far above the square root of `EPS`, by which rounding splits double eigenvalues.
+priv const MIRROR_GAP: f64 = 1e-4
 
 priv fn largest_singular(m: Matrix) -> f64 fails { Error } {
     let (_, values) = left_vectors(m)?
@@ -200,6 +210,29 @@ priv fn crossings(s: Block, continuous: bool, level: f64) -> Vec<dblas.Complex> 
     put(mut left, 2 * n + p, 2 * n, Matrix.identity(m).scale(-1.0))
     put(mut left, 2 * n + p, 2 * n + m, e.d.transpose())
     pencil_values(left, right)?
+}
+
+/// `crossings`, by way of a smaller matrix where that is as accurate.
+priv fn probes(s: Block, continuous: bool, level: f64) -> Vec<dblas.Complex> fails { Error } {
+    if continuous { if hamiltonian(even_gains(s, level)) is .Some(h) { return eigenvalues(h)? } }
+    crossings(s, continuous, level)?
+}
+
+/// The matrix with the eigenvalues of the pencil in `crossings` for a continuous model `s` and the level 1. Nothing if
+/// `D` is near that level, which only the pencil bears. The products of `b` and `c` lose no more to rounding than
+/// those that the pencil implies.
+priv fn hamiltonian(s: Block) -> Option<Matrix> {
+    let dt = s.d.transpose()
+    let dd = dt.mul(s.d)
+    if !(norm1(dd) <= 0.5) { return .None }
+    let rest = Matrix.identity(s.d.cols).add(-1.0, dd)
+    let .Some(inner) = solve(rest, beside(s.b.transpose(), dt.mul(s.c))) else { return .None }
+    let n = s.a.rows
+    let (to_b, to_c) = (part(inner, 0, 0, s.d.cols, n), part(inner, 0, n, s.d.cols, n))
+    let a = s.a.add(1.0, s.b.mul(to_c))
+    let (up, down) = (s.b.mul(to_b), s.c.transpose().mul(s.c.add(1.0, s.d.mul(to_c))))
+    let h = blocks(a, up, down.scale(-1.0), a.transpose().scale(-1.0))
+    if h.is_finite() { .Some(h) } else { .None }
 }
 
 /// The same, for a model of one input and output, where the response equals that of its adjoint: on the

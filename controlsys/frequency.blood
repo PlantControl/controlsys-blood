@@ -93,10 +93,8 @@ priv fn equations(l: Looped, at: Point, before: Option<Matrix>) -> Equations fai
     let sizes = Vec.filled(k, 0.0f64)
     for i in 0..k {
         let row = if i < n { i } else { i - n + p }
-        let from = if i < n { l.h.a } else { l.h.c }
-        let into = if i < n { l.h.b } else { l.h.d }
-        for j in 0..n { lhs[i * k + j] = real(-from.at(row, j)) }
-        for j in 0..q { lhs[i * k + n + j] = back[j].scale(-into.at(row, m + j)) }
+        for j in 0..n { lhs[i * k + j] = real(-(if i < n { l.h.a.at(row, j) } else { l.h.c.at(row, j) })) }
+        for j in 0..q { lhs[i * k + n + j] = back[j].scale(-(if i < n { l.h.b.at(row, m + j) } else { l.h.d.at(row, m + j) })) }
         if i < n {
             if before is .Some(e) {
                 for j in 0..n { lhs[i * k + j] = at.from_dc.scale(e.at(i, j)).add(real(at.dc * e.at(i, j) - l.h.a.at(i, j))) }
@@ -111,7 +109,7 @@ priv fn equations(l: Looped, at: Point, before: Option<Matrix>) -> Equations fai
         if size == 0.0 { fail .AtPole }
         sizes[i] = size
         for j in 0..k { lhs[i * k + j] = dblas.Complex { re: lhs[i * k + j].re / size, im: lhs[i * k + j].im / size } }
-        for j in 0..m { rhs[i * m + j] = real(into.at(row, j) / size) }
+        for j in 0..m { rhs[i * m + j] = real((if i < n { l.h.b.at(row, j) } else { l.h.d.at(row, j) }) / size) }
     }
     let leave = Vec.filled(p * k, dblas.Complex.zero())
     for i in 0..p {

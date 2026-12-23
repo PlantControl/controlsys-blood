@@ -213,7 +213,7 @@ priv fn Regulator.solved(p: Regulator, t: [f64]) -> Riccati fails { Error } {
         a_rest: sided(back, p.a_rest, t), b_rest: sided(back, p.b_rest, input).scale(half), blur: p.blur,
     }
     if !(scaled.a.is_finite() && scaled.b.is_finite() && scaled.q.is_finite() && scaled.r.is_finite() && scaled.s.is_finite()) { fail .Overflow }
-    let found = scaled.answer()?
+    let found = answered(scaled)?
     let (x, gain) = (sided(back, found.x, back).scale(cost), sided(drive, found.gain, back))
     if !x.is_finite() || !gain.is_finite() { fail .Overflow }
     Riccati { x, gain, poles: found.poles.clone(), error: found.error }
@@ -285,37 +285,120 @@ priv fn Regulator.free(p: Regulator) -> Option<Riccati> fails { Error } {
     if error <= ACCURACY { .Some(Riccati { x: none, gain: now.gain.clone(), poles, error }) } else { .None }
 }
 
-priv fn Regulator.answer(p: Regulator) -> Riccati fails { Error } {
+priv fn answered(p: Regulator) -> Riccati fails { Error } {
     let n = p.a.rows
     if p.free()? is .Some(f) { return Riccati { x: f.x.clone(), gain: f.gain.clone(), poles: f.poles.clone(), error: f.error } }
     let idle = total(p.q) == 0.0 && total(p.s) == 0.0 && p.edge(eigenvalues(p.a)?) < 0.0
-    let x = if idle { Matrix.zeros(n, n) } else { stable_subspace(p)? }
-    let (now, best, estimate) = (p.judge(x)?, x.clone(), std.f64.INFINITY)
+    if idle { return refined(p, Matrix.zeros(n, n))? }
+    if doubled(p)? is .Some(x) {
+        let quick: Option<Riccati> = try { .Some(refined(p, x)?) } catch {
+            Error.Inaccurate { .. } => .None,
+            Error.NoStabilizingSolution => .None,
+            Error.NotConverged => .None,
+            e => fail e,
+        }
+        if quick is .Some(r) { if r.error <= QUICK_ACCURACY { return r.clone() } }
+    }
+    refined(p, stable_subspace(p)?)?
+}
+
+/// Up to this error the answer of the quick start is taken. The orthogonal one may do better on hard problems.
+priv const QUICK_ACCURACY: f64 = 1e-12
+
+/// Corrects `x` by Newton steps and judges the result.
+priv fn refined(p: Regulator, x: Matrix) -> Riccati fails { Error } {
+    let (now, best, estimate): (Option<Judged>, Matrix, f64) = (.None, x.clone(), std.f64.INFINITY)
     let next = x.clone()
+    let reused: Option<Reused> = .None
     for step_number in 0..NEWTON_STEPS {
         let then = p.judge(next)?
         // The Newton step solves a Lyapunov equation in the closed loop, which also says how far a
         // residual can move the solution. The step itself is the error of `next`, but for its square.
-        let l = factor(then.closed.transpose(), p.time)?
-        let .Some(step) = unapply(l, then.residual, .NoTrans) else { fail .NoStabilizingSolution }
-        let .Some(growth) = magnification(l) else { fail .NoStabilizingSolution }
-        let error = 2.0 * total(step) + growth * then.rounding
+        let turned = then.closed.transpose()
+        let drift = if reused is .Some(h) { drift_to(h, turned) } else { std.f64.INFINITY }
+        if !(drift <= REUSE_DRIFT) {
+            let l = factor(turned, p.time)?
+            let .Some(growth) = magnification(l) else { fail .NoStabilizingSolution }
+            reused = .Some(Reused { l, growth })
+            drift = 0.0
+        }
+        let .Some(h) = reused else { fail .NoStabilizingSolution }
+        let .Some(step) = unapply(h.l, then.residual, .NoTrans) else { fail .NoStabilizingSolution }
+        let error = (1.0 + 2.0 * drift) * (2.0 * total(step) + h.growth * then.rounding)
         let found = std.num.max(relative(error, total(next)), relative(then.to_gain * error + then.gain_rounding, total(then.gain)))
         if step_number > 0 && !(found < estimate) { break }
         let enough = found < 4.0 * EPS || found > 0.5 * estimate
         best = next.clone()
         estimate = found
-        now = move then
+        now = .Some(then)
         next = symmetric_part(next.add(-1.0, step))
         if enough || !next.is_finite() { break }
     }
-    let poles = eigenvalues(now.closed)?
+    let .Some(last) = now else { fail .NoStabilizingSolution }
+    let poles = eigenvalues(last.closed)?
     // Rounding splits a double eigenvalue on the boundary by about the square root of EPS.
-    let size = if p.time is .Discrete { std.num.max(1.0, norm1(now.closed)) } else { norm1(p.a) + norm1(p.b) * norm1(p.q).sqrt() }
+    let size = if p.time is .Discrete { std.num.max(1.0, norm1(last.closed)) } else { norm1(p.a) + norm1(p.b) * norm1(p.q).sqrt() }
     let doubt = if estimate <= ACCURACY { 0.0 } else { 10.0 * EPS.sqrt() * size }
     if !(p.edge(poles) < -doubt) { fail .NoStabilizingSolution }
     if !(estimate <= ACCURACY) { fail .Inaccurate { estimate } }
-    Riccati { x: best, gain: now.gain.clone(), poles, error: estimate }
+    Riccati { x: best, gain: last.gain.clone(), poles, error: estimate }
+}
+
+/// A Lyapunov operator and its `magnification`, kept while the closed loop hardly changes.
+priv struct Reused { l: Lyapunov, growth: f64 }
+
+/// How much of itself a solution of the equation can change when the operator is that of `a` instead.
+priv fn drift_to(h: Reused, a: Matrix) -> f64 {
+    let (change, size) = (norm1(a.add(-1.0, h.l.a)), norm1(h.l.a))
+    h.growth * change * if h.l.time is .Discrete { 2.0 * size + change } else { 2.0 }
+}
+
+/// Small beside the doubled step in the error estimate.
+priv const REUSE_DRIFT: f64 = 1e-3
+
+/// The solution by the structure-preserving doubling algorithm (Chu, Fan and Lin, 2005), which costs a few products
+/// and solves of the size of `A`. Nothing if it does not converge soon. It inverts `R`, so `refined` must judge the
+/// result.
+priv fn doubled(p: Regulator) -> Option<Matrix> fails { Error } {
+    let n = p.a.rows
+    let (weight, one) = (Weight.of(p.r)?, Matrix.identity(n))
+    let paid = weight.solve(p.s.transpose())
+    let a = p.a.add(-1.0, p.b.mul(paid))
+    let g = symmetric_part(p.b.mul(weight.solve(p.b.transpose())))
+    let h = symmetric_part(p.q.add(-1.0, p.s.mul(paid)))
+    if p.time is .Continuous {
+        // Maps the half plane to the disk, with the rate `by` in its middle.
+        let by = (2.0 * (square_sum(a) + square_sum(g).sqrt() * square_sum(h).sqrt()) / n.to_f64()).sqrt()
+        if !(by > 0.0) || !by.is_finite() { return .None }
+        let shifted = a.add(-by, one)
+        let .Some(ag) = solve(shifted, beside(g, one)) else { return .None }
+        let (into, back) = (part(ag, 0, 0, n, n), part(ag, 0, n, n, n))
+        let .Some(w) = solve(shifted.transpose().add(1.0, h.mul(into)), beside(h.mul(back), one)) else { return .None }
+        let whole = part(w, 0, n, n, n)
+        a = one.add(2.0 * by, whole.transpose())
+        g = symmetric_part(into.mul(whole).scale(2.0 * by))
+        h = symmetric_part(part(w, 0, 0, n, n).scale(2.0 * by))
+    }
+    for _ in 0..DOUBLINGS {
+        let .Some(v) = solve(one.add(1.0, g.mul(h)), beside(a, g)) else { return .None }
+        let (va, vg, at) = (part(v, 0, 0, n, n), part(v, 0, n, n, n), a.transpose())
+        let more = symmetric_part(at.mul(h.mul(va)))
+        g = symmetric_part(g.add(1.0, a.mul(vg).mul(at)))
+        h = h.add(1.0, more)
+        a = a.mul(va)
+        if !h.is_finite() || !g.is_finite() || !a.is_finite() { return .None }
+        // The next step would add about the square of this.
+        if total(more) <= 1e-9 * total(h) { return .Some(h) }
+    }
+    .None
+}
+
+priv const DOUBLINGS: u64 = 16
+
+priv fn square_sum(m: Matrix) -> f64 {
+    let sum: f64 = 0.0
+    for v in m.data { sum += v * v }
+    sum
 }
 
 /// How far the worst of the poles is beyond the stability boundary, or below zero if all are inside.

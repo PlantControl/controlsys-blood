@@ -61,7 +61,8 @@ priv fn Hessenberg.factored(r: Hessenberg, l: Looped, back: [dblas.Complex], at:
     let (m, p) = (l.h.inputs() - back.len(), l.h.outputs() - back.len())
     let (a, pivots, sizes) = (Vec.filled(k * k, dblas.Complex.zero()), Vec.filled(k, 0u64), Vec.filled(k, 0.0f64))
     for i in 0..k {
-        for j in 0..k {
+        let first = if i > 0 && i < n { i - 1 } else { 0 }
+        for j in first..k {
             let v = if j < n {
                 real(-(if i < n { r.h.at(i, j) } else { r.c.at(i - n + p, j) }))
             } else {
@@ -78,11 +79,13 @@ priv fn Hessenberg.factored(r: Hessenberg, l: Looped, back: [dblas.Complex], at:
             sizes[i] = std.num.max(sizes[i], v.abs1())
         }
         if sizes[i] == 0.0 || !sizes[i].is_finite() { return .None }
-        for j in 0..k { a[i * k + j] = dblas.Complex { re: a[i * k + j].re / sizes[i], im: a[i * k + j].im / sizes[i] } }
+        for j in first..k { a[i * k + j] = dblas.Complex { re: a[i * k + j].re / sizes[i], im: a[i * k + j].im / sizes[i] } }
     }
+    let rows: Vec<u64> = []
     for j in 0..k {
+        find_below(mut rows, j, n, k)
         let best = j
-        for i in below(j, n, k) { if a[i * k + j].abs1() > a[best * k + j].abs1() { best = i } }
+        for i in rows { if a[i * k + j].abs1() > a[best * k + j].abs1() { best = i } }
         pivots[j] = best
         if a[best * k + j].abs1() == 0.0 { return .None }
         if best != j {
@@ -92,7 +95,7 @@ priv fn Hessenberg.factored(r: Hessenberg, l: Looped, back: [dblas.Complex], at:
                 a[best * k + c] = v
             }
         }
-        for i in below(j, n, k) {
+        for i in rows {
             if a[i * k + j].abs1() == 0.0 { continue }
             let by = a[i * k + j].div(a[j * k + j])
             a[i * k + j] = by
@@ -102,12 +105,11 @@ priv fn Hessenberg.factored(r: Hessenberg, l: Looped, back: [dblas.Complex], at:
     .Some(Factored { lu: a, pivots, sizes })
 }
 
-/// The rows under row `j` in which column `j` may not be zero.
-priv fn below(j: u64, n: u64, k: u64) -> Vec<u64> {
-    let rows: Vec<u64> = []
+/// Sets `rows` to those under row `j` in which column `j` may not be zero.
+priv fn find_below(mut rows: Vec<u64>, j: u64, n: u64, k: u64) {
+    rows.clear()
     if j + 1 < n { rows.push(j + 1) }
     for i in std.num.max(j + 1, n)..k { rows.push(i) }
-    rows
 }
 
 /// The solution for the right side `left`, by the Hessenberg form.
@@ -116,7 +118,9 @@ priv fn Hessenberg.corrected(r: Hessenberg, f: Factored, k: u64, m: u64, sizes: 
     let whole = [left[i].scale(sizes[i / m]) for i in 0..k * m]
     let y = turned(r.to, k, m, whole)
     for i in 0..k { for c in 0..m { y[i * m + c] = y[i * m + c].scale(1.0 / f.sizes[i]) } }
+    let rows: Vec<u64> = []
     for j in 0..k {
+        find_below(mut rows, j, n, k)
         if f.pivots[j] != j {
             for c in 0..m {
                 let v = y[j * m + c]
@@ -124,12 +128,20 @@ priv fn Hessenberg.corrected(r: Hessenberg, f: Factored, k: u64, m: u64, sizes: 
                 y[f.pivots[j] * m + c] = v
             }
         }
-        for i in below(j, n, k) { for c in 0..m { y[i * m + c] = y[i * m + c].sub(f.lu[i * k + j].mul(y[j * m + c])) } }
+        for i in rows { for c in 0..m { y[i * m + c] = y[i * m + c].sub(f.lu[i * k + j].mul(y[j * m + c])) } }
     }
     for up in 0..k {
         let i = k - 1 - up
-        for j in i + 1..k { for c in 0..m { y[i * m + c] = y[i * m + c].sub(f.lu[i * k + j].mul(y[j * m + c])) } }
-        for c in 0..m { y[i * m + c] = y[i * m + c].div(f.lu[i * k + i]) }
+        let row = f.lu[i * k..(i + 1) * k]
+        for c in 0..m {
+            let (re, im) = (y[i * m + c].re, y[i * m + c].im)
+            for j in i + 1..k {
+                let (u, v) = (row[j], y[j * m + c])
+                re -= u.re * v.re - u.im * v.im
+                im -= u.re * v.im + u.im * v.re
+            }
+            y[i * m + c] = dblas.Complex { re, im }.div(row[i])
+        }
     }
     turned(r.from, k, m, y)
 }

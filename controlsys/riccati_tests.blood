@@ -102,3 +102,65 @@ test "a cross weight that pays for the states leaves nothing to solve" {
     // Where that would leave the loop unstable, x is not 0.
     assert norm1(care(a.add(2.0, Matrix.identity(2)), b, q, r, .Some(s.clone()))?.x) > 1.0
 }
+
+/// A regulator of order `n` with two inputs, a cross weight and an open loop that needs it.
+priv fn noisy_regulator(n: u64, time: Time) -> Regulator {
+    let grow = if time is .Discrete { 0.3 } else { 1.0 }
+    let (a, b, c) = (noise(n, n, 0.4).scale(grow), noise(n, 2, 1.1), noise(3, n, 2.3))
+    let r = matrix(2, 2, [2.0, 0.3, 0.3, 1.0])
+    posed(time, wide(a), wide(b), 1.0, symmetric_part(c.transpose().mul(c)).add(0.1, Matrix.identity(n)), r, noise(n, 2, 3.7).scale(0.05))
+}
+
+test "doubling and the stable subspace lead to one answer" {
+    for time in [Time.Continuous, Time.Discrete] {
+        for n in [1u64, 2, 7, 12] {
+            let p = noisy_regulator(n, time)
+            let .Some(start) = doubled(p)? else { fail Error.NotConverged }
+            let (quick, slow) = (refined(p, start)?, refined(p, stable_subspace(p)?)?)
+            assert total(start.add(-1.0, slow.x)) <= 1e-7 * total(slow.x)
+            assert quick.error <= QUICK_ACCURACY && slow.error <= QUICK_ACCURACY
+            assert total(quick.x.add(-1.0, slow.x)) <= (quick.error + slow.error) * total(slow.x)
+            assert answered(p)?.x == quick.x
+            // From farther off, the operator has to follow the closed loop.
+            let far = refined(p, slow.x.scale(1.2))?
+            assert far.error <= QUICK_ACCURACY && total(far.x.add(-1.0, slow.x)) <= (far.error + slow.error) * total(slow.x)
+        }
+    }
+}
+
+test "where doubling gives up, the stable subspace takes over" {
+    // The closed loop is within 1e-7 of the boundary, too near for the doublings allowed.
+    let (one, q) = (matrix_of(1.0), 1e-14f64)
+    let p = posed(.Discrete, wide(one), wide(one), 1.0, matrix_of(q), one, matrix_of(0.0))
+    assert doubled(p)? is .None
+    let want = 0.5 * (q + (q * q + 4.0 * q).sqrt())
+    assert (answered(p)?.x.at(0, 0) - want).abs() <= 1e-8 * want
+    // No stabilizing solution exists for a state that cannot be reached, whichever way is tried.
+    let stuck = posed(.Continuous, wide(one), wide(matrix_of(0.0)), 1.0, one, one, matrix_of(0.0))
+    assert (try { let _ = answered(stuck)?; false } catch { e => e == Error.NoStabilizingSolution })
+}
+
+test "the drift bounds what reusing an operator changes" {
+    for time in [Time.Continuous, Time.Discrete] {
+        let a = noise(6, 6, 0.8).scale(0.1).add(if time is .Discrete { 0.2 } else { -1.0 }, Matrix.identity(6))
+        let near = a.add(1e-4, noise(6, 6, 5.1))
+        let (l, other) = (factor(a, time)?, factor(near, time)?)
+        let .Some(growth) = magnification(l) else { fail Error.Singular }
+        let drift = drift_to(Reused { l: l.clone(), growth }, near)
+        assert drift > 0.0 && drift < 0.1
+        let c = symmetric_part(noise(6, 6, 7.7))
+        let .Some(x) = unapply(l, c, .NoTrans) else { fail Error.Singular }
+        let .Some(y) = unapply(other, c, .NoTrans) else { fail Error.Singular }
+        let moved = total(x.add(-1.0, y))
+        assert moved > 0.0 && moved <= drift * total(y) && drift * total(y) <= 100.0 * moved
+    }
+}
+
+test "wide products do not depend on how many columns go together" {
+    let (a, b) = (Wide { hi: noise(5, 6, 0.2), lo: noise(5, 6, 0.9).scale(1e-17) }, Wide { hi: noise(6, 7, 1.4), lo: noise(6, 7, 2.6).scale(1e-17) })
+    let all = wide_mul(a, b)
+    for j in 0..7 {
+        let one = wide_mul(a, Wide { hi: part(b.hi, 0, j, 6, 1), lo: part(b.lo, 0, j, 6, 1) })
+        for i in 0..5 { assert all.hi.at(i, j) == one.hi.at(i, 0) && (all.lo.at(i, j) - one.lo.at(i, 0)).abs() <= 1e-30 }
+    }
+}

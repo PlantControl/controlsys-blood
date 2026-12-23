@@ -93,3 +93,36 @@ test "a peak at half the sampling frequency is found, though no pole is near it"
     let peak = difference.hinf_norm()?
     assert (peak.gain - 2.0).abs() <= 1e-14 && peak.frequency == std.f64.PI / 0.5
 }
+
+test "a level is crossed at the same points by way of the smaller matrix" {
+    let s = Block { a: noise(6, 6, 0.3).add(-3.0, Matrix.identity(6)), b: noise(6, 2, 1.7), c: noise(3, 6, 2.9), d: noise(3, 2, 0.1).scale(0.2) }
+    let level = 1.3
+    let .Some(h) = hamiltonian(even_gains(s, level)) else { fail Error.Singular }
+    let (small, whole) = (eigenvalues(h)?, crossings(s, true, level)?)
+    assert small.len() == 12
+    for z in small {
+        let nearest = std.f64.INFINITY
+        for w in whole { nearest = std.num.min(nearest, z.sub(w).abs()) }
+        assert nearest <= 1e-12 * (1.0 + z.abs())
+    }
+    // Close to a singular value of D only the pencil will do.
+    assert hamiltonian(even_gains(s, largest_singular(s.d)? * 1.001)) is .None
+}
+
+priv fn spot(re: f64, im: f64) -> dblas.Complex { dblas.Complex { re, im } }
+
+test "of the points that share a frequency one is looked at, and all near the boundary" {
+    let (c, z) = (scalar(-1.0, 1.0, 1.0, 0.0, 0.0)?, scalar(0.5, 1.0, 1.0, 0.0, 0.1)?)
+    assert !is_mirrored(c, spot(0.5, 2.0)) && is_mirrored(c, spot(-0.5, 2.0)) && is_mirrored(c, spot(0.5, -2.0))
+    assert !is_mirrored(c, spot(-1e-7, 2.0)) && !is_mirrored(c, spot(1e-7, 2.0)) && !is_mirrored(c, spot(0.0, 0.0))
+    assert !is_mirrored(z, spot(0.0, 1.5)) && is_mirrored(z, spot(0.0, 0.6)) && !is_mirrored(z, spot(0.0, 1.0 - 1e-7))
+}
+
+test "a level just above the gain at infinity is passed by the pencil" {
+    // 1 + 0.02 s / (s^2 + 0.02 s + 1) peaks at 2 for s = j, and far off it is 1.
+    let s = System.of(matrix(2, 2, [0.0, 1.0, -1.0, -0.02]), matrix(2, 1, [0.0, 1.0]), matrix(1, 2, [0.0, 0.02]), matrix_of(1.0), 0.0)?
+    let peak = s.peak_gain()?
+    assert (peak.gain - 2.0).abs() <= 1e-9 && (peak.frequency - 1.0).abs() <= 1e-5
+    let low = System.of(matrix_of(-1.0), matrix_of(1.0), matrix_of(1e-3), matrix_of(1.0), 0.0)?.peak_gain()?
+    assert (low.gain - 1.001).abs() <= 1e-12 && low.frequency == 0.0
+}

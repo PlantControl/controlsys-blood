@@ -64,6 +64,22 @@ pub fn zgemm(
 ) requires fits_matrix(m, n, ldc, c.len())
     && (if form_a == .NoTrans { fits_matrix(m, k, lda, a.len()) } else { fits_matrix(k, m, lda, a.len()) })
     && (if form_b == .NoTrans { fits_matrix(k, n, ldb, b.len()) } else { fits_matrix(n, k, ldb, b.len()) }) {
+    if form_a == .NoTrans && form_b == .NoTrans && n <= FEW_COLUMNS && k > 0 {
+        for i in 0..m {
+            let row = a[i * lda..i * lda + k]
+            for j in 0..n {
+                let (re, im) = (0.0f64, 0.0f64)
+                for l in 0..k {
+                    let (x, y) = (row[l], b[l * ldb + j])
+                    re += x.re * y.re - x.im * y.im
+                    im += x.re * y.im + x.im * y.re
+                }
+                let start = if beta == Complex.zero() { beta } else { beta.mul(c[i * ldc + j]) }
+                c[i * ldc + j] = start.add(alpha.mul(Complex { re, im }))
+            }
+        }
+        return
+    }
     for i in 0..m {
         for j in 0..n { c[i * ldc + j] = if beta == Complex.zero() { beta } else { beta.mul(c[i * ldc + j]) } }
         for l in 0..k {
@@ -91,3 +107,6 @@ pub fn ztrsm(uplo: Uplo, form: Form, diag: Diag, m: u64, n: u64, a: [Complex], l
         }
     }
 }
+
+/// Up to this many columns it pays to sum up one entry of a product at a time.
+priv const FEW_COLUMNS: u64 = 4

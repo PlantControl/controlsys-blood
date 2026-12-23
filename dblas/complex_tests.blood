@@ -47,3 +47,18 @@ test "zgemm and ztrsm handle every form exactly on whole numbers" {
         }
     }
 }
+
+test "zgemm gives the same columns a few at a time as all together" {
+    // Whole numbers, so exact, with room at the end of each row that must stay as it is.
+    let (a, b) = ([Complex { re: (i * 7 % 11).to_f64() - 5.0, im: (i * 5 % 13).to_f64() - 6.0 } for i in 0u64..15],
+        [Complex { re: (i * 3 % 7).to_f64() - 3.0, im: (i * 8 % 9).to_f64() - 4.0 } for i in 0u64..28])
+    let (alpha, beta) = (Complex { re: 2.0, im: -1.0 }, Complex { re: -3.0, im: 1.0 })
+    let start = [Complex { re: i.to_f64(), im: 1.0 } for i in 0u64..21]
+    for beta in [beta, Complex.zero()] {
+        let all = start.clone()
+        zgemm(.NoTrans, .NoTrans, 3, 6, 4, alpha, a, 5, b, 7, beta, mut all, 7)
+        let few = start.clone()
+        zgemm(.NoTrans, .NoTrans, 3, 3, 4, alpha, a, 5, b, 7, beta, mut few, 7)
+        for i in 0..3 { for j in 0..7 { assert few[i * 7 + j] == (if j < 3 { all[i * 7 + j] } else { start[i * 7 + j] }) } }
+    }
+}
