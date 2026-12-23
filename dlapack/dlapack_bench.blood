@@ -45,3 +45,32 @@ pub fn bench_lapack_lu_010(mut b: std.perf.Bencher) -> u64 { bench_lu(mut b, 10)
 pub fn bench_lapack_lu_200(mut b: std.perf.Bencher) -> u64 { bench_lu(mut b, 200) }
 pub fn bench_lapack_schur_010(mut b: std.perf.Bencher) -> u64 { bench_schur(mut b, 10) }
 pub fn bench_lapack_schur_060(mut b: std.perf.Bencher) -> u64 { bench_schur(mut b, 60) }
+
+@derive(Copy, Eq)
+priv enum Iteration { DoubleShift, Multishift }
+
+/// The Schur form and vectors of a Hessenberg matrix.
+priv fn bench_iteration(mut b: std.perf.Bencher, n: u64, method: Iteration) -> u64 {
+    let h = matrix(n)
+    for i in 2..n { for j in 0..i - 1 { h[i * n + j] = 0.0 } }
+    let (t, z) = (h.clone(), h.clone())
+    let (wr, wi) = (Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64))
+    while b.step() {
+        dblas.dlacpy(n, n, h, n, mut t, n)
+        for i in 0..n { for j in 0..n { z[i * n + j] = if i == j { 1.0 } else { 0.0 } } }
+        let left = if method == .Multishift {
+            dlaqr0(.Form, .Compute, n, 0, n, mut t, n, mut wr, mut wi, mut z, n)
+        } else {
+            dlahqr(.Form, .Compute, n, 0, n, mut t, n, mut wr, mut wi, (0, n), mut z, n)
+        }
+        if left > 0 { return 0 }
+    }
+    t[0].to_bits()
+}
+
+pub fn bench_lapack_dlahqr_100(mut b: std.perf.Bencher) -> u64 { bench_iteration(mut b, 100, .DoubleShift) }
+pub fn bench_lapack_dlaqr0_100(mut b: std.perf.Bencher) -> u64 { bench_iteration(mut b, 100, .Multishift) }
+pub fn bench_lapack_dlahqr_200(mut b: std.perf.Bencher) -> u64 { bench_iteration(mut b, 200, .DoubleShift) }
+pub fn bench_lapack_dlaqr0_200(mut b: std.perf.Bencher) -> u64 { bench_iteration(mut b, 200, .Multishift) }
+pub fn bench_lapack_dlahqr_400(mut b: std.perf.Bencher) -> u64 { bench_iteration(mut b, 400, .DoubleShift) }
+pub fn bench_lapack_dlaqr0_400(mut b: std.perf.Bencher) -> u64 { bench_iteration(mut b, 400, .Multishift) }

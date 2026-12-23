@@ -1,0 +1,117 @@
+namespace dlapack
+
+priv fn random_hessenberg(n: u64, seed: u64) -> Vec<f64> {
+    let h = random(n * n, seed)
+    for i in 2..n { for j in 0..i - 1 { h[i * n + j] = 0.0 } }
+    h
+}
+
+/// Checks the Schur form of `h` from `dlaqr0`, and that asking only for eigenvalues finds the same.
+priv fn multishift_works(n: u64, h: [f64]) -> bool needs { blas.Blas } fails { blas.Error } {
+    let (t, z) = ([x for x in h], identity(n))
+    let (wr, wi) = (Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64))
+    if dlaqr0(.Form, .Compute, n, 0, n, mut t, n, mut wr, mut wi, mut z, n) != 0 { return false }
+    let room = 20.0 * n.to_f64() * EPS
+    if !is_schur(n, t, wr, wi) || !(orthogonality_error(n, z)? <= room) { return false }
+    if !(similarity_error(n, h, z, t)? <= room * dlange(.One, n, n, h, n)) { return false }
+    let (alone, none): (Vec<f64>, [f64; 0]) = ([x for x in h], [])
+    let (vr, vi) = (wr.clone(), wi.clone())
+    if dlaqr0(.Eigenvalues, .Omit, n, 0, n, mut alone, n, mut vr, mut vi, mut none, 1) != 0 { return false }
+    same_spectrum(vr, vi, wr, wi, 1e-8)
+}
+
+test "dlaqr0 gives a Schur form at every size, with the spectrum dlahqr finds" {
+    provide { blas.Ref } {
+        for n in [1u64, 15, 16, 17, 25, 40, 77, 130] {
+            let h = random_hessenberg(n, n + 7)
+            assert multishift_works(n, h)?
+            let none: [f64; 0] = []
+            let (a, b) = (h.clone(), h.clone())
+            let (wr, wi, vr, vi) = (Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64))
+            assert dlaqr0(.Eigenvalues, .Omit, n, 0, n, mut a, n, mut wr, mut wi, mut none, 1) == 0
+            assert dlahqr(.Eigenvalues, .Omit, n, 0, n, mut b, n, mut vr, mut vi, (0, 0), mut none, 1) == 0
+            assert same_spectrum(wr, wi, vr, vi, 1e-8)
+        }
+    }
+}
+
+test "one multishift sweep is an orthogonal similarity that keeps the Hessenberg form" {
+    provide { blas.Ref } {
+        let sr: [f64; 10] = [0.5, -0.3, 0.2, 0.2, 1.0, 1.0, -0.7, -0.7, 0.1, 0.9]
+        let si: [f64; 10] = [0.0, 0.0, 0.4, -0.4, 2.0, -2.0, 0.1, -0.1, 0.0, 0.0]
+        for (n, top, end) in [(30u64, 0u64, 30u64), (30, 4, 27), (12, 0, 12), (5, 1, 4), (4, 1, 3), (50, 3, 49)] {
+            for count in [2u64, 4, 10] {
+                let h = random_hessenberg(n, n + count)
+                if top > 0 { h[top * n + top - 1] = 0.0 }
+                if end < n { h[end * n + end - 1] = 0.0 }
+                let (t, z) = (h.clone(), identity(n))
+                dlaqr5(.Form, .Compute, n, top, end, sr[0..count], si[0..count], mut t, n, mut z, n)
+                assert similarity_error(n, h, z, t)? <= 20.0 * n.to_f64() * EPS * n.to_f64()
+                assert orthogonality_error(n, z)? <= 20.0 * n.to_f64() * EPS
+                assert is_hessenberg(n, t)
+                assert worst_difference(n, n, t, n, h, n) > 0.1
+                // Without the form, only the active block is kept up to date.
+                let (block, none): (Vec<f64>, [f64; 0]) = (h.clone(), [])
+                dlaqr5(.Eigenvalues, .Omit, n, top, end, sr[0..count], si[0..count], mut block, n, mut none, 1)
+                let (len, at) = (n * n, top * n + top)
+                assert worst_difference(end - top, end - top, block[at..len], n, t[at..len], n) <= 1e-13
+            }
+        }
+    }
+}
+
+test "early deflation finds converged eigenvalues the subdiagonal does not show" {
+    provide { blas.Ref } {
+        let (n, window): (u64, u64) = (30, 10)
+        let h = random_hessenberg(n, 5)
+        // Graded: the window's eigenvalues are far from the rest, so the spike decays quickly.
+        for i in n - window..n {
+            h[i * n + i] += 100.0 * i.to_f64()
+            h[i * n + i - 1] *= 1e-3
+        }
+        let (t, z) = (h.clone(), identity(n))
+        let (wr, wi) = (Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64))
+        let (left, deflated) = dlaqr3(.Form, .Compute, n, 0, n, window, mut t, n, mut wr, mut wi, mut z, n)
+        assert left + deflated == window
+        assert deflated >= 2 && left >= 1
+        assert t[(n - deflated) * n + n - deflated - 1] == 0.0
+        assert is_hessenberg(n, t)
+        assert similarity_error(n, h, z, t)? <= 20.0 * n.to_f64() * EPS * dlange(.One, n, n, h, n)
+        assert orthogonality_error(n, z)? <= 20.0 * n.to_f64() * EPS
+    }
+}
+
+test "dlaqr0 handles graded, periodic and tiny matrices" {
+    provide { blas.Ref } {
+        let n: u64 = 90
+        let graded = random_hessenberg(n, 3)
+        let weight: f64 = 1.0
+        for i in 0..n {
+            for j in 0..n { graded[i * n + j] *= weight }
+            weight *= 0.7
+        }
+        assert multishift_works(n, graded)?
+        // A companion-like matrix, whose eigenvalues are the roots of unity.
+        let cycle = Vec.filled(n * n, 0.0f64)
+        for i in 1..n { cycle[i * n + i - 1] = 1.0 }
+        cycle[n - 1] = 1.0
+        assert multishift_works(n, cycle)?
+        let small = [x * 1e-150 for x in random_hessenberg(n, 4)]
+        assert multishift_works(n, small)?
+    }
+}
+
+test "dhseqr leaves isolated eigenvalues of a large matrix alone and reports NaN" {
+    provide { blas.Ref } {
+        let (n, lo, hi) = (160u64, 3u64, 156u64)
+        let part = random_hessenberg(n, 6)
+        for i in 0..n { for j in 0..i { if j < lo || i >= hi { part[i * n + j] = 0.0 } } }
+        let (t, z) = (part.clone(), identity(n))
+        let (wr, wi) = (Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64))
+        assert dhseqr(.Form, .Fresh, n, lo, hi, mut t, n, mut wr, mut wi, mut z, n) == 0
+        assert is_schur(n, t, wr, wi)
+        assert similarity_error(n, part, z, t)? <= 20.0 * n.to_f64() * EPS * dlange(.One, n, n, part, n)
+        part[40 * n + 41] = std.f64.NAN
+        assert dhseqr(.Form, .Fresh, n, lo, hi, mut part, n, mut wr, mut wi, mut z, n) > 0
+    }
+}

@@ -1,0 +1,468 @@
+/// The QR iteration for large Hessenberg matrices: many shifts at once, and early deflation.
+namespace dlapack
+
+/// Larger matrices are worth the multishift iteration. gonum changes over at 75, before it pays here.
+priv const LARGE_SCHUR: u64 = 150
+/// Windows and blocks of shifts up to this size use `dlahqr`.
+priv const SMALL_SCHUR: u64 = 75
+/// The multishift iteration needs room for its bulges; smaller matrices always use `dlahqr`.
+priv const TINY_SCHUR: u64 = 15
+priv const SLOW_WINDOW_AFTER: u64 = 5
+priv const SLOW_SHIFTS_EVERY: u64 = 6
+/// Skip a sweep if the last window deflated at least this percentage of its size.
+priv const ENOUGH_DEFLATED: u64 = 14
+
+/// How many shifts to use at once on an active block of order `size`, from LAPACK's `iparmq`.
+priv fn shift_count(size: u64) -> u64 {
+    let count: u64 = if size >= 6000 {
+        256
+    } else if size >= 3000 {
+        128
+    } else if size >= 590 {
+        64
+    } else if size >= 150 {
+        std.num.max(10, size / size.to_f64().log2().to_u64())
+    } else if size >= 60 {
+        10
+    } else if size >= 30 {
+        4
+    } else {
+        2
+    }
+    count - count % 2
+}
+
+/// Does what `dlahqr` does, with all rows of `z`, by small-bulge multishift sweeps between searches of
+/// a trailing window for eigenvalues that have already converged. Returns `hi` at once if an element is
+/// NaN or infinite, where gonum uses up all its sweeps.
+pub fn dlaqr0(
+    job: SchurJob, vectors: Vectors, n: u64, lo: u64, hi: u64, mut h: [f64], ldh: u64,
+    mut wr: [f64], mut wi: [f64], mut z: [f64], ldz: u64,
+) -> u64 requires lo <= hi && hi <= n && dblas.fits_matrix(n, n, ldh, h.len()) && wr.len() >= hi && wi.len() >= hi
+    && (vectors is .Omit || dblas.fits_matrix(n, n, ldz, z.len())) {
+    if n <= TINY_SCHUR { return dlahqr(job, vectors, n, lo, hi, mut h, ldh, mut wr, mut wi, (0, n), mut z, ldz) }
+    if !dlange(.MaxAbs, n, n, h, ldh).is_finite() { return hi }
+    let size = hi - lo
+    let widest = (n - 1) / 3
+    let most = (n - 3) / 6 / 2 * 2
+    let usual = std.num.min(std.num.max(2, shift_count(size)), most)
+    let recommended = std.num.max(2, if size <= 500 { shift_count(size) } else { 3 * shift_count(size) / 2 })
+    let window = widest
+    let (stalled, narrower) = (1u64, 0u64)
+    let end = hi
+    let passes: u64 = 30 * std.num.max(10, size)
+    for _ in 0..passes {
+        if end <= lo { break }
+        let top = end - 1
+        while top > lo && h[top * ldh + top - 1] != 0.0 { top -= 1 }
+
+        // Look through a wider window if nothing has deflated for a while, then through narrower ones.
+        let active = end - top
+        let limit = std.num.min(active, widest)
+        window = std.num.min(limit, if stalled < SLOW_WINDOW_AFTER { recommended } else { 2 * window })
+        if window < widest {
+            if window + 1 >= active {
+                window = active
+            } else {
+                let w = end - window
+                if h[w * ldh + w - 1].abs() > h[(w - 1) * ldh + w - 2].abs() { window += 1 }
+            }
+        }
+        if stalled < SLOW_WINDOW_AFTER {
+            narrower = 0
+        } else {
+            if narrower > 0 || window >= limit {
+                if window < narrower + 2 { narrower = 0 }
+                window -= narrower
+                narrower += 1
+            }
+        }
+
+        let (left, deflated) = dlaqr3(job, vectors, n, top, end, window, mut h, ldh, mut wr, mut wi, mut z, ldz)
+        end -= deflated
+        if deflated > 0 && (100 * deflated > window * ENOUGH_DEFLATED || end <= top + std.num.min(SMALL_SCHUR, widest)) {
+            stalled = 1
+            continue
+        }
+
+        let count = std.num.min(usual, std.num.max(2, end - top - 1) / 2 * 2)
+        let first = choose_many_shifts(count, end - left, top, end, stalled, h, ldh, mut wr, mut wi)
+        dlaqr5(job, vectors, n, top, end, wr[first..end], wi[first..end], mut h, ldh, mut z, ldz)
+        stalled = if deflated > 0 { 1 } else { stalled + 1 }
+    }
+    for i in lo + 2..hi { for j in lo..i - 1 { h[i * ldh + j] = 0.0 } }
+    if end > lo { end } else { 0 }
+}
+
+/// Leaves up to `count` shifts, an even number, in pairs at the end of `wr[..end]` and `wi[..end]`, and
+/// returns where they start. `found` is where those left over from the deflation window start.
+priv fn choose_many_shifts(
+    count: u64, found: u64, top: u64, end: u64, stalled: u64, h: [f64], ldh: u64, mut wr: [f64], mut wi: [f64],
+) -> u64 {
+    let last = end - 1
+    let start = found
+    if stalled % SLOW_SHIFTS_EVERY == 0 {
+        // Arbitrary shifts, to break a cycle.
+        start = end - count
+        let i = last
+        while i > std.num.max(start, top + 1) {
+            let s = h[i * ldh + i - 1].abs() + h[(i - 1) * ldh + i - 2].abs()
+            let a = 0.75 * s + h[i * ldh + i]
+            place_pair(i - 1, dlanv2(a, s, -0.4375 * s, a), mut wr, mut wi)
+            i -= 2
+        }
+        if start == top {
+            for k in start..start + 2 {
+                wr[k] = h[(start + 1) * ldh + start + 1]
+                wi[k] = 0.0
+            }
+        }
+    } else {
+        if end - start <= count / 2 {
+            // Too few were left over: use the eigenvalues of the trailing block.
+            start = end - count
+            let t = window_of(count, h, ldh, start)
+            let none: [f64; 0] = []
+            start += if count > SMALL_SCHUR {
+                dlaqr0(.Eigenvalues, .Omit, count, 0, count, mut t, count, mut wr[start..end], mut wi[start..end], mut none, 1)
+            } else {
+                dlahqr(.Eigenvalues, .Omit, count, 0, count, mut t, count, mut wr[start..end], mut wi[start..end], (0, 0), mut none, 1)
+            }
+            if start >= last {
+                let at = (last - 1) * ldh + last - 1
+                start = last - 1
+                place_pair(start, dlanv2(h[at], h[at + 1], h[at + ldh], h[at + ldh + 1]), mut wr, mut wi)
+            }
+        }
+        if end - start > count { largest_first(start, end, mut wr, mut wi) }
+        // Pair up the real shifts. Those of a complex pair are already together.
+        let i = last
+        while i > start + 1 {
+            if wi[i] != -wi[i - 1] {
+                let (r, s) = (wr[i], wi[i])
+                wr[i] = wr[i - 1]
+                wi[i] = wi[i - 1]
+                wr[i - 1] = wr[i - 2]
+                wi[i - 1] = wi[i - 2]
+                wr[i - 2] = r
+                wi[i - 2] = s
+            }
+            i -= 2
+        }
+    }
+    if end - start == 2 && wi[last] == 0.0 {
+        // Use the better of two real shifts twice.
+        let corner = h[last * ldh + last]
+        if (wr[last] - corner).abs() < (wr[last - 1] - corner).abs() { wr[last - 1] = wr[last] } else { wr[last] = wr[last - 1] }
+    }
+    end - std.num.min(count, (end - start) / 2 * 2)
+}
+
+priv fn place_pair(at: u64, s: Standard, mut wr: [f64], mut wi: [f64]) {
+    wr[at] = s.a
+    wi[at] = s.im
+    wr[at + 1] = s.d
+    wi[at + 1] = -s.im
+}
+
+/// Sorts shifts by size. Exchanging only neighbours keeps complex pairs together.
+priv fn largest_first(start: u64, end: u64, mut wr: [f64], mut wi: [f64]) {
+    for done in 0..end - start {
+        for i in start..end - 1 - done {
+            if wr[i].abs() + wi[i].abs() < wr[i + 1].abs() + wi[i + 1].abs() {
+                swap(mut wr, i, i + 1)
+                swap(mut wi, i, i + 1)
+            }
+        }
+    }
+}
+
+/// A copy of the Hessenberg block of order `size` that starts at `at`.
+priv fn window_of(size: u64, h: [f64], ldh: u64, at: u64) -> Vec<f64> {
+    let t = Vec.filled(size * size, 0.0f64)
+    for i in 0..size { for j in (if i > 0 { i - 1 } else { 0 })..size { t[i * size + j] = h[(at + i) * ldh + at + j] } }
+    t
+}
+
+/// Replaces the `rows x k` matrix at `at` by its product with the `k x k` matrix `u`.
+priv fn times_right(rows: u64, k: u64, u: [f64], ldu: u64, mut m: [f64], at: u64, ldm: u64) {
+    if rows == 0 || k == 0 { return }
+    let held = Vec.filled(rows * k, 0.0f64)
+    let len = m.len()
+    dblas.dlacpy(rows, k, m[at..len], ldm, mut held, k)
+    dblas.dgemm(.NoTrans, .NoTrans, rows, k, k, 1.0, held, k, u, ldu, 0.0, mut m[at..len], ldm)
+}
+
+/// Replaces the `k x columns` matrix at `at` by its product with the transpose of the `k x k` matrix `u`.
+priv fn times_left(k: u64, columns: u64, u: [f64], ldu: u64, mut m: [f64], at: u64, ldm: u64) {
+    if columns == 0 || k == 0 { return }
+    let held = Vec.filled(k * columns, 0.0f64)
+    let len = m.len()
+    dblas.dlacpy(k, columns, m[at..len], ldm, mut held, columns)
+    dblas.dgemm(.Trans, .NoTrans, k, columns, k, 1.0, u, ldu, held, columns, 0.0, mut m[at..len], ldm)
+}
+
+/// The size of the eigenvalues of the block at `i`, of order `size`, in a Schur form.
+priv fn block_size(i: u64, size: u64, t: [f64], ldt: u64) -> f64 {
+    let d = i * ldt + i
+    if size == 1 { t[d].abs() } else { t[d].abs() + t[d + ldt].abs().sqrt() * t[d + 1].abs().sqrt() }
+}
+
+/// Aggressive early deflation: finds the Schur form of the last `window` rows and columns of the active
+/// block `top..end`, and splits off those of its eigenvalues that the rest of the matrix barely
+/// touches. Returns how many are left, which make good shifts, and how many were deflated; both are
+/// at the end of `wr[..end]` and `wi[..end]`, the deflated ones last.
+pub fn dlaqr3(
+    job: SchurJob, vectors: Vectors, n: u64, top: u64, end: u64, window: u64, mut h: [f64], ldh: u64,
+    mut wr: [f64], mut wi: [f64], mut z: [f64], ldz: u64,
+) -> (u64, u64) requires top + window <= end && end <= n && dblas.fits_matrix(n, n, ldh, h.len()) && wr.len() >= end && wi.len() >= end
+    && (vectors is .Omit || dblas.fits_matrix(n, n, ldz, z.len())) {
+    if window == 0 { return (0, 0) }
+    let w = end - window
+    let corner = w * ldh + w
+    // The rest of the matrix touches the window only through this element.
+    let spike = if w > top { h[corner - 1] } else { 0.0 }
+    let tiny = SAFE_MIN * (n.to_f64() / EPS)
+    if window == 1 {
+        wr[w] = h[corner]
+        wi[w] = 0.0
+        if !(spike.abs() <= std.num.max(tiny, EPS * h[corner].abs())) { return (1, 0) }
+        if w > top { h[corner - 1] = 0.0 }
+        return (0, 1)
+    }
+
+    let t = window_of(window, h, ldh, w)
+    let v = eye(window)
+    let failed = if window > SMALL_SCHUR {
+        dlaqr0(.Form, .Compute, window, 0, window, mut t, window, mut wr[w..end], mut wi[w..end], mut v, window)
+    } else {
+        dlahqr(.Form, .Compute, window, 0, window, mut t, window, mut wr[w..end], mut wi[w..end], (0, window), mut v, window)
+    }
+    let (kept, next) = (window, failed)
+    while next < kept {
+        let (at, size) = block_at(kept - 1, window, t, window)
+        let scale = block_size(at, size, t, window)
+        if scale == 0.0 { scale = spike.abs() }
+        let touch = (spike * v[kept - 1]).abs()
+        if size == 2 { touch = std.num.max(touch, (spike * v[at]).abs()) }
+        if touch <= std.num.max(tiny, EPS * scale) {
+            kept -= size
+        } else {
+            next = dtrexc(.Compute, window, mut t, window, mut v, window, at, next).at + size
+        }
+    }
+    if kept == 0 { spike = 0.0 }
+    if kept < window { sort_blocks(failed, kept, window, mut t, mut v) }
+    let i = failed
+    while i < window {
+        let size = block_at(i, window, t, window).1
+        wr[w + i] = t[i * window + i]
+        wi[w + i] = 0.0
+        if size == 2 {
+            let d = i * window + i
+            place_pair(w + i, dlanv2(t[d], t[d + 1], t[d + window], t[d + window + 1]), mut wr, mut wi)
+        }
+        i += size
+    }
+
+    if kept < window || spike == 0.0 {
+        if kept > 1 && spike != 0.0 { restore_hessenberg(kept, window, mut t, mut v) }
+        if w > top { h[corner - 1] = spike * v[0] }
+        for r in 0..window {
+            for c in (if r > 0 { r - 1 } else { 0 })..window { h[corner + r * ldh + c] = t[r * window + c] }
+        }
+        let first = if job == .Form { 0u64 } else { top }
+        times_right(w - first, window, v, window, mut h, first * ldh + w, ldh)
+        if job == .Form { times_left(window, n - end, v, window, mut h, w * ldh + end, ldh) }
+        if vectors is .Compute { times_right(n, window, v, window, mut z, w, ldz) }
+    }
+    (kept - failed, window - kept)
+}
+
+/// Sorts the blocks from `from` to `to` of a Schur form by size, the largest first, which helps the
+/// accuracy of graded matrices.
+priv fn sort_blocks(from: u64, to: u64, n: u64, mut t: [f64], mut v: [f64]) {
+    let limit = to
+    let sorted: bool = false
+    while !sorted {
+        sorted = true
+        let i = from
+        let size = block_at(i, n, t, n).1
+        let k = i + size
+        while k < limit {
+            let other = block_at(k, n, t, n).1
+            if block_size(i, size, t, n) >= block_size(k, other, t, n) {
+                i = k
+            } else {
+                sorted = false
+                let r = dtrexc(.Compute, n, mut t, n, mut v, n, i, k)
+                i = if r.ok { r.at } else { k }
+            }
+            size = block_at(i, n, t, n).1
+            k = i + size
+        }
+        limit = i
+    }
+}
+
+/// Brings the first `kept` rows and columns of a deflation window back to Hessenberg form, so that only
+/// the first element of its first row of `v` still touches the rest.
+priv fn restore_hessenberg(kept: u64, n: u64, mut t: [f64], mut v: [f64]) {
+    let u = [v[j] for j in 0..kept]
+    let work = Vec.filled(n, 0.0f64)
+    let (_, tau) = dlarfg(kept, u[0], mut u[1..kept], 1)
+    u[0] = 1.0
+    dlarf(.Left, kept, n, u, tau, mut t, n, mut work)
+    dlarf(.Right, kept, kept, u, tau, mut t, n, mut work)
+    dlarf(.Right, n, kept, u, tau, mut v, n, mut work)
+    let taus = Vec.filled(reflectors(n), 0.0f64)
+    dgehrd(n, 0, kept, mut t, n, mut taus)
+    dormhr(.Right, .NoTrans, n, n, 0, kept, t, n, taus, mut v, n)
+}
+
+/// The reflector `I - tau * [1, v1, v2] * [1, v1, v2]^T` of one bulge.
+@derive(Copy)
+priv struct Bulge { v1: f64, v2: f64, tau: f64 }
+
+/// The reflector that starts a bulge at the top of the block at `at`, from the first column of
+/// `(H - s1) * (H - s2)`. The shifts must be both real or a complex pair.
+priv fn start_bulge(pair: bool, h: [f64], ldh: u64, at: u64, r1: f64, i1: f64, r2: f64, i2: f64) -> Bulge {
+    let (h11, h12, h21, h22) = (h[at], h[at + 1], h[at + ldh], h[at + ldh + 1])
+    let h31 = if pair { 0.0 } else { h[at + 2 * ldh] }
+    let s = (h11 - r2).abs() + i2.abs() + h21.abs() + h31.abs()
+    if s == 0.0 { return Bulge { v1: 0.0, v2: 0.0, tau: 0.0 } }
+    let (a, b) = (h21 / s, h31 / s)
+    let head = a * h12 + (h11 - r1) * ((h11 - r2) / s) - i1 * (i2 / s)
+    let tail: [f64; 2] = [a * (h11 + h22 - r1 - r2), 0.0]
+    if !pair {
+        head += h[at + 2] * b
+        tail[0] += h[at + ldh + 2] * b
+        tail[1] = b * (h11 + h[at + 2 * ldh + 2] - r1 - r2) + a * h[at + 2 * ldh + 1]
+    }
+    let (_, tau) = dlarfg(if pair { 2 } else { 3 }, head, mut tail, 1)
+    Bulge { v1: tail[0], v2: tail[1], tau }
+}
+
+/// The reflector that moves the bulge out of column `k`, and what it leaves in row `k + 1`.
+priv fn next_bulge(pair: bool, h: [f64], ldh: u64, k: u64) -> (Bulge, f64) {
+    let at = (k + 1) * ldh + k
+    let tail: [f64; 2] = [h[at + ldh], if pair { 0.0 } else { h[at + 2 * ldh] }]
+    let (beta, tau) = dlarfg(if pair { 2 } else { 3 }, h[at], mut tail, 1)
+    (Bulge { v1: tail[0], v2: tail[1], tau }, beta)
+}
+
+/// One sweep over the active block `top..end` with the shifts `sr + i * si`, an even number of them in
+/// pairs that are both real or complex conjugates. Chases a chain of small bulges down the
+/// diagonal, and multiplies the rest of the matrix by the product of many reflectors at once.
+///
+/// Always collects the reflectors; gonum applies them one by one when there are few shifts.
+pub fn dlaqr5(
+    job: SchurJob, vectors: Vectors, n: u64, top: u64, end: u64, sr: [f64], si: [f64], mut h: [f64], ldh: u64, mut z: [f64], ldz: u64,
+) requires sr.len() % 2 == 0 && si.len() == sr.len() && top <= end && end <= n && dblas.fits_matrix(n, n, ldh, h.len())
+    && (vectors is .Omit || dblas.fits_matrix(n, n, ldz, z.len())) {
+    let bulges = sr.len() / 2
+    if bulges == 0 || end < top + 2 { return }
+    let tiny = SAFE_MIN * (n.to_f64() / EPS)
+    if top + 2 < end { h[(top + 2) * ldh + top] = 0.0 }
+    let width = 4 * bulges
+    let chain = Vec.filled(bulges, Bulge { v1: 0.0, v2: 0.0, tau: 0.0 })
+    // Columns are counted from `origin`, so that the chain can start above the first of the block.
+    let origin = 2 * bulges
+    let (first, last) = (top + origin, end - 1 + origin)
+    let from = first + 1 - 2 * bulges
+    while from + 2 <= last {
+        let u = eye(width)
+        let above = std.num.max(first, from) - origin
+        let right = std.num.min(from + width, last) - origin
+        for column in from..=std.num.min(from + 2 * bulges - 1, last - 2) {
+            // Bulges start..stop are active; a 2x2 one may follow at the bottom.
+            let start = if first > column { (first - column) / 2 } else { 0 }
+            let stop = std.num.min(bulges, (last - column - 1) / 2)
+            if stop < bulges && column + 2 * stop + 2 == last {
+                let c = column + 2 * stop
+                let at = c + 1 - origin
+                let b = if c + 1 == first {
+                    start_bulge(true, h, ldh, at * ldh + at, sr[2 * stop], si[2 * stop], sr[2 * stop + 1], si[2 * stop + 1])
+                } else {
+                    let (moved, beta) = next_bulge(true, h, ldh, at - 1)
+                    h[at * ldh + at - 1] = beta
+                    h[(at + 1) * ldh + at - 1] = 0.0
+                    moved
+                }
+                reflect(at + 2 - above, mut h, above * ldh + at, ldh, 1, b.v1, 0.0, b.tau, true)
+                reflect(right + 1 - at, mut h, at * ldh + at, 1, ldh, b.v1, 0.0, b.tau, true)
+                if c >= first && negligible(at, top, end, h, ldh, tiny) { h[at * ldh + at - 1] = 0.0 }
+                let row = if first > from + 1 { first - from - 1 } else { 0 }
+                reflect(width - row, mut u, row * width + c - from, width, 1, b.v1, 0.0, b.tau, true)
+            }
+            for step in 0..stop - std.num.min(start, stop) {
+                let m = stop - 1 - step
+                let c = column + 2 * m
+                let at = c + 1 - origin
+                let shifts = 2 * m
+                if c + 1 == first {
+                    chain[m] = start_bulge(false, h, ldh, at * ldh + at, sr[shifts], si[shifts], sr[shifts + 1], si[shifts + 1])
+                } else {
+                    chain[m] = advance_bulge(chain[m], mut h, ldh, at, (sr[shifts], si[shifts]), (sr[shifts + 1], si[shifts + 1]))
+                }
+                let b = chain[m]
+                reflect(std.num.min(at + 3, end) - above, mut h, above * ldh + at, ldh, 1, b.v1, b.v2, b.tau, false)
+                // Only the first column from the left yet, which the test for deflation needs.
+                reflect(1, mut h, at * ldh + at, 1, ldh, b.v1, b.v2, b.tau, false)
+                if c >= first && negligible(at, top, end, h, ldh, tiny) { h[at * ldh + at - 1] = 0.0 }
+            }
+            for step in 0..stop - std.num.min(start, stop) {
+                let m = stop - 1 - step
+                let b = chain[m]
+                let c = column + 2 * m
+                let at = c + 1 - origin
+                let next = std.num.max(first, c + 2) - origin
+                reflect(right + 1 - next, mut h, at * ldh + next, 1, ldh, b.v1, b.v2, b.tau, false)
+                let row = std.num.max(if first > from + 1 { first - from - 1 } else { 0 }, 2 * m)
+                let below = std.num.min(width, column + 2 * stop + 3 - from)
+                reflect(below - row, mut u, row * width + c - from, width, 1, b.v1, b.v2, b.tau, false)
+            }
+        }
+
+        let skip = if first > from + 1 { first - from - 1 } else { 0 }
+        let over = if from + width > last { from + width - last } else { 0 }
+        let order = width - over - skip
+        let at = from + skip + 1 - origin
+        let corner = skip * width + skip
+        let (up, stop_column) = if job == .Form { (0u64, n) } else { (top, end) }
+        let part = u[corner..width * width]
+        times_left(order, stop_column - right - 1, part, width, mut h, at * ldh + right + 1, ldh)
+        times_right(above - up, order, part, width, mut h, up * ldh + at, ldh)
+        if vectors is .Compute { times_right(n, order, part, width, mut z, at, ldz) }
+        from += 2 * bulges
+    }
+}
+
+/// Moves a bulge down one column, so that it starts in row `at`, and returns its new reflector.
+priv fn advance_bulge(old: Bulge, mut h: [f64], ldh: u64, at: u64, first: (f64, f64), second: (f64, f64)) -> Bulge {
+    let k = at - 1
+    // The row below was left alone when the bulge last moved. Its first two elements were zero.
+    let (one, two, three) = (at * ldh + k, (at + 1) * ldh + k, (at + 2) * ldh + k)
+    let sum = old.v2 * h[three + 2]
+    h[three] = -sum * old.tau
+    h[three + 1] = -sum * old.tau * old.v1
+    h[three + 2] -= sum * old.tau * old.v2
+    let (moved, beta) = next_bulge(false, h, ldh, k)
+    let collapsed = h[three] == 0.0 && h[three + 1] == 0.0 && h[three + 2] != 0.0
+    if collapsed {
+        // Start the bulge again here if the fill that makes is negligible.
+        let b = start_bulge(false, h, ldh, one + 1, first.0, first.1, second.0, second.1)
+        let fill = h[one] + b.v1 * h[two]
+        let size = h[one - ldh].abs() + h[one + 1].abs() + h[two + 2].abs()
+        if (h[two] - fill * b.tau * b.v1).abs() + (fill * b.tau * b.v2).abs() <= EPS * size {
+            h[one] -= fill * b.tau
+            h[two] = 0.0
+            h[three] = 0.0
+            return b
+        }
+    }
+    h[one] = beta
+    h[two] = 0.0
+    h[three] = 0.0
+    moved
+}

@@ -261,7 +261,7 @@ pub fn dlahqr(
 
 /// Eigenvalues, and on request the Schur form and vectors, of a Hessenberg matrix that `dgebal` and
 /// `dgehrd` reduced on the block `lo..hi`: `H = Z * T * Z^T`. Returns what `dlahqr` returns, which it
-/// uses for every size.
+/// uses for small matrices, and `dlaqr0` for large ones.
 pub fn dhseqr(
     job: SchurJob, vectors: SchurVectors, n: u64, lo: u64, hi: u64, mut h: [f64], ldh: u64,
     mut wr: [f64], mut wi: [f64], mut z: [f64], ldz: u64,
@@ -274,5 +274,9 @@ pub fn dhseqr(
     }
     if vectors == .Fresh { for i in 0..n { for j in 0..n { z[i * ldz + j] = if i == j { 1.0 } else { 0.0 } } } }
     for i in 2..n { for j in 0..i - 1 { h[i * ldh + j] = 0.0 } }
-    dlahqr(job, if vectors is .None { .Omit } else { .Compute }, n, lo, hi, mut h, ldh, mut wr, mut wi, (0, n), mut z, ldz)
+    let keep: Vectors = if vectors is .None { .Omit } else { .Compute }
+    if n > LARGE_SCHUR { return dlaqr0(job, keep, n, lo, hi, mut h, ldh, mut wr, mut wi, mut z, ldz) }
+    let left = dlahqr(job, keep, n, lo, hi, mut h, ldh, mut wr, mut wi, (0, n), mut z, ldz)
+    // The multishift iteration sometimes finishes what the simpler one could not.
+    if left == 0 || n <= TINY_SCHUR { left } else { dlaqr0(job, keep, n, lo, left, mut h, ldh, mut wr, mut wi, mut z, ldz) }
 }
