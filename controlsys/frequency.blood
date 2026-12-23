@@ -54,7 +54,7 @@ priv fn delay_factor(at: Point, t: f64) -> dblas.Complex fails { Error } {
 /// The response from each input to each output at a list of frequencies, worked out from a model or measured. `dt` is
 /// the sample time, or 0 in continuous time. Go controlsys `FRD` and `FreqResponseMatrix`.
 @derive(std.Eq, std.Show)
-pub struct FrequencyResponse { priv dt: f64, priv omega: Vec<f64>, priv outputs: u64, priv inputs: u64, priv values: Vec<dblas.Complex> }
+pub struct FrequencyResponse { priv dt: f64, priv omega: Vec<f64>, priv outputs: u64, priv inputs: u64, priv values: Vec<dblas.Complex>, priv names: Names }
 
 /// The response at each frequency, in radians per unit of time, with every delay exact. Fails with
 /// `AtPole` at a pole on the axis, and with `Inaccurate` where rounding may have moved an entry by more
@@ -64,7 +64,7 @@ pub fn System.frequency_response(s: System, omega: [f64]) -> FrequencyResponse f
     let values: Vec<dblas.Complex> = []
     let ready: Option<Hessenberg> = if omega.len() >= SWEEP_POINTS && s.states() >= SWEEP_STATES { hessenberg(l.h) } else { .None }
     for w in omega { for v in respond(s, l, on_axis(s.dt, w)?, ready)? { values.push(v) } }
-    FrequencyResponse { dt: s.dt, omega: omega.to_vec(), outputs: s.outputs(), inputs: s.inputs(), values }
+    FrequencyResponse { dt: s.dt, omega: omega.to_vec(), outputs: s.outputs(), inputs: s.inputs(), values, names: stateless(s.names) }
 }
 
 /// The response at one point `s`, or `z` for a discrete model, by rows. Fails as `frequency_response`.
@@ -228,6 +228,13 @@ pub fn System.default_frequencies(s: System, count: u64) -> Vec<f64> fails { Err
     if count > 1 { out[count - 1] = high }
     out
 }
+
+/// Names the inputs as `System.set_input_names` does.
+pub fn FrequencyResponse.set_input_names(mut r: FrequencyResponse, names: [str]) fails { Error } { r.names.input = numbered(names, r.inputs)? }
+/// Names the outputs as `System.set_output_names` does.
+pub fn FrequencyResponse.set_output_names(mut r: FrequencyResponse, names: [str]) fails { Error } { r.names.output = numbered(names, r.outputs)? }
+pub fn FrequencyResponse.input_names(r: FrequencyResponse) -> Vec<str> { r.names.input.clone() }
+pub fn FrequencyResponse.output_names(r: FrequencyResponse) -> Vec<str> { r.names.output.clone() }
 
 pub fn FrequencyResponse.frequencies(r: FrequencyResponse) -> Vec<f64> { r.omega.clone() }
 

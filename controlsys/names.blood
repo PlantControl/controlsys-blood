@@ -14,6 +14,16 @@ priv fn no_names(states: u64, outputs: u64, inputs: u64) -> Names {
 /// The names of the signals only, for a model whose states are others than those of `s`, though as many.
 priv fn signal_names(s: System) -> Names { Names { input: s.input_names(), output: s.output_names(), state: unnamed(s.states()) } }
 
+/// Names for a form of a model that has no states.
+priv fn stateless(names: Names) -> Names { Names { input: names.input.clone(), output: names.output.clone(), state: [] } }
+
+/// Gives the signals of `out` the names of those of a form without states.
+priv fn renamed(move out: System, names: Names) -> System {
+    out.names.input = names.input.clone()
+    out.names.output = names.output.clone()
+    out
+}
+
 priv fn padded(names: [str], count: u64) -> Vec<str> { [if i < names.len() { names[i].clone() } else { "" } for i in 0..count] }
 
 /// The names of the states of `s` for `out`, whose states are the same unless delays took copies of them.

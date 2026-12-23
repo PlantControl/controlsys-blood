@@ -37,6 +37,13 @@ pub fn Descriptor.inputs(g: Descriptor) -> u64 { g.model.inputs() }
 pub fn Descriptor.outputs(g: Descriptor) -> u64 { g.model.outputs() }
 pub fn Descriptor.input_names(g: Descriptor) -> Vec<str> { g.model.input_names() }
 pub fn Descriptor.output_names(g: Descriptor) -> Vec<str> { g.model.output_names() }
+pub fn Descriptor.state_names(g: Descriptor) -> Vec<str> { g.model.state_names() }
+/// Names the inputs as `System.set_input_names` does.
+pub fn Descriptor.set_input_names(mut g: Descriptor, names: [str]) fails { Error } { g.model.set_input_names(names)? }
+/// Names the outputs as `System.set_output_names` does.
+pub fn Descriptor.set_output_names(mut g: Descriptor, names: [str]) fails { Error } { g.model.set_output_names(names)? }
+/// Names the states. `system` keeps the names where `E` can be inverted.
+pub fn Descriptor.set_state_names(mut g: Descriptor, names: [str]) fails { Error } { g.model.set_state_names(names)? }
 
 /// Delays each input by its own time. Replaces the input delays set before.
 pub fn Descriptor.set_input_delay(mut g: Descriptor, delays: [f64]) fails { Error } { g.model.set_input_delay(delays)? }
@@ -70,7 +77,7 @@ pub fn Descriptor.from_delay_model(h: Descriptor, tau: [f64]) -> Descriptor fail
 pub fn Descriptor.frequency_response(g: Descriptor, omega: [f64]) -> FrequencyResponse fails { Error } {
     let values: Vec<dblas.Complex> = []
     for w in omega { for v in g.evaluate(on_axis(g.model.dt, w)?)? { values.push(v) } }
-    FrequencyResponse { dt: g.model.dt, omega: omega.to_vec(), outputs: g.outputs(), inputs: g.inputs(), values }
+    FrequencyResponse { dt: g.model.dt, omega: omega.to_vec(), outputs: g.outputs(), inputs: g.inputs(), values, names: stateless(g.model.names) }
 }
 
 /// The response at one point `s`, or `z` for a discrete model, by rows.
@@ -349,6 +356,7 @@ pub fn TransferFunction.descriptor(f: TransferFunction) -> Descriptor fails { Er
     let n = base.states()
     let out = Descriptor.of(diagonal(Matrix.identity(n), e), diagonal(base.a, a), stacked(base.b, b), beside(base.c, c), base.d.clone(), f.dt)?
     out.set_path_delay(f.delay)?
+    out.model = renamed(out.model.clone(), f.names)
     out
 }
 
@@ -380,5 +388,6 @@ pub fn Descriptor.transfer_function(g: Descriptor) -> TransferFunction fails { E
     }
     let out = TransferFunction.of(f.outputs, f.inputs, move channels, f.dt)?
     out.delay = f.delay()
+    out.names = f.names.clone()
     out
 }

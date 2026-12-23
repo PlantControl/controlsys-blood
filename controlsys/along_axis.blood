@@ -295,7 +295,7 @@ priv fn gain_of(p: u64, m: u64, values: [dblas.Complex]) -> f64 fails { Error } 
         for v in values { size = std.f64.hypot(size, v.abs()) }
         return size
     }
-    FrequencyResponse { dt: 0.0, omega: [0.0], outputs: p, inputs: m, values: values.to_vec() }.singular_values()?.at(0, 0)
+    FrequencyResponse { dt: 0.0, omega: [0.0], outputs: p, inputs: m, values: values.to_vec(), names: no_names(0, p, m) }.singular_values()?.at(0, 0)
 }
 
 /// The most that any response `D11 + D12 e (I - D22 e)^-1 D21` can be with `D` no larger than `d` and `e` no larger than 1.

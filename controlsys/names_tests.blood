@@ -125,3 +125,59 @@ test "states in other coordinates or another order answer alike" {
     assert (try { let _ = s.change_states(matrix(2, 2, [1.0, 2.0, 2.0, 4.0]))?; false } catch { e => e == Error.Singular })
     assert (try { let _ = s.permute_states([1, 1])?; false } catch { e => e == Error.InvalidIndex })
 }
+
+test "names go along to every form of a model and back" {
+    let s = known("p", 1.0)?
+    s.set_path_delay(matrix(2, 2, [0.0, 0.3, 0.1, 0.0]))?
+    let (input, output) = (s.input_names(), s.output_names())
+    let (f, z, g) = (s.transfer_function()?, s.zpk()?, s.descriptor())
+    assert f.input_names() == input && f.output_names() == output
+    assert z.input_names() == input && z.output_names() == output
+    for back in [f.system()?, z.system()?, z.transfer_function()?.system()?, f.zpk()?.system()?, f.descriptor()?.system()?, g.transfer_function()?.system()?] {
+        assert back.input_names() == input && back.output_names() == output
+    }
+    assert g.system()?.state_names() == ["pa", "pb"]
+    for r in [s.frequency_response([1.0])?, f.frequency_response([1.0])?, z.frequency_response([1.0])?, g.frequency_response([1.0])?] {
+        assert r.input_names() == input && r.output_names() == output
+    }
+}
+
+test "every form can be named, and refuses other counts" {
+    let f = TransferFunction.single([1.0], [1.0, 1.0], 0.0)?
+    let z = f.zpk()?
+    let r = f.frequency_response([1.0, 2.0])?
+    let g = f.descriptor()?
+    assert f.input_names() == [""] && r.output_names() == [""]
+    f.set_input_names(["u"])?
+    f.set_output_names(["y"])?
+    z.set_input_names(["u"])?
+    z.set_output_names(["y"])?
+    r.set_input_names(["u"])?
+    r.set_output_names(["y"])?
+    g.set_input_names(["u"])?
+    g.set_output_names(["y"])?
+    g.set_state_names(["x"])?
+    assert f.system()?.input_names() == ["u"] && f.system()?.output_names() == ["y"]
+    assert z.system()?.input_names() == ["u"] && z.system()?.output_names() == ["y"]
+    assert g.system()?.input_names() == ["u"] && g.system()?.output_names() == ["y"]
+    assert g.state_names() == ["x(1)", "x(2)"]
+    assert r.within(1.5, 3.0)?.input_names() == ["u"]
+    assert (try { f.set_input_names(["a", "b"])?; false } catch { e => e == Error.DimensionMismatch })
+    assert (try { r.set_output_names([])?; false } catch { e => e == Error.DimensionMismatch })
+}
+
+test "names follow measured responses as they follow models" {
+    let (s, t) = (known("p", 0.0)?, known("k", 0.0)?)
+    let (a, b) = (s.frequency_response([0.5, 1.0])?, t.frequency_response([0.5, 1.0])?)
+    for (got, want) in [
+        (series_responses(a, b)?, series(s, t)?), (parallel_responses(a, b)?, parallel(s, t)?), (feedback_responses(a, b, .Negative)?, feedback(s, t, .Negative)?),
+    ] {
+        assert got.input_names() == want.input_names() && got.output_names() == want.output_names()
+    }
+    let one = a.select_by_name(["pu(2)"], ["py2", "py1"])?
+    assert one.input_names() == ["pu(2)"] && one.output_names() == ["py2", "py1"]
+    assert one.at(1, 0, 0) == a.at(1, 1, 1) && one.at(1, 1, 0) == a.at(1, 0, 1)
+    assert (try { let _ = a.select_by_name(["pu"], ["py1"])?; false } catch { e => e == Error.UnknownName })
+    assert a.join(s.frequency_response([2.0])?)?.output_names() == ["py1", "py2"]
+    assert a.map({ (_w: f64, v: dblas.Complex) -> dblas.Complex => v.scale(2.0) })?.input_names() == a.input_names()
+}

@@ -11,7 +11,7 @@ pub fn FrequencyResponse.of(omega: [f64], outputs: u64, inputs: u64, values: [db
     if !dt.is_finite() || dt < 0.0 { fail .InvalidSampleTime }
     if omega.is_empty() || outputs == 0 || inputs == 0 || values.len() != omega.len() * outputs * inputs { fail .DimensionMismatch }
     for v in values { if !v.re.is_finite() || !v.im.is_finite() { fail .NotFinite } }
-    let out = FrequencyResponse { dt, omega: omega.to_vec(), outputs, inputs, values: values.to_vec() }
+    let out = FrequencyResponse { dt, omega: omega.to_vec(), outputs, inputs, values: values.to_vec(), names: no_names(0, outputs, inputs) }
     check_order(out)?
     out
 }
@@ -38,7 +38,7 @@ pub fn FrequencyResponse.select_frequencies(r: FrequencyResponse, which: [u64]) 
         if k >= r.omega.len() { fail .InvalidIndex }
         for v in r.values[k * size..(k + 1) * size] { values.push(v) }
     }
-    FrequencyResponse { dt: r.dt, omega: [r.omega[k] for k in which], outputs: r.outputs, inputs: r.inputs, values }
+    FrequencyResponse { dt: r.dt, omega: [r.omega[k] for k in which], outputs: r.outputs, inputs: r.inputs, values, names: r.names.clone() }
 }
 
 /// The part from `low` to `high`, both included.
@@ -55,7 +55,13 @@ pub fn FrequencyResponse.select_channels(r: FrequencyResponse, inputs: [u64], ou
     for i in outputs { if i >= r.outputs { fail .InvalidIndex } }
     let values: Vec<dblas.Complex> = []
     for k in 0..r.omega.len() { for i in outputs { for j in inputs { values.push(r.at(k, i, j)) } } }
-    FrequencyResponse { dt: r.dt, omega: r.omega.clone(), outputs: outputs.len(), inputs: inputs.len(), values }
+    let names = Names { input: [r.names.input[j].clone() for j in inputs], output: [r.names.output[i].clone() for i in outputs], state: [] }
+    FrequencyResponse { dt: r.dt, omega: r.omega.clone(), outputs: outputs.len(), inputs: inputs.len(), values, names }
+}
+
+/// `select_channels` by name. Fails as `System.select_by_name`.
+pub fn FrequencyResponse.select_by_name(r: FrequencyResponse, inputs: [str], outputs: [str]) -> FrequencyResponse fails { Error } {
+    r.select_channels(found(inputs, r.names.input)?, found(outputs, r.names.output)?)?
 }
 
 /// Appends the higher frequencies of `next`. Go controlsys `FRDConcat`.
@@ -65,7 +71,7 @@ pub fn FrequencyResponse.join(r: FrequencyResponse, next: FrequencyResponse) -> 
     let (omega, values) = (r.omega.clone(), r.values.clone())
     for w in next.omega { omega.push(w) }
     for v in next.values { values.push(v) }
-    FrequencyResponse.of(omega, r.outputs, r.inputs, values, r.dt)?
+    FrequencyResponse { names: r.names.clone(), ..FrequencyResponse.of(omega, r.outputs, r.inputs, values, r.dt)? }
 }
 
 /// Every entry changed by `change`, which is given its frequency too.
@@ -73,7 +79,7 @@ pub fn FrequencyResponse.map(r: FrequencyResponse, change: (f64, dblas.Complex) 
     let values: Vec<dblas.Complex> = []
     let size = r.outputs * r.inputs
     for k in 0..r.omega.len() { for v in r.values[k * size..(k + 1) * size] { values.push(change(r.omega[k], v)) } }
-    FrequencyResponse.of(r.omega, r.outputs, r.inputs, values, r.dt)?
+    FrequencyResponse { names: r.names.clone(), ..FrequencyResponse.of(r.omega, r.outputs, r.inputs, values, r.dt)? }
 }
 
 /// The largest singular value among the listed frequencies, and where it is.
@@ -98,14 +104,14 @@ pub fn series_responses(first: FrequencyResponse, second: FrequencyResponse) -> 
     if first.outputs != second.inputs { fail .DimensionMismatch }
     let values: Vec<dblas.Complex> = []
     for k in 0..first.omega.len() { for v in product_at(second, first, k) { values.push(v) } }
-    finite_response(first, second.outputs, first.inputs, move values)?
+    finite_response(first, second, move values)?
 }
 
 /// The sum of two responses. Go controlsys `FRDParallel`.
 pub fn parallel_responses(a: FrequencyResponse, b: FrequencyResponse) -> FrequencyResponse fails { Error } {
     check_grids(a, b)?
     if a.outputs != b.outputs || a.inputs != b.inputs { fail .DimensionMismatch }
-    finite_response(a, a.outputs, a.inputs, [a.values[k].add(b.values[k]) for k in 0..a.values.len()])?
+    finite_response(a, a, [a.values[k].add(b.values[k]) for k in 0..a.values.len()])?
 }
 
 /// Closes a loop with `controller` from the outputs of `plant` to its inputs. Go controlsys `FRDFeedback`.
@@ -133,7 +139,7 @@ pub fn feedback_responses(plant: FrequencyResponse, controller: FrequencyRespons
         if !(relative(moved, size) <= ACCURACY) { fail .AlgebraicLoop }
         for i in 0..p { for j in 0..m { values.push(x[if wide { i * m + j } else { j * p + i }]) } }
     }
-    finite_response(plant, p, m, move values)?
+    finite_response(plant, plant, move values)?
 }
 
 /// `a * b` at frequency number `k`.
@@ -145,10 +151,11 @@ priv fn product_at(a: FrequencyResponse, b: FrequencyResponse, k: u64) -> Vec<db
     out
 }
 
-/// Values worked out at the frequencies of `like`.
-priv fn finite_response(like: FrequencyResponse, outputs: u64, inputs: u64, move values: Vec<dblas.Complex>) -> FrequencyResponse fails { Error } {
+/// Values worked out at the frequencies of `first`, from its inputs to the outputs of `last`.
+priv fn finite_response(first: FrequencyResponse, last: FrequencyResponse, move values: Vec<dblas.Complex>) -> FrequencyResponse fails { Error } {
     for v in values { if !v.abs1().is_finite() { fail .Overflow } }
-    FrequencyResponse { dt: like.dt, omega: like.omega.clone(), outputs, inputs, values }
+    let names = Names { input: first.input_names(), output: last.output_names(), state: [] }
+    FrequencyResponse { dt: first.dt, omega: first.omega.clone(), outputs: last.outputs, inputs: first.inputs, values, names }
 }
 
 /// The margins of a loop by rising frequency, as in `Margins`, but without a verdict on its stability.

@@ -8,7 +8,7 @@ pub struct Fraction { pub num: Poly, pub den: Poly }
 /// One fraction in `s` or `z` for each input and output, each with its delay. Go controlsys `TransferFunc`, which
 /// keeps one denominator for a whole output.
 @derive(std.Eq, std.Show)
-pub struct TransferFunction { priv outputs: u64, priv inputs: u64, priv dt: f64, priv channels: Vec<Fraction>, priv delay: Matrix }
+pub struct TransferFunction { priv outputs: u64, priv inputs: u64, priv dt: f64, priv channels: Vec<Fraction>, priv delay: Matrix, priv names: Names }
 
 /// One channel as `gain * (s - zeros[0]) ... / (s - poles[0]) ...`.
 @derive(std.Eq, std.Show)
@@ -16,7 +16,7 @@ pub struct Roots { pub zeros: Vec<dblas.Complex>, pub poles: Vec<dblas.Complex>,
 
 /// Zeros, poles and a gain for each input and output, each with its delay. Go controlsys `ZPK`.
 @derive(std.Eq, std.Show)
-pub struct Zpk { priv outputs: u64, priv inputs: u64, priv dt: f64, priv channels: Vec<Roots>, priv delay: Matrix }
+pub struct Zpk { priv outputs: u64, priv inputs: u64, priv dt: f64, priv channels: Vec<Roots>, priv delay: Matrix, priv names: Names }
 
 /// The largest relative error in the response that a model may gain when it is turned into a transfer function.
 pub const CONVERSION_ACCURACY: f64 = 1e-6
@@ -26,7 +26,7 @@ pub fn TransferFunction.of(outputs: u64, inputs: u64, move channels: Vec<Fractio
     if !dt.is_finite() || dt < 0.0 { fail .InvalidSampleTime }
     if channels.len() != outputs * inputs { fail .DimensionMismatch }
     for c in channels { if c.den.is_zero() { fail .ZeroPolynomial } }
-    TransferFunction { outputs, inputs, dt, channels, delay: Matrix.zeros(outputs, inputs) }
+    TransferFunction { outputs, inputs, dt, channels, delay: Matrix.zeros(outputs, inputs), names: no_names(0, outputs, inputs) }
 }
 
 /// A transfer function with one input and one output, from coefficients with the highest power first.
@@ -44,7 +44,7 @@ pub fn Zpk.of(outputs: u64, inputs: u64, move channels: Vec<Roots>, dt: f64) -> 
         let _ = grouped(c.zeros)?
         let _ = grouped(c.poles)?
     }
-    Zpk { outputs, inputs, dt, channels, delay: Matrix.zeros(outputs, inputs) }
+    Zpk { outputs, inputs, dt, channels, delay: Matrix.zeros(outputs, inputs), names: no_names(0, outputs, inputs) }
 }
 
 pub fn TransferFunction.inputs(f: TransferFunction) -> u64 { f.inputs }
@@ -56,6 +56,20 @@ pub fn Zpk.inputs(f: Zpk) -> u64 { f.inputs }
 pub fn Zpk.outputs(f: Zpk) -> u64 { f.outputs }
 pub fn Zpk.channel(f: Zpk, i: u64, j: u64) -> Roots requires i < f.outputs && j < f.inputs { f.channels[i * f.inputs + j].clone() }
 pub fn Zpk.delay(f: Zpk) -> Matrix { f.delay.clone() }
+
+/// Names the inputs as `System.set_input_names` does.
+pub fn TransferFunction.set_input_names(mut f: TransferFunction, names: [str]) fails { Error } { f.names.input = numbered(names, f.inputs)? }
+/// Names the outputs as `System.set_output_names` does.
+pub fn TransferFunction.set_output_names(mut f: TransferFunction, names: [str]) fails { Error } { f.names.output = numbered(names, f.outputs)? }
+pub fn TransferFunction.input_names(f: TransferFunction) -> Vec<str> { f.names.input.clone() }
+pub fn TransferFunction.output_names(f: TransferFunction) -> Vec<str> { f.names.output.clone() }
+
+/// Names the inputs as `System.set_input_names` does.
+pub fn Zpk.set_input_names(mut f: Zpk, names: [str]) fails { Error } { f.names.input = numbered(names, f.inputs)? }
+/// Names the outputs as `System.set_output_names` does.
+pub fn Zpk.set_output_names(mut f: Zpk, names: [str]) fails { Error } { f.names.output = numbered(names, f.outputs)? }
+pub fn Zpk.input_names(f: Zpk) -> Vec<str> { f.names.input.clone() }
+pub fn Zpk.output_names(f: Zpk) -> Vec<str> { f.names.output.clone() }
 
 /// Sets the delay of each channel, in units of time, or for a discrete one in samples.
 pub fn TransferFunction.set_delay(mut f: TransferFunction, delay: Matrix) fails { Error } {
@@ -84,7 +98,7 @@ pub fn TransferFunction.is_proper(f: TransferFunction) -> bool {
 pub fn TransferFunction.frequency_response(f: TransferFunction, omega: [f64]) -> FrequencyResponse fails { Error } {
     let values: Vec<dblas.Complex> = []
     for w in omega { for v in f.evaluate(on_axis(f.dt, w)?)? { values.push(v) } }
-    FrequencyResponse { dt: f.dt, omega: omega.to_vec(), outputs: f.outputs, inputs: f.inputs, values }
+    FrequencyResponse { dt: f.dt, omega: omega.to_vec(), outputs: f.outputs, inputs: f.inputs, values, names: f.names.clone() }
 }
 
 /// The response at one point `s`, or `z` for a discrete model, by rows.
@@ -129,7 +143,7 @@ priv fn reversed(p: Poly) -> Poly {
 pub fn Zpk.frequency_response(f: Zpk, omega: [f64]) -> FrequencyResponse fails { Error } {
     let values: Vec<dblas.Complex> = []
     for w in omega { for v in f.evaluate(on_axis(f.dt, w)?)? { values.push(v) } }
-    FrequencyResponse { dt: f.dt, omega: omega.to_vec(), outputs: f.outputs, inputs: f.inputs, values }
+    FrequencyResponse { dt: f.dt, omega: omega.to_vec(), outputs: f.outputs, inputs: f.inputs, values, names: f.names.clone() }
 }
 
 /// The response at one point `s`, or `z` for a discrete model, by rows.
@@ -169,7 +183,7 @@ priv fn from_root(at: Point, r: dblas.Complex) -> dblas.Complex {
 pub fn Zpk.transfer_function(f: Zpk) -> TransferFunction fails { Error } {
     let channels: Vec<Fraction> = []
     for c in f.channels { channels.push(Fraction { num: expanded(c.gain, grouped(c.zeros)?)?, den: expanded(1.0, grouped(c.poles)?)? }) }
-    TransferFunction { outputs: f.outputs, inputs: f.inputs, dt: f.dt, channels, delay: f.delay.clone() }
+    TransferFunction { outputs: f.outputs, inputs: f.inputs, dt: f.dt, channels, delay: f.delay.clone(), names: f.names.clone() }
 }
 
 /// Finds the zeros and the poles. Those met several times spread out by rounding, as roots of polynomials do.
@@ -184,7 +198,7 @@ pub fn TransferFunction.zpk(f: TransferFunction) -> Zpk fails { Error } {
         if !gain.is_finite() { fail .Overflow }
         channels.push(Roots { zeros: c.num.roots()?, poles: c.den.roots()?, gain })
     }
-    Zpk { outputs: f.outputs, inputs: f.inputs, dt: f.dt, channels, delay: f.delay.clone() }
+    Zpk { outputs: f.outputs, inputs: f.inputs, dt: f.dt, channels, delay: f.delay.clone(), names: f.names.clone() }
 }
 
 /// The zeros, poles and gain of each channel, without the states that channel does not need. Checks them against
@@ -195,7 +209,7 @@ pub fn System.zpk(s: System) -> Zpk fails { Error } {
     let bare = System.of(s.a.clone(), s.b.clone(), s.c.clone(), s.d.clone(), s.dt)?
     let channels: Vec<Roots> = []
     for i in 0..p { for j in 0..m { channels.push(factored(bare.select_by_index([j], [i])?)?) } }
-    Zpk { outputs: p, inputs: m, dt: s.dt, channels, delay: s.total_delay()? }
+    Zpk { outputs: p, inputs: m, dt: s.dt, channels, delay: s.total_delay()?, names: stateless(s.names) }
 }
 
 /// `zpk` multiplied out, and checked again against the response of the model.
@@ -306,10 +320,10 @@ pub fn Zpk.system(f: Zpk) -> System fails { Error } {
             adds.data[i * parts.len() + i * f.inputs + j] = 1.0
         }
     }
-    if parts.is_empty() { return System.gain(Matrix.zeros(f.outputs, f.inputs), f.dt)? }
+    if parts.is_empty() { return renamed(System.gain(Matrix.zeros(f.outputs, f.inputs), f.dt)?, f.names) }
     let out = series(series(System.gain(move reads, f.dt)?, append(parts)?)?, System.gain(move adds, f.dt)?)?
     out.set_path_delay(f.delay)?
-    out
+    renamed(out, f.names)
 }
 
 priv fn sections(c: Roots, dt: f64) -> System fails { Error } {
@@ -383,7 +397,7 @@ pub fn TransferFunction.system(f: TransferFunction) -> System fails { Error } {
     let by_column = companions(f.inputs, f.outputs, turned, f.dt)?
     let out = if by_row.states() <= by_column.states() { by_row } else { transposed(by_column)? }
     out.set_path_delay(f.delay)?
-    out
+    renamed(out, f.names)
 }
 
 /// Shares states among channels of a row with the same denominator.
