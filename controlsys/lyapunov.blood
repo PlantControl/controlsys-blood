@@ -1,0 +1,231 @@
+/// Lyapunov equations and Gramians.
+namespace controlsys
+
+/// The largest estimated relative error an equation solver returns a solution with.
+pub const ACCURACY: f64 = 1e-8
+
+/// A Lyapunov operator held by the Schur form `A = U * T * U^T`, so that equations with one `A`
+/// share the work: `X -> A X + X A^T`, or `X -> A X A^T - X` when `discrete`.
+struct Lyapunov { discrete: bool, a: Matrix, t: Matrix, u: Matrix }
+
+fn Lyapunov.of(a: Matrix, discrete: bool) -> Lyapunov fails { Error } {
+    let n = a.rows
+    let (t, u) = (a.clone(), Matrix.zeros(n, n))
+    let (wr, wi) = (Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64))
+    let r = dlapack.dgees(true, n, mut t.data, a.ld(), mut wr, mut wi, mut u.data, a.ld(), |_x: f64, _y: f64| -> bool { false })
+    if r.outcome != .Done { fail Error.NotConverged }
+    Lyapunov { discrete, a: a.clone(), t, u }
+}
+
+fn Lyapunov.apply(l: Lyapunov, x: Matrix) -> Matrix {
+    let ax = l.a.mul(x)
+    let at = l.a.transpose()
+    if l.discrete { ax.mul(at).add(-1.0, x) } else { ax.add(1.0, x.mul(at)) }
+}
+
+/// Solves `L(X) = C`, or `L^T(X) = C` for the adjoint operator. Nothing if `L` is singular to
+/// working precision.
+fn Lyapunov.solve(l: Lyapunov, c: Matrix, adjoint: bool) -> Option<Matrix> {
+    let n = c.rows
+    let ut = l.u.transpose()
+    let y = ut.mul(c).mul(l.u)
+    let (scale, ok) = if l.discrete {
+        (1.0f64, stein(l.t, adjoint, mut y))
+    } else if adjoint {
+        dlapack.dtrsyl(.Trans, .NoTrans, 1.0, n, n, l.t.data, y.ld(), l.t.data, y.ld(), mut y.data, c.ld())
+    } else {
+        dlapack.dtrsyl(.NoTrans, .Trans, 1.0, n, n, l.t.data, y.ld(), l.t.data, y.ld(), mut y.data, c.ld())
+    }
+    if !ok || scale == 0.0 { return .None }
+    .Some(l.u.mul(y.scale(1.0 / scale)).mul(ut))
+}
+
+/// Solves `T Y T^T - Y = C` in place for quasi-triangular `T`, or `T^T Y T - Y = C` when `adjoint`.
+/// False if some pair of eigenvalues has a product of 1 to working precision.
+fn stein(t: Matrix, adjoint: bool, mut y: Matrix) -> bool {
+    // Reversing rows and columns of T^T makes it upper triangular again.
+    if adjoint {
+        let turned = turn(y)
+        let ok = stein(turn(t.transpose()), false, mut turned)
+        y = turn(turned)
+        return ok
+    }
+    let n = t.rows
+    let size = t.norm1()
+    let least = EPS * std.num.max(1.0, size * size)
+    // ty holds T * Y for the columns of Y already found.
+    let ty = Matrix.zeros(n, n)
+    let right = n
+    while right > 0 {
+        let (l, nl) = block_ending(t, right)
+        let rhs = Matrix.zeros(n, nl)
+        for i in 0..n {
+            for j in 0..nl {
+                let sum = y.at(i, l + j)
+                for k in right..n { sum -= ty.at(i, k) * t.at(l + j, k) }
+                rhs.data[i * nl + j] = sum
+            }
+        }
+        let bottom = n
+        while bottom > 0 {
+            let (k, nk) = block_ending(t, bottom)
+            // w = T[k, below] * Y[below, l], whose product with T[l, l]^T moves to the right.
+            let w = Matrix.zeros(nk, nl)
+            for i in 0..nk { for j in 0..nl { for r in bottom..n { w.data[i * nl + j] += t.at(k + i, r) * y.at(r, l + j) } } }
+            let (m, b): (Matrix, Matrix) = (Matrix.zeros(nk * nl, nk * nl), Matrix.zeros(nk * nl, 1))
+            for i in 0..nk {
+                for j in 0..nl {
+                    let sum = rhs.at(k + i, j)
+                    for q in 0..nl { sum -= w.at(i, q) * t.at(l + j, l + q) }
+                    b.data[i * nl + j] = sum
+                    for p in 0..nk { for q in 0..nl { m.data[(i * nl + j) * nk * nl + p * nl + q] = t.at(k + i, k + p) * t.at(l + j, l + q) } }
+                    m.data[(i * nl + j) * (nk * nl + 1)] -= 1.0
+                }
+            }
+            if !eliminate(least, mut m, mut b) { return false }
+            for i in 0..nk { for j in 0..nl { y.data[(k + i) * n + l + j] = b.data[i * nl + j] } }
+            bottom = k
+        }
+        for i in 0..n {
+            for j in 0..nl {
+                let sum: f64 = 0.0
+                for r in (if i > 0 { i - 1 } else { 0 })..n { sum += t.at(i, r) * y.at(r, l + j) }
+                ty.data[i * n + l + j] = sum
+            }
+        }
+        right = l
+    }
+    true
+}
+
+/// The start and size of the diagonal block whose last row is `end - 1`.
+fn block_ending(t: Matrix, end: u64) -> (u64, u64) {
+    if end > 1 && t.at(end - 1, end - 2) != 0.0 { (end - 2, 2) } else { (end - 1, 1) }
+}
+
+/// Reverses the order of the rows and of the columns.
+fn turn(m: Matrix) -> Matrix {
+    let out = m.clone()
+    let len = m.data.len()
+    for i in 0..len { out.data[i] = m.data[len - 1 - i] }
+    out
+}
+
+/// Solves `m * x = b` in place by elimination with complete pivoting. False if a pivot is below `least`.
+fn eliminate(least: f64, mut m: Matrix, mut b: Matrix) -> bool {
+    let n = m.rows
+    let order = Vec.filled(n, 0u64)
+    for i in 0..n {
+        let (row, column, top) = (i, i, 0.0f64)
+        for r in i..n {
+            for c in i..n {
+                if m.at(r, c).abs() > top {
+                    top = m.at(r, c).abs()
+                    row = r
+                    column = c
+                }
+            }
+        }
+        if !(top >= least) { return false }
+        dblas.dswap_in(n, mut m.data, row * n, 1, i * n, 1)
+        dblas.dswap_in(1, mut b.data, row, 1, i, 1)
+        dblas.dswap_in(n, mut m.data, column, n, i, n)
+        order[i] = column
+        for r in i + 1..n {
+            let f = m.at(r, i) / m.at(i, i)
+            b.data[r] -= f * b.data[i]
+            for c in i + 1..n { m.data[r * n + c] -= f * m.data[i * n + c] }
+        }
+    }
+    for step in 0..n {
+        let i = n - 1 - step
+        for c in i + 1..n { b.data[i] -= m.at(i, c) * b.data[c] }
+        b.data[i] /= m.at(i, i)
+    }
+    for step in 0..n { dblas.dswap_in(1, mut b.data, n - 1 - step, 1, order[n - 1 - step], 1) }
+    true
+}
+
+/// An estimate of how much `L^-1` can magnify the summed size of a matrix.
+fn Lyapunov.magnification(l: Lyapunov) -> Option<f64> {
+    let n = l.a.rows
+    let x = Matrix.zeros(n, n)
+    let signs = Vec.filled(n * n, 0.0f64)
+    let e = dlapack.new_estimate()
+    loop {
+        let request = dlapack.dlacn2(mut x.data, mut signs, mut e)
+        if request == .Done { return .Some(e.value) }
+        match l.solve(x, request == .MultiplyTrans) {
+            .Some(next) => { x = next },
+            .None => return .None,
+        }
+    }
+}
+
+/// A bound on the rounding in evaluating `L(x)`.
+fn Lyapunov.rounding(l: Lyapunov, x: Matrix) -> Matrix {
+    let (a, size) = (l.a.abs(), x.abs())
+    let at = a.transpose()
+    let sum = if l.discrete { a.mul(size).mul(at).add(1.0, size) } else { a.mul(size).add(1.0, size.mul(at)) }
+    sum.scale((2 * l.a.rows + 4).to_f64() * EPS)
+}
+
+/// `part / whole`, taking `0 / 0` as no error.
+fn relative(part: f64, whole: f64) -> f64 { if part == 0.0 { 0.0 } else { part / whole } }
+
+fn lyapunov(a: Matrix, q: Matrix, discrete: bool) -> Matrix fails { Error } {
+    let n = a.rows
+    if a.cols != n || q.rows != n || q.cols != n { fail Error.DimensionMismatch }
+    if n == 0 { fail Error.NoStates }
+    if !is_symmetric(q) { fail Error.NotSymmetric }
+    let l = Lyapunov.of(a, discrete)?
+    let x = match l.solve(q.scale(-1.0), false) {
+        .Some(found) => found.symmetric_part(),
+        .None => fail Error.Singular,
+    }
+    if !x.is_finite() { fail Error.Overflow }
+    match l.solve(l.apply(x).add(1.0, q), false) {
+        .Some(step) => { x = x.add(-1.0, step).symmetric_part() },
+        .None => fail Error.Singular,
+    }
+    let magnification = match l.magnification() {
+        .Some(found) => found,
+        .None => fail Error.Singular,
+    }
+    if !x.is_finite() { fail Error.Overflow }
+    let residual = l.apply(x).add(1.0, q).total() + l.rounding(x).total()
+    accept(relative(magnification * residual, x.total()))?
+    x
+}
+
+/// Fails if the estimated relative error of a solution is above `ACCURACY`.
+fn accept(estimate: f64) fails { Error } {
+    if !(estimate < 1.0) { fail Error.Singular }
+    if estimate > ACCURACY { fail Error.Inaccurate { estimate } }
+}
+
+/// Symmetric but for rounding.
+fn is_symmetric(m: Matrix) -> bool {
+    let room = 1e-12 * dlapack.dlange(.MaxAbs, m.rows, m.cols, m.data, m.ld())
+    for i in 0..m.rows { for j in 0..i { if !((m.at(i, j) - m.at(j, i)).abs() <= room) { return false } } }
+    true
+}
+
+/// Solves `A X + X A^T + Q = 0` for symmetric `Q`. The equation is singular when two eigenvalues of
+/// `A` add up to 0. Solutions whose estimated error is above `ACCURACY` are refused.
+pub fn lyap(a: Matrix, q: Matrix) -> Matrix fails { Error } { lyapunov(a, q, false)? }
+
+/// Solves `A X A^T - X + Q = 0` for symmetric `Q`. The equation is singular when two eigenvalues of
+/// `A` multiply to 1. Solutions whose estimated error is above `ACCURACY` are refused.
+pub fn dlyap(a: Matrix, q: Matrix) -> Matrix fails { Error } { lyapunov(a, q, true)? }
+
+@derive(Copy, Eq)
+pub enum Gramian { Controllability, Observability }
+
+/// The Gramian of a stable model.
+pub fn System.gramian(s: System, kind: Gramian) -> Matrix fails { Error } {
+    if s.states() == 0 { fail Error.NoStates }
+    if !s.is_stable()? { fail Error.Unstable }
+    let (a, f) = if kind == .Controllability { (s.a.clone(), s.b.clone()) } else { (s.a.transpose(), s.c.transpose()) }
+    lyapunov(a, f.mul(f.transpose()).symmetric_part(), !s.is_continuous())?
+}

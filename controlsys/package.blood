@@ -1,0 +1,10 @@
+/// `controlsys`: linear time-invariant state-space models, their analysis, and LQR design.
+Package {
+    name: "controlsys"
+    caps: []
+    deps: [
+        Dep { name: "blas", source: .Blood },
+        Dep { name: "dblas" },
+        Dep { name: "dlapack" },
+    ]
+}

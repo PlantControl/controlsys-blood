@@ -1,0 +1,37 @@
+/// Failures shared by every operation.
+namespace controlsys
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Error {
+    /// Matrix or model sizes that do not fit together.
+    DimensionMismatch,
+    /// A NaN or infinite input.
+    NotFinite,
+    /// A sample time that is negative, NaN or infinite, or zero where a discrete model is wanted.
+    InvalidSampleTime,
+    /// Models with different sample times.
+    DomainMismatch,
+    /// A continuous model where a discrete one is needed, or the reverse.
+    WrongDomain,
+    /// A model without states where the result needs some.
+    NoStates,
+    /// A feedback loop whose `I - D1 * D2` is singular to working precision.
+    AlgebraicLoop,
+    /// A pole at DC, or too near to tell: s = 0 for a continuous model, z = 1 for a discrete one.
+    PoleAtDc,
+    /// A matrix that must be inverted, or an equation that must be solved, is singular to working
+    /// precision.
+    Singular,
+    /// A model that must be stable is not.
+    Unstable,
+    NotSymmetric,
+    NotPositiveDefinite,
+    /// A result beyond the range of `f64`.
+    Overflow,
+    /// The eigenvalue iteration did not converge.
+    NotConverged,
+    /// A Riccati equation with no stabilizing solution, or too near to having none to tell.
+    NoStabilizingSolution,
+    /// A solution was found, but its estimated relative error is above `ACCURACY`.
+    Inaccurate { estimate: f64 },
+}

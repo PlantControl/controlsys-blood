@@ -1,1 +1,1 @@
-Workspace { members: ["dblas", "dlapack"] }
+Workspace { members: ["dblas", "dlapack", "controlsys", "example"] }

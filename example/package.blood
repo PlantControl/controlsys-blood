@@ -1,0 +1,7 @@
+/// `example`: designs and discretizes a controller for a cart with an inverted pendulum.
+Package {
+    name: "example"
+    version: "0.1.0"
+    entry: "example.main"
+    deps: [Dep { name: "controlsys" }]
+}

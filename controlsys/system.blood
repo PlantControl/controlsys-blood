@@ -1,0 +1,33 @@
+/// State-space models.
+namespace controlsys
+
+/// `x' = A x + B u`, `y = C x + D u`, or `x[k+1] = A x[k] + B u[k]` when `dt > 0`. Built by
+/// `System.of` or `System.gain`, so its sizes always agree and its entries are finite.
+@derive(std.Eq, std.Show)
+pub struct System { priv a: Matrix, priv b: Matrix, priv c: Matrix, priv d: Matrix, priv dt: f64 }
+
+/// `dt` is the sample time, or 0 for a continuous model.
+pub fn System.of(a: Matrix, b: Matrix, c: Matrix, d: Matrix, dt: f64) -> System fails { Error } {
+    if !dt.is_finite() || dt < 0.0 { fail Error.InvalidSampleTime }
+    if a.rows != a.cols || b.rows != a.rows || c.cols != a.cols || d.rows != c.rows || d.cols != b.cols {
+        fail Error.DimensionMismatch
+    }
+    if !(a.is_finite() && b.is_finite() && c.is_finite() && d.is_finite()) { fail Error.NotFinite }
+    System { a: a.clone(), b: b.clone(), c: c.clone(), d: d.clone(), dt }
+}
+
+/// A model without states: `y = D u`.
+pub fn System.gain(d: Matrix, dt: f64) -> System fails { Error } {
+    System.of(Matrix.zeros(0, 0), Matrix.zeros(0, d.cols), Matrix.zeros(d.rows, 0), d, dt)?
+}
+
+pub fn System.states(s: System) -> u64 { s.a.rows }
+pub fn System.inputs(s: System) -> u64 { s.d.cols }
+pub fn System.outputs(s: System) -> u64 { s.d.rows }
+pub fn System.is_continuous(s: System) -> bool { s.dt == 0.0 }
+
+/// Checks a computed model, whose only possible flaw is an entry beyond the range of `f64`.
+fn computed(a: Matrix, b: Matrix, c: Matrix, d: Matrix, dt: f64) -> System fails { Error } {
+    if !(a.is_finite() && b.is_finite() && c.is_finite() && d.is_finite()) { fail Error.Overflow }
+    System.of(a, b, c, d, dt)?
+}

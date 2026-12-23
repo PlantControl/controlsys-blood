@@ -1,0 +1,39 @@
+namespace example
+
+fn show(name: str, m: controlsys.Matrix) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${name}:")?
+    for i in 0..m.rows { for j in 0..m.cols { std.sys.Stdio.write_out(" ${m.at(i, j)}")? } }
+    std.sys.Stdio.write_out("\n")?
+}
+
+fn show_poles(name: str, poles: [controlsys.Complex]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${name}:")?
+    for p in poles { std.sys.Stdio.write_out(" ${p.re} ${p.im}")? }
+    std.sys.Stdio.write_out("\n")?
+}
+
+/// Prints each result as `name: numbers`, with poles as pairs of real and imaginary parts.
+/// `oracle/example` reads this and compares it with Go controlsys.
+pub fn main() needs { std.sys.Stdio } fails { controlsys.Error, std.sys.IoError } {
+    // States: cart position and speed, pendulum angle from upright and its rate. Input: force.
+    let a = controlsys.Matrix.of(4, 4, [
+        0.0, 1.0, 0.0, 0.0,
+        0.0, -0.1, 3.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+        0.0, -0.5, 30.0, 0.0,
+    ])?
+    let b = controlsys.Matrix.of(4, 1, [0.0, 2.0, 0.0, 5.0])?
+    let states = controlsys.Matrix.identity(4)
+    let plant = controlsys.System.of(a, b, states, controlsys.Matrix.zeros(4, 1), 0.0)?
+    let q = controlsys.Matrix.identity(4).scale(10.0)
+    let design = plant.lqr(q, controlsys.Matrix.identity(1))?
+    let closed = controlsys.feedback(plant, controlsys.System.gain(design.gain, 0.0)?, .Negative)?
+    let sampled = closed.c2d(0.02, .ZeroOrderHold)?
+
+    show_poles("plant poles", plant.poles()?)?
+    show("gain", design.gain)?
+    show_poles("closed-loop poles", closed.poles()?)?
+    show("closed-loop DC gain", closed.dc_gain()?)?
+    show("controllability Gramian", closed.gramian(.Controllability)?)?
+    show_poles("sampled poles", sampled.poles()?)?
+}

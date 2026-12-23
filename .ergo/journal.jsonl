@@ -65,3 +65,16 @@
 {"version":1,"task_id":"7XXWAD","kind":"done","at":"2026-12-23T07:28:29.930188Z","agent":"claude-opus-5-6@macbook","text":"dlasy2, dlaexc, dtrexc, dtrsen. All 1x1/2x2 moves on 12 random forms, pairs that split on the way, and gonum's known refused swap. dtrsen omits the condition numbers s and sep: only controlsys hinfsyn.go uses them."}
 {"version":1,"task_id":"MO5HWK","kind":"done","at":"2026-12-23T07:28:29.967316Z","agent":"claude-opus-5-6@macbook","text":"dgees with a selection function; selected lead, pairs never split, n to 45, entries 1e-290 to 1e300, NaN returned as NotConverged. 12x12 Hamiltonian splits 6/6 and its subspace solves the Riccati equation."}
 {"version":1,"task_id":"KUZUQT","kind":"done","at":"2026-12-23T07:28:29.989265Z","agent":"claude-opus-5-6@macbook","text":"dtrsyl: all 8 option sets match gonum incl. the perturbed flag; scales rather than overflows. Built on dlasy2, so dlaln2 is not needed here."}
+{"version":1,"task_id":"4OL2BH","kind":"claim","at":"2026-12-23T07:33:03.463096Z","agent":"claude-opus-5-6@macbook"}
+{"version":1,"task_id":"FGAD2X","kind":"created","at":"2026-12-23T07:33:35.903196Z"}
+{"version":1,"task_id":"4OL2BH","kind":"done","at":"2026-12-23T07:40:07.849008Z","agent":"claude-opus-5-6@macbook","text":"controlsys package: System, series, parallel, feedback. Match Go v2.5.1 on 6 plants; hidden singular loops refused; zero-state models work."}
+{"version":1,"task_id":"SPSYFX","kind":"claim","at":"2026-12-23T07:40:07.878363Z","agent":"claude-opus-5-6@macbook"}
+{"version":1,"task_id":"SPSYFX","kind":"done","at":"2026-12-23T07:40:07.897943Z","agent":"claude-opus-5-6@macbook","text":"poles, is_stable, dc_gain match Go. A pole at DC gives Error.PoleAtDc; slow poles to 1e-20 still work."}
+{"version":1,"task_id":"CD4IGA","kind":"claim","at":"2026-12-23T07:40:07.912204Z","agent":"claude-opus-5-6@macbook"}
+{"version":1,"task_id":"CD4IGA","kind":"done","at":"2026-12-23T07:40:07.927927Z","agent":"claude-opus-5-6@macbook","text":"expm, ZOH and Tustin match Go to 1e-12 for stable, integrating and stiff plants."}
+{"version":1,"task_id":"5OVCM7","kind":"claim","at":"2026-12-23T07:40:07.943996Z","agent":"claude-opus-5-6@macbook"}
+{"version":1,"task_id":"5OVCM7","kind":"done","at":"2026-12-23T07:40:07.957339Z","agent":"claude-opus-5-6@macbook","text":"lyap, dlyap and both Gramians match Go to 1e-9. Error estimated from the residual; Singular, Inaccurate and Unstable are typed."}
+{"version":1,"task_id":"4BMYBX","kind":"claim","at":"2026-12-23T07:40:07.970012Z","agent":"claude-opus-5-6@macbook"}
+{"version":1,"task_id":"4BMYBX","kind":"done","at":"2026-12-23T07:40:07.983787Z","agent":"claude-opus-5-6@macbook","text":"care and lqr in the compact form, not Go's certified solver: subspace, Newton steps, error estimate, 1e-8 limit. Match Go to 1e-9 on 6 plants. Refuses some hard problems Go solves. dsyev was not needed, so that dependency was dropped."}
+{"version":1,"task_id":"AF4LEE","kind":"claim","at":"2026-12-23T07:40:08.001244Z","agent":"claude-opus-5-6@macbook"}
+{"version":1,"task_id":"AF4LEE","kind":"block","at":"2026-12-23T07:40:08.016131Z","agent":"claude-opus-5-6@macbook","text":"Example done: agrees with Go controlsys to 1.4e-14 relative. Waiting for the maintainer to review the public API names in controlsys/."}

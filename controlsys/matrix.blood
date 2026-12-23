@@ -1,0 +1,90 @@
+/// A dense row-major matrix.
+namespace controlsys
+
+@derive(std.Eq, std.Show)
+pub struct Matrix { priv rows: u64, priv cols: u64, priv data: Vec<f64> }
+
+/// Fails unless `data` holds `rows * cols` finite numbers, row by row.
+pub fn Matrix.of(rows: u64, cols: u64, data: [f64]) -> Matrix fails { Error } {
+    if data.len() != rows * cols { fail Error.DimensionMismatch }
+    for v in data { if !v.is_finite() { fail Error.NotFinite } }
+    Matrix { rows, cols, data: data.to_vec() }
+}
+
+pub fn Matrix.zeros(rows: u64, cols: u64) -> Matrix { Matrix { rows, cols, data: Vec.filled(rows * cols, 0.0f64) } }
+
+pub fn Matrix.identity(n: u64) -> Matrix {
+    let m = Matrix.zeros(n, n)
+    for i in 0..n { m.data[i * n + i] = 1.0 }
+    m
+}
+
+/// The distance between rows, which BLAS wants to be at least 1.
+fn Matrix.ld(m: Matrix) -> u64 { std.num.max(m.cols, 1) }
+
+pub fn Matrix.at(m: Matrix, i: u64, j: u64) -> f64 requires i < m.rows && j < m.cols { m.data[i * m.cols + j] }
+
+pub fn Matrix.is_finite(m: Matrix) -> bool {
+    for v in m.data { if !v.is_finite() { return false } }
+    true
+}
+
+pub fn Matrix.transpose(m: Matrix) -> Matrix {
+    let t = Matrix.zeros(m.cols, m.rows)
+    for i in 0..m.rows { for j in 0..m.cols { t.data[j * m.rows + i] = m.data[i * m.cols + j] } }
+    t
+}
+
+pub fn Matrix.scale(m: Matrix, by: f64) -> Matrix {
+    let out = m.clone()
+    for v in mut out.data { v *= by }
+    out
+}
+
+/// `a + factor * b`.
+pub fn Matrix.add(a: Matrix, factor: f64, b: Matrix) -> Matrix requires a.rows == b.rows && a.cols == b.cols {
+    let out = a.clone()
+    for i in 0..out.data.len() { out.data[i] += factor * b.data[i] }
+    out
+}
+
+pub fn Matrix.mul(a: Matrix, b: Matrix) -> Matrix requires a.cols == b.rows {
+    let out = Matrix.zeros(a.rows, b.cols)
+    dblas.dgemm(.NoTrans, .NoTrans, a.rows, b.cols, a.cols, 1.0, a.data, a.ld(), b.data, b.ld(), 0.0, mut out.data, b.ld())
+    out
+}
+
+/// Copies `m` into `into` with its first element at `(row, col)`.
+fn Matrix.put(mut into: Matrix, row: u64, col: u64, m: Matrix) requires row + m.rows <= into.rows && col + m.cols <= into.cols {
+    for i in 0..m.rows { for j in 0..m.cols { into.data[(row + i) * into.cols + col + j] = m.data[i * m.cols + j] } }
+}
+
+/// `[a b; c d]`.
+fn blocks(a: Matrix, b: Matrix, c: Matrix, d: Matrix) -> Matrix
+    requires a.rows == b.rows && c.rows == d.rows && a.cols == c.cols && b.cols == d.cols {
+    let out = Matrix.zeros(a.rows + c.rows, a.cols + b.cols)
+    out.put(0, 0, a)
+    out.put(0, a.cols, b)
+    out.put(a.rows, 0, c)
+    out.put(a.rows, a.cols, d)
+    out
+}
+
+fn Matrix.abs(m: Matrix) -> Matrix {
+    let out = m.clone()
+    for v in mut out.data { v = v.abs() }
+    out
+}
+
+/// The largest column sum.
+fn Matrix.norm1(m: Matrix) -> f64 { dlapack.dlange(.One, m.rows, m.cols, m.data, m.ld()) }
+
+/// The sum of every element's size.
+fn Matrix.total(m: Matrix) -> f64 { dblas.dasum(m.data.len(), m.data, 1) }
+
+/// The mean of a square matrix and its transpose.
+fn Matrix.symmetric_part(m: Matrix) -> Matrix requires m.rows == m.cols {
+    let out = m.clone()
+    for i in 0..m.rows { for j in 0..m.cols { out.data[i * m.cols + j] = 0.5 * m.at(i, j) + 0.5 * m.at(j, i) } }
+    out
+}

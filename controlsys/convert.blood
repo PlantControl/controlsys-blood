@@ -1,0 +1,97 @@
+/// The matrix exponential and conversion to discrete time.
+namespace controlsys
+
+@derive(Copy, Eq)
+pub enum Method {
+    /// Exact for inputs held constant between samples.
+    ZeroOrderHold,
+    /// The bilinear map `s = 2 / dt * (z - 1) / (z + 1)`.
+    Tustin,
+}
+
+const PADE: [Vec<f64>; 5] = [
+    [120.0, 60.0, 12.0, 1.0],
+    [30240.0, 15120.0, 3360.0, 420.0, 30.0, 1.0],
+    [17297280.0, 8648640.0, 1995840.0, 277200.0, 25200.0, 1512.0, 56.0, 1.0],
+    [17643225600.0, 8821612800.0, 2075673600.0, 302702400.0, 30270240.0, 2162160.0, 110880.0, 3960.0, 90.0, 1.0],
+    [
+        64764752532480000.0, 32382376266240000.0, 7771770303897600.0, 1187353796428800.0, 129060195264000.0,
+        10559470521600.0, 670442572800.0, 33522128640.0, 1323241920.0, 40840800.0, 960960.0, 16380.0, 182.0, 1.0,
+    ],
+]
+/// The largest 1-norm each approximant in `PADE` serves.
+const PADE_REACH: [f64; 5] = [0.015, 0.25, 0.95, 2.1, 5.4]
+
+/// `e^a`, by scaling and squaring with a Pade approximant.
+pub fn expm(a: Matrix) -> Matrix fails { Error } {
+    if a.rows != a.cols { fail Error.DimensionMismatch }
+    if !a.is_finite() { fail Error.NotFinite }
+    let size = a.norm1()
+    if !size.is_finite() { fail Error.Overflow }
+    let (squarings, factor) = (0u64, 1.0f64)
+    while size * factor > PADE_REACH[4] {
+        factor *= 0.5
+        squarings += 1
+    }
+    let order: u64 = 0
+    while size * factor > PADE_REACH[order] { order += 1 }
+    let b = PADE[order]
+    let x = a.scale(factor)
+    let square = x.mul(x)
+    let power = Matrix.identity(a.rows)
+    let (odd, even) = (power.scale(b[1]), power.scale(b[0]))
+    for k in 1..b.len() / 2 {
+        power = power.mul(square)
+        odd = odd.add(b[2 * k + 1], power)
+        even = even.add(b[2 * k], power)
+    }
+    odd = x.mul(odd)
+    let e = match solve(even.add(-1.0, odd), even.add(1.0, odd)) {
+        .Some(found) => found,
+        .None => fail Error.Overflow,
+    }
+    for _ in 0..squarings { e = e.mul(e) }
+    if !e.is_finite() { fail Error.Overflow }
+    e
+}
+
+/// Converts a continuous model to sample time `dt`.
+pub fn System.c2d(s: System, dt: f64, method: Method) -> System fails { Error } {
+    if !s.is_continuous() { fail Error.WrongDomain }
+    if !dt.is_finite() || dt <= 0.0 { fail Error.InvalidSampleTime }
+    if method == .Tustin { tustin(s, dt)? } else { hold(s, dt)? }
+}
+
+/// Reads the discrete `A` and `B` from the exponential of `dt * [A B; 0 0]`.
+fn hold(s: System, dt: f64) -> System fails { Error } {
+    let (n, m) = (s.states(), s.inputs())
+    let reach = std.num.max(s.a.norm1() * dt, 1.0)
+    let size = s.b.norm1()
+    if !(reach.is_finite() && size.is_finite()) { fail Error.Overflow }
+    // The result is linear in B. Shrinking a large B avoids squarings that would cost A accuracy.
+    let shrink: f64 = 1.0
+    while size * shrink * dt > reach { shrink *= 0.5 }
+    let e = expm(blocks(s.a.scale(dt), s.b.scale(shrink).scale(dt), Matrix.zeros(m, n), Matrix.zeros(m, m)))?
+    let (a, b) = (Matrix.zeros(n, n), Matrix.zeros(n, m))
+    for i in 0..n {
+        for j in 0..n { a.data[i * n + j] = e.at(i, j) }
+        for j in 0..m { b.data[i * m + j] = e.at(i, n + j) / shrink }
+    }
+    computed(a, b, s.c, s.d, dt)?
+}
+
+/// Splits the scaling between B and C as Go controlsys does. Fails with `Singular` for a pole at `2 / dt`.
+fn tustin(s: System, dt: f64) -> System fails { Error } {
+    let beta = 2.0 / dt
+    if !(2.0 * beta).is_finite() { fail Error.Overflow }
+    let n = s.states()
+    let inverse = match solve(s.a.add(-beta, Matrix.identity(n)), Matrix.identity(n)) {
+        .Some(found) => found,
+        .None => fail Error.Singular,
+    }
+    let wb = inverse.mul(s.b)
+    computed(
+        Matrix.identity(n).add(2.0 * beta, inverse).scale(-1.0), wb.scale(-2.0),
+        s.c.mul(inverse).scale(-beta), s.d.add(-1.0, s.c.mul(wb)), dt,
+    )?
+}
