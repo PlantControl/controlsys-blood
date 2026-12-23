@@ -1,0 +1,274 @@
+/// Real Schur form of a Hessenberg matrix by QR iteration.
+namespace dlapack
+
+const ROOT_TINY: f64 = 2.002083095183101e-146
+const EXCEPTIONAL_SHIFT_EVERY: u64 = 10
+
+@derive(Copy, Eq)
+pub enum SchurJob { Eigenvalues, Form }
+
+/// What to do with the matrix `z` of Schur vectors: ignore it, start it from the identity, or
+/// multiply the orthogonal matrix already in it.
+@derive(Copy, Eq)
+pub enum SchurVectors { None, Fresh, Update }
+
+@derive(Copy)
+pub struct Rotation { cs: f64, sn: f64, r: f64 }
+
+/// The rotation with `cs * f + sn * g = r` and `cs * g - sn * f = 0`.
+pub fn dlartg(f: f64, g: f64) -> Rotation {
+    if g == 0.0 { return Rotation { cs: 1.0, sn: 0.0, r: f } }
+    if f == 0.0 { return Rotation { cs: 0.0, sn: (1.0f64).copysign(g), r: g.abs() } }
+    let low = SAFE_MIN.sqrt()
+    let high = (0.5 / SAFE_MIN).sqrt()
+    let inside = f.abs() > low && f.abs() < high && g.abs() > low && g.abs() < high
+    let u = if inside { 1.0 } else { std.num.min(std.num.max(SAFE_MIN, std.num.max(f.abs(), g.abs())), 1.0 / SAFE_MIN) }
+    let (fs, gs) = (f / u, g / u)
+    let d = (fs * fs + gs * gs).sqrt()
+    let r = d.copysign(f)
+    Rotation { cs: fs.abs() / d, sn: gs / r, r: r * u }
+}
+
+/// A 2x2 block in standard form, `[a b; c d]`, and the rotation that made it. Either `c` is zero and
+/// the eigenvalues are `a` and `d`, or `a == d`, `b * c < 0` and they are `a +- i * im`.
+@derive(Copy)
+pub struct Standard { a: f64, b: f64, c: f64, d: f64, im: f64, cs: f64, sn: f64 }
+
+fn standard(a: f64, b: f64, c: f64, d: f64, cs: f64, sn: f64) -> Standard {
+    let im = if c == 0.0 { 0.0 } else { b.abs().sqrt() * c.abs().sqrt() }
+    Standard { a, b, c, d, im, cs, sn }
+}
+
+/// Puts the 2x2 matrix `[a b; c d]` into standard form:
+/// `[a b; c d] = [cs -sn; sn cs] * standard * [cs sn; -sn cs]`.
+pub fn dlanv2(a: f64, b: f64, c: f64, d: f64) -> Standard {
+    if c == 0.0 { return standard(a, b, 0.0, d, 1.0, 0.0) }
+    if b == 0.0 { return standard(d, -c, 0.0, a, 0.0, 1.0) }
+    if a == d && (b < 0.0) != (c < 0.0) { return standard(a, b, c, d, 1.0, 0.0) }
+    let gap = a - d
+    let p = gap / 2.0
+    let big = std.num.max(b.abs(), c.abs())
+    let least = std.num.min(b.abs(), c.abs())
+    let small = if (b < 0.0) != (c < 0.0) { -least } else { least }
+    let scale = std.num.max(p.abs(), big)
+    let z = p / scale * p + big / scale * small
+    if z >= 4.0 * EPS {
+        let root = p + (scale.sqrt() * z.sqrt()).copysign(if p > 0.0 { 1.0 } else { -1.0 })
+        let tau = dlapy2(c, root)
+        return standard(d + root, b - c, 0.0, d - big / root * small, root / tau, c / tau)
+    }
+    let sigma = b + c
+    for _ in 0..20 {
+        let size = std.num.max(gap.abs(), sigma.abs())
+        if size >= 1.0 / ROOT_TINY {
+            sigma *= ROOT_TINY
+            gap *= ROOT_TINY
+        } else if size <= ROOT_TINY {
+            sigma /= ROOT_TINY
+            gap /= ROOT_TINY
+        } else {
+            break
+        }
+    }
+    let tau = dlapy2(sigma, gap)
+    let cs = ((1.0 + sigma.abs() / tau) / 2.0).sqrt()
+    let sn = -(gap / 2.0 / (tau * cs)) * (if sigma < 0.0 { -1.0 } else { 1.0 })
+    let (a1, b1) = (a * cs + b * sn, b * cs - a * sn)
+    let (c1, d1) = (c * cs + d * sn, d * cs - c * sn)
+    let mean = ((a1 * cs + c1 * sn) + (d1 * cs - b1 * sn)) / 2.0
+    let upper = b1 * cs + d1 * sn
+    let lower = c1 * cs - a1 * sn
+    if lower == 0.0 { return standard(mean, upper, 0.0, mean, cs, sn) }
+    if upper == 0.0 { return standard(mean, -lower, 0.0, mean, -sn, cs) }
+    if (upper < 0.0) != (lower < 0.0) { return standard(mean, upper, lower, mean, cs, sn) }
+    let (sab, sac) = (upper.abs().sqrt(), lower.abs().sqrt())
+    let spread = (sab * sac).copysign(lower)
+    let size = 1.0 / (upper + lower).abs().sqrt()
+    let (cs1, sn1) = (sab * size, sac * size)
+    standard(mean + spread, upper - lower, 0.0, mean - spread, cs * cs1 - sn * sn1, cs * sn1 + sn * cs1)
+}
+
+/// Whether the subdiagonal element of row `k` can be set to zero.
+fn negligible(k: u64, lo: u64, hi: u64, h: [f64], ldh: u64, tiny: f64) -> bool {
+    let sub = h[k * ldh + k - 1].abs()
+    if sub <= tiny { return true }
+    let above = h[(k - 1) * ldh + k - 1]
+    let own = h[k * ldh + k]
+    let size = above.abs() + own.abs()
+    if size == 0.0 {
+        if k >= lo + 2 { size += h[(k - 1) * ldh + k - 2].abs() }
+        if k + 1 < hi { size += h[(k + 1) * ldh + k].abs() }
+    }
+    if !(sub <= EPS * size) { return false }
+    let other = h[(k - 1) * ldh + k].abs()
+    let (ab, ba) = (std.num.max(sub, other), std.num.min(sub, other))
+    let gap = (above - own).abs()
+    let (aa, bb) = (std.num.max(own.abs(), gap), std.num.min(own.abs(), gap))
+    let s = aa + ab
+    ab / s * ba <= std.num.max(tiny, aa / s * bb * EPS)
+}
+
+/// Two shifts, `re1 +- i * im` when complex, and `im` zero otherwise.
+@derive(Copy)
+struct Shifts { re: f64, im: f64 }
+
+/// The shifts for a step on the block `l..=i`: the eigenvalues of its last 2x2 block, or when no
+/// progress has been made for a while, values chosen to break a cycle.
+fn choose_shifts(l: u64, i: u64, stalled: u64, h: [f64], ldh: u64) -> Shifts {
+    let h11 = h[(i - 1) * ldh + i - 1]
+    let h21 = h[i * ldh + i - 1]
+    let h12 = h[(i - 1) * ldh + i]
+    let h22 = h[i * ldh + i]
+    if stalled % EXCEPTIONAL_SHIFT_EVERY == 0 {
+        let bottom = stalled % (2 * EXCEPTIONAL_SHIFT_EVERY) == 0
+        let s = if bottom {
+            h21.abs() + h[(i - 1) * ldh + i - 2].abs()
+        } else {
+            h[(l + 1) * ldh + l].abs() + h[(l + 2) * ldh + l + 1].abs()
+        }
+        h11 = 0.75 * s + (if bottom { h22 } else { h[l * ldh + l] })
+        h12 = -0.4375 * s
+        h21 = s
+        h22 = h11
+    }
+    let s = h11.abs() + h12.abs() + h21.abs() + h22.abs()
+    if s == 0.0 { return Shifts { re: 0.0, im: 0.0 } }
+    h11 /= s
+    h21 /= s
+    h12 /= s
+    h22 /= s
+    let mean = (h11 + h22) / 2.0
+    let det = (h11 - mean) * (h22 - mean) - h12 * h21
+    let root = det.abs().sqrt()
+    if det >= 0.0 { return Shifts { re: mean * s, im: root * s } }
+    let nearer = if (mean + root - h22).abs() <= (mean - root - h22).abs() { mean + root } else { mean - root }
+    Shifts { re: nearer * s, im: 0.0 }
+}
+
+/// Applies the reflector `(1, v1, v2)` with factor `tau` to `count` triples of elements that lie
+/// `gap` apart, the first at `at` and each next one `step` further. A pair has `v2 == 0` and
+/// `pair` set, and then the third element is not touched.
+@overflow(wrap)
+priv fn reflect(count: u64, mut a: [f64], at: u64, step: u64, gap: u64, v1: f64, v2: f64, tau: f64, pair: bool) {
+    let p = at
+    for _ in 0..count {
+        let sum = a[p] + v1 * a[p + gap]
+        if !pair { sum += v2 * a[p + 2 * gap] }
+        a[p] -= sum * tau
+        a[p + gap] -= sum * (tau * v1)
+        if !pair { a[p + 2 * gap] -= sum * (tau * v2) }
+        p += step
+    }
+}
+
+/// QR iteration on the block `lo..hi` of a Hessenberg matrix that is already triangular outside it.
+/// For `Form`, the whole of `h` becomes the Schur form; otherwise only the eigenvalues
+/// `wr[lo..hi] + i * wi[lo..hi]` are meaningful. With `want_z`, rows `z_rows` of `z` are multiplied
+/// by the same rotations.
+///
+/// Returns 0 when every eigenvalue was found, and otherwise the end of the block that did not
+/// converge: the eigenvalues from there to `hi` are good.
+pub fn dlahqr(
+    job: SchurJob, want_z: bool, n: u64, lo: u64, hi: u64, mut h: [f64], ldh: u64,
+    mut wr: [f64], mut wi: [f64], z_rows: (u64, u64), mut z: [f64], ldz: u64,
+) -> u64 requires lo <= hi && hi <= n && dblas.fits_matrix(n, n, ldh, h.len()) && wr.len() >= hi && wi.len() >= hi
+    && (!want_z || (z_rows.0 <= z_rows.1 && dblas.fits_matrix(z_rows.1, n, ldz, z.len()))) {
+    for j in lo..hi { for i in j + 2..std.num.min(j + 4, hi) { h[i * ldh + j] = 0.0 } }
+    let size = hi - lo
+    let tiny = SAFE_MIN * (size.to_f64() / EPS)
+    let limit = 30 * std.num.max(10, size)
+    let z_count = if want_z { z_rows.1 - z_rows.0 } else { 0 }
+    let end = hi
+    while end > lo {
+        let i = end - 1
+        let l = lo
+        let split = for iteration in 1..=limit + 1 {
+            let k = i
+            while k > l && !negligible(k, lo, hi, h, ldh, tiny) { k -= 1 }
+            l = k
+            if l > lo { h[l * ldh + l - 1] = 0.0 }
+            if l + 1 >= i { break true }
+            let (top, right) = if job == .Form { (0u64, n) } else { (l, i + 1) }
+            let shift = choose_shifts(l, i, iteration, h, ldh)
+
+            let v: [f64; 3] = [0.0; 3]
+            let m = i - 2
+            loop {
+                let hmm = h[m * ldh + m]
+                let below = h[(m + 1) * ldh + m]
+                let s = (hmm - shift.re).abs() + shift.im.abs() + below.abs()
+                let scaled = below / s
+                v[0] = scaled * h[m * ldh + m + 1] + (hmm - shift.re) * ((hmm - shift.re) / s) + shift.im / s * shift.im
+                v[1] = scaled * (hmm + h[(m + 1) * ldh + m + 1] - shift.re - shift.re)
+                v[2] = scaled * h[(m + 2) * ldh + m + 1]
+                let sum = v[0].abs() + v[1].abs() + v[2].abs()
+                for x in mut v { x /= sum }
+                if m == l { break }
+                let near_by = h[(m - 1) * ldh + m - 1].abs() + hmm.abs() + h[(m + 1) * ldh + m + 1].abs()
+                if h[m * ldh + m - 1].abs() * (v[1].abs() + v[2].abs()) <= EPS * v[0].abs() * near_by { break }
+                m -= 1
+            }
+
+            for k in m..i {
+                let pair = k + 1 == i
+                let order: u64 = if pair { 2 } else { 3 }
+                if k > m { for r in 0..order { v[r] = h[(k + r) * ldh + k - 1] } }
+                let (beta, tau) = dlarfg(order, v[0], mut v[1..order], 1)
+                if k > m {
+                    h[k * ldh + k - 1] = beta
+                    for r in 1..order { h[(k + r) * ldh + k - 1] = 0.0 }
+                } else if m > l {
+                    // Not simply negated: v[1] and v[2] may have underflowed, making tau zero.
+                    h[k * ldh + k - 1] *= 1.0 - tau
+                }
+                let v2 = if pair { 0.0 } else { v[2] }
+                reflect(right - k, mut h, k * ldh + k, 1, ldh, v[1], v2, tau, pair)
+                reflect(std.num.min(k + 4, i + 1) - top, mut h, top * ldh + k, ldh, 1, v[1], v2, tau, pair)
+                if z_count > 0 { reflect(z_count, mut z, z_rows.0 * ldz + k, ldz, 1, v[1], v2, tau, pair) }
+            }
+        } else {
+            false
+        }
+        if !split { return end }
+        if l == i {
+            wr[i] = h[i * ldh + i]
+            wi[i] = 0.0
+        } else {
+            let at = l * ldh + l
+            let s = dlanv2(h[at], h[at + 1], h[at + ldh], h[at + ldh + 1])
+            h[at] = s.a
+            h[at + 1] = s.b
+            h[at + ldh] = s.c
+            h[at + ldh + 1] = s.d
+            wr[l] = s.a
+            wr[i] = s.d
+            wi[l] = s.im
+            wi[i] = -s.im
+            if job == .Form {
+                if i + 1 < n { dblas.drot_in(n - i - 1, mut h, at + 2, 1, at + ldh + 2, 1, s.cs, s.sn) }
+                if l > 0 { dblas.drot_in(l, mut h, l, ldh, i, ldh, s.cs, s.sn) }
+            }
+            if z_count > 0 { dblas.drot_in(z_count, mut z, z_rows.0 * ldz + l, ldz, z_rows.0 * ldz + i, ldz, s.cs, s.sn) }
+        }
+        end = l
+    }
+    0
+}
+
+/// Eigenvalues, and on request the Schur form and vectors, of a Hessenberg matrix that `dgebal` and
+/// `dgehrd` reduced on the block `lo..hi`: `H = Z * T * Z^T`. Returns what `dlahqr` returns, which it
+/// uses for every size.
+pub fn dhseqr(
+    job: SchurJob, vectors: SchurVectors, n: u64, lo: u64, hi: u64, mut h: [f64], ldh: u64,
+    mut wr: [f64], mut wi: [f64], mut z: [f64], ldz: u64,
+) -> u64 requires lo <= hi && hi <= n && dblas.fits_matrix(n, n, ldh, h.len()) && wr.len() == n && wi.len() == n
+    && (vectors == .None || dblas.fits_matrix(n, n, ldz, z.len())) {
+    for i in 0..n {
+        if i >= lo && i < hi { continue }
+        wr[i] = h[i * ldh + i]
+        wi[i] = 0.0
+    }
+    if vectors == .Fresh { for i in 0..n { for j in 0..n { z[i * ldz + j] = if i == j { 1.0 } else { 0.0 } } } }
+    for i in 2..n { for j in 0..i - 1 { h[i * ldh + j] = 0.0 } }
+    dlahqr(job, vectors != .None, n, lo, hi, mut h, ldh, mut wr, mut wi, (0, n), mut z, ldz)
+}

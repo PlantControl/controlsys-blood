@@ -1,0 +1,259 @@
+/// Balancing and reduction to upper Hessenberg form.
+///
+/// The active block is `lo..hi`, half-open: `hi` is one more than gonum's `ihi`.
+namespace dlapack
+
+const HESSENBERG_BLOCK: u64 = 32
+const HESSENBERG_CROSSOVER: u64 = 128
+const BALANCE_GAIN: f64 = 0.95
+
+@derive(Copy, Eq)
+pub enum Balance { Permute, Scale, Both }
+
+/// Balances a matrix before its eigenvalues are found, and returns the block `(lo, hi)` still to be
+/// reduced: outside it the matrix is already upper triangular. `scale[j]` is the scaling factor of
+/// row and column `j` inside the block, and the index `j` was swapped with outside it. Rows and
+/// columns whose norms are NaN are left unscaled, where gonum panics.
+pub fn dgebal(job: Balance, n: u64, mut a: [f64], lda: u64, mut scale: [f64]) -> (u64, u64)
+    requires dblas.fits_matrix(n, n, lda, a.len()) && scale.len() == n {
+    let (lo, hi) = (0u64, n)
+    if job != .Scale {
+        let found = isolated_row(hi, a, lda)
+        while found < hi {
+            scale[hi - 1] = found.to_f64()
+            if found != hi - 1 {
+                dblas.dswap_in(hi, mut a, found, lda, hi - 1, lda)
+                dblas.dswap_in(n, mut a, found * lda, 1, (hi - 1) * lda, 1)
+            }
+            if hi == 1 {
+                scale[0] = 1.0
+                return (0, 1)
+            }
+            hi -= 1
+            found = isolated_row(hi, a, lda)
+        }
+        found = isolated_column(lo, hi, a, lda)
+        while found < hi {
+            scale[lo] = found.to_f64()
+            if found != lo {
+                dblas.dswap_in(hi, mut a, found, lda, lo, lda)
+                dblas.dswap_in(n - lo, mut a, found * lda + lo, 1, lo * lda + lo, 1)
+            }
+            lo += 1
+            found = isolated_column(lo, hi, a, lda)
+        }
+    }
+    for i in lo..hi { scale[i] = 1.0 }
+    if job != .Permute { scale_block(n, lo, hi, mut a, lda, mut scale) }
+    (lo, hi)
+}
+
+/// The last row of `0..hi` whose elements off the diagonal are all zero, or `hi`.
+fn isolated_row(hi: u64, a: [f64], lda: u64) -> u64 {
+    for step in 0..hi {
+        let i = hi - 1 - step
+        let alone: bool = true
+        for j in 0..hi { if i != j && a[i * lda + j] != 0.0 { alone = false } }
+        if alone { return i }
+    }
+    hi
+}
+
+/// The first column of `lo..hi` whose elements off the diagonal are all zero, or `hi`.
+fn isolated_column(lo: u64, hi: u64, a: [f64], lda: u64) -> u64 {
+    for j in lo..hi {
+        let alone: bool = true
+        for i in lo..hi { if i != j && a[i * lda + j] != 0.0 { alone = false } }
+        if alone { return j }
+    }
+    hi
+}
+
+/// Scales rows and columns by powers of two until their norms are close.
+fn scale_block(n: u64, lo: u64, hi: u64, mut a: [f64], lda: u64, mut scale: [f64]) {
+    let len = a.len()
+    let least = SAFE_MIN / EPS
+    let low = least * 2.0
+    let high = 1.0 / low
+    let settled: bool = false
+    while !settled {
+        settled = true
+        for i in lo..hi {
+            let c = dblas.dnrm2(hi - lo, a[lo * lda + i..len], lda)
+            let r = dblas.dnrm2(hi - lo, a[i * lda + lo..i * lda + hi], 1)
+            let ca = a[dblas.idamax(hi, a[i..len], lda) * lda + i].abs()
+            let ra = a[i * lda + lo + dblas.idamax(n - lo, a[i * lda + lo..i * lda + n], 1)].abs()
+            if c == 0.0 || r == 0.0 || (c + ca + r + ra).is_nan() { continue }
+            let before = c + r
+            let f: f64 = 1.0
+            let g = r / 2.0
+            while c < g && std.num.max(f, std.num.max(c, ca)) < high && std.num.min(r, std.num.min(g, ra)) > low {
+                f *= 2.0
+                c *= 2.0
+                ca *= 2.0
+                g /= 2.0
+                r /= 2.0
+                ra /= 2.0
+            }
+            g = c / 2.0
+            while r <= g && std.num.max(r, ra) < high && std.num.min(std.num.min(f, c), std.num.min(g, ca)) > low {
+                f /= 2.0
+                c /= 2.0
+                ca /= 2.0
+                g /= 2.0
+                r *= 2.0
+                ra *= 2.0
+            }
+            if c + r >= BALANCE_GAIN * before { continue }
+            if f < 1.0 && scale[i] < 1.0 && f * scale[i] <= least { continue }
+            if f > 1.0 && scale[i] > 1.0 && scale[i] >= 1.0 / least / f { continue }
+            scale[i] *= f
+            dblas.dscal(n - lo, 1.0 / f, mut a[i * lda + lo..i * lda + n], 1)
+            dblas.dscal(hi, f, mut a[i..len], lda)
+            settled = false
+        }
+    }
+}
+
+/// Turns eigenvectors of the balanced matrix, the `m` columns of `v`, into those of the original.
+/// `side` says whether they are left or right eigenvectors; the rest is as `dgebal` was given and
+/// returned.
+pub fn dgebak(job: Balance, side: dblas.Side, n: u64, lo: u64, hi: u64, scale: [f64], m: u64, mut v: [f64], ldv: u64)
+    requires lo <= hi && hi <= n && scale.len() == n && dblas.fits_matrix(n, m, ldv, v.len()) {
+    if job != .Permute {
+        for i in lo..hi {
+            let factor = if side == .Right { scale[i] } else { 1.0 / scale[i] }
+            dblas.dscal(m, factor, mut v[i * ldv..i * ldv + m], 1)
+        }
+    }
+    if job == .Scale { return }
+    for step in 0..lo { swap_back(lo - 1 - step, scale, m, mut v, ldv) }
+    for i in hi..n { swap_back(i, scale, m, mut v, ldv) }
+}
+
+fn swap_back(i: u64, scale: [f64], m: u64, mut v: [f64], ldv: u64) {
+    let k = scale[i].to_u64()
+    if k != i { dblas.dswap_in(m, mut v, i * ldv, 1, k * ldv, 1) }
+}
+
+/// How many reflectors reduce a matrix of order `n`: the length of `tau`.
+pub fn reflectors(n: u64) -> u64 { if n == 0 { 0 } else { n - 1 } }
+
+/// Unblocked `A = Q * H * Q^T` in place, for the block `lo..hi`. `H` is left on and above the
+/// subdiagonal, and the reflectors that make up `Q` below it and in `tau`.
+pub fn dgehd2(n: u64, lo: u64, hi: u64, mut a: [f64], lda: u64, mut tau: [f64])
+    requires lo <= hi && hi <= n && dblas.fits_matrix(n, n, lda, a.len()) && tau.len() == reflectors(n) {
+    let len = a.len()
+    let v = Vec.filled(n, 0.0f64)
+    let work = Vec.filled(n, 0.0f64)
+    for i in lo..hi {
+        if i + 1 >= hi { break }
+        let k = i + 1
+        let below = std.num.min(k + 1, n - 1) * lda + i
+        let (beta, t) = dlarfg(hi - k, a[k * lda + i], mut a[below..len], lda)
+        a[k * lda + i] = beta
+        tau[i] = t
+        v[0] = 1.0
+        for r in k + 1..hi { v[r - k] = a[r * lda + i] }
+        dlarf(.Right, hi, hi - k, v[0..hi - k], t, mut a[k..len], lda, mut work)
+        dlarf(.Left, hi - k, n - k, v[0..hi - k], t, mut a[k * lda + k..len], lda, mut work)
+    }
+}
+
+/// Reduces columns `lo..lo + nb` of the block `lo..hi` to Hessenberg form, leaving the columns after
+/// them for the caller to update. Returns through `v`, `t` and `y`, each with leading dimension
+/// `nb`, the block reflector `I - V * T * V^T` on rows `lo + 1..hi` and `Y = A * V * T` on rows
+/// `0..hi`.
+pub fn dlahr2(lo: u64, hi: u64, nb: u64, mut a: [f64], lda: u64, mut tau: [f64], mut v: [f64], mut t: [f64], mut y: [f64])
+    requires nb > 0 && lo + nb < hi && dblas.fits_matrix(hi, hi, lda, a.len()) && tau.len() == nb
+        && dblas.fits_matrix(hi - lo - 1, nb, nb, v.len()) && dblas.fits_matrix(nb, nb, nb, t.len())
+        && dblas.fits_matrix(hi, nb, nb, y.len()) {
+    let k = lo + 1
+    let rows = hi - k
+    let b = Vec.filled(rows, 0.0f64)
+    let w = Vec.filled(nb, 0.0f64)
+    for j in 0..nb {
+        let column = lo + j
+        for r in 0..rows { b[r] = a[(k + r) * lda + column] }
+        if j > 0 {
+            dblas.dgemv(.NoTrans, rows, j, -1.0, y[k * nb..y.len()], nb, v[(j - 1) * nb..(j - 1) * nb + j], 1, 1.0, mut b, 1)
+            dblas.dgemv(.Trans, rows, j, 1.0, v, nb, b, 1, 0.0, mut w, 1)
+            dblas.dtrmv(.Upper, .Trans, .NonUnit, j, t, nb, mut w, 1)
+            dblas.dgemv(.NoTrans, rows, j, -1.0, v, nb, w, 1, 1.0, mut b, 1)
+        }
+        let (beta, factor) = dlarfg(rows - j, b[j], mut b[j + 1..rows], 1)
+        tau[j] = factor
+        b[j] = beta
+        for r in 0..rows { a[(k + r) * lda + column] = b[r] }
+        b[j] = 1.0
+        for r in 0..rows { v[r * nb + j] = if r < j { 0.0 } else { b[r] } }
+
+        dblas.dgemv(.Trans, rows - j, j, 1.0, v[j * nb..v.len()], nb, b[j..rows], 1, 0.0, mut w, 1)
+        for r in 0..rows {
+            let row = (k + r) * lda
+            let own = dblas.dot(a[row + k + j..row + hi], b[j..rows])
+            y[(k + r) * nb + j] = factor * (own - dblas.dot(y[(k + r) * nb..(k + r) * nb + j], w[0..j]))
+        }
+        dblas.dscal(j, -factor, mut w, 1)
+        dblas.dtrmv(.Upper, .NoTrans, .NonUnit, j, t, nb, mut w, 1)
+        for i in 0..j { t[i * nb + j] = w[i] }
+        t[j * nb + j] = factor
+    }
+    dblas.dgemm(.NoTrans, .NoTrans, k, nb, rows, 1.0, a[k..a.len()], lda, v, nb, 0.0, mut y, nb)
+    dblas.dtrmm(.Right, .Upper, .NoTrans, .NonUnit, k, nb, 1.0, t, nb, mut y, nb)
+}
+
+/// Blocked `A = Q * H * Q^T` in place, laid out as by `dgehd2`.
+pub fn dgehrd(n: u64, lo: u64, hi: u64, mut a: [f64], lda: u64, mut tau: [f64])
+    requires lo <= hi && hi <= n && dblas.fits_matrix(n, n, lda, a.len()) && tau.len() == reflectors(n) {
+    for t in mut tau { t = 0.0 }
+    let nb = HESSENBERG_BLOCK
+    let i = lo
+    if hi - lo > HESSENBERG_CROSSOVER {
+        let len = a.len()
+        let v = Vec.filled(n * nb, 0.0f64)
+        let t = Vec.filled(nb * nb, 0.0f64)
+        let y = Vec.filled(n * nb, 0.0f64)
+        while hi - i > HESSENBERG_CROSSOVER {
+            let k = i + 1
+            let next = i + nb
+            dlahr2(i, hi, nb, mut a, lda, mut tau[i..next], mut v, mut t, mut y)
+            dblas.dgemm(.NoTrans, .Trans, hi, hi - next, nb, -1.0, y, nb, v[(nb - 1) * nb..v.len()], nb, 1.0, mut a[next..len], lda)
+            dblas.dgemm(.NoTrans, .Trans, k, nb - 1, nb, -1.0, y, nb, v, nb, 1.0, mut a[k..len], lda)
+            dlarfb(.Left, .Trans, hi - k, n - next, nb, v, nb, t, nb, mut a[k * lda + next..len], lda)
+            i = next
+        }
+    }
+    dgehd2(n, i, hi, mut a, lda, mut tau)
+}
+
+/// Replaces the reflectors `dgehrd` left in `a` with their product `Q`.
+pub fn dorghr(n: u64, lo: u64, hi: u64, mut a: [f64], lda: u64, tau: [f64])
+    requires lo <= hi && hi <= n && dblas.fits_matrix(n, n, lda, a.len()) && tau.len() == reflectors(n) {
+    let order = if hi > lo { hi - lo - 1 } else { 0 }
+    let v = Vec.filled(order * order, 0.0f64)
+    if order > 0 { unpack_columns(order, order, a[(lo + 1) * lda + lo..a.len()], lda, mut v, order) }
+    for i in 0..n { for j in 0..n { a[i * lda + j] = if i == j { 1.0 } else { 0.0 } } }
+    if order == 0 { return }
+    let len = a.len()
+    dblas.dlacpy(order, order, v, order, mut a[(lo + 1) * lda + lo + 1..len], lda)
+    dorgqr(order, order, order, mut a[(lo + 1) * lda + lo + 1..len], lda, tau[lo..hi - 1])
+}
+
+/// Multiplies the `m x n` matrix `c` by the `Q` whose reflectors `dgehrd` left in `a` and `tau`.
+pub fn dormhr(
+    side: dblas.Side, trans: blas.Transpose, m: u64, n: u64, lo: u64, hi: u64, a: [f64], lda: u64,
+    tau: [f64], mut c: [f64], ldc: u64,
+) requires lo <= hi && hi <= (if side == .Left { m } else { n }) && dblas.fits_matrix(m, n, ldc, c.len())
+    && dblas.fits_matrix(if side == .Left { m } else { n }, if side == .Left { m } else { n }, lda, a.len())
+    && tau.len() == reflectors(if side == .Left { m } else { n }) {
+    if m == 0 || n == 0 || hi <= lo + 1 { return }
+    let k = lo + 1
+    let own = a[k * lda + lo..a.len()]
+    let len = c.len()
+    if side == .Left {
+        dormqr(side, trans, hi - k, n, hi - k, own, lda, tau[lo..hi - 1], mut c[k * ldc..len], ldc)
+    } else {
+        dormqr(side, trans, m, hi - k, hi - k, own, lda, tau[lo..hi - 1], mut c[k..len], ldc)
+    }
+}

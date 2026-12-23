@@ -55,3 +55,7 @@
 {"version":1,"task_id":"A5T2UJ","kind":"claim","at":"2026-12-23T07:18:17.174497Z","agent":"claude-opus-5-6@macbook"}
 {"version":1,"task_id":"J4X2H7","kind":"done","at":"2026-12-23T07:19:42.70275Z","agent":"claude-opus-5-6@macbook","text":"R and tau match gonum for square, tall, wide, rank-deficient, 1e-310 and 1e300; blocked agrees with unblocked; |A-QR|_1 \u003c= 4*m*eps*|A|_1."}
 {"version":1,"task_id":"A5T2UJ","kind":"done","at":"2026-12-23T07:19:42.722801Z","agent":"claude-opus-5-6@macbook","text":"dorg2r/dorgqr/dorm2r/dormqr equal the explicit Q from both sides; dlantr and dtrcon match gonum for all options. 3 planted bugs caught."}
+{"version":1,"task_id":"NZS5QA","kind":"claim","at":"2026-12-23T07:19:45.009818Z","agent":"claude-opus-5-6@macbook"}
+{"version":1,"task_id":"FMX64A","kind":"claim","at":"2026-12-23T07:19:45.030561Z","agent":"claude-opus-5-6@macbook"}
+{"version":1,"task_id":"NZS5QA","kind":"done","at":"2026-12-23T07:23:54.079803Z","agent":"claude-opus-5-6@macbook","text":"Permutation, scaling, H and tau match gonum; blocked dgehrd agrees with unblocked at n=150 and on inner blocks; dgebak order tested. Block bounds are half-open."}
+{"version":1,"task_id":"FMX64A","kind":"done","at":"2026-12-23T07:23:54.096888Z","agent":"claude-opus-5-6@macbook","text":"dlartg, dlanv2, dlahqr, dhseqr: eigenvalues match gonum incl. repeated, defective, graded, cyclic; residuals bounded to n=120; NaN returns \u003e0. n=60 Schur 0.78 ms vs gonum 1.15 ms."}

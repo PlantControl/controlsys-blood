@@ -1,0 +1,233 @@
+namespace dlapack
+
+/// Whether two lists of complex numbers agree in some order.
+fn same_spectrum(wr: [f64], wi: [f64], want_r: [f64], want_i: [f64], tol: f64) -> bool {
+    let used = Vec.filled(wr.len(), false)
+    let size: f64 = 1.0
+    for i in 0..wr.len() { size = std.num.max(size, dlapy2(want_r[i], want_i[i])) }
+    for i in 0..want_r.len() {
+        let best = wr.len()
+        let distance = std.f64.INFINITY
+        for j in 0..wr.len() {
+            let d = dlapy2(wr[j] - want_r[i], wi[j] - want_i[i])
+            if !used[j] && d < distance {
+                best = j
+                distance = d
+            }
+        }
+        if !(distance <= tol * size) { return false }
+        used[best] = true
+    }
+    wr.len() == want_r.len()
+}
+
+/// `|A * Z - Z * T|_1`.
+fn similarity_error(n: u64, a: [f64], z: [f64], t: [f64]) -> f64 needs { blas.Blas } fails { blas.Error } {
+    let left = Vec.filled(n * n, 0.0f64)
+    blas.Blas.dgemm(.NoTrans, .NoTrans, n, n, n, 1.0, a, n, z, n, 0.0, mut left, n)?
+    blas.Blas.dgemm(.NoTrans, .NoTrans, n, n, n, -1.0, z, n, t, n, 1.0, mut left, n)?
+    dlange(.One, n, n, left, n)
+}
+
+/// `|Z^T * Z - I|_1`.
+fn orthogonality_error(n: u64, z: [f64]) -> f64 needs { blas.Blas } fails { blas.Error } {
+    let r = identity(n)
+    blas.Blas.dgemm(.Trans, .NoTrans, n, n, n, 1.0, z, n, z, n, -1.0, mut r, n)?
+    dlange(.One, n, n, r, n)
+}
+
+fn is_hessenberg(n: u64, h: [f64]) -> bool {
+    for i in 2..n { for j in 0..i - 1 { if h[i * n + j] != 0.0 { return false } } }
+    true
+}
+
+/// Whether `t` is triangular but for standard 2x2 blocks, with `wr` and `wi` its eigenvalues.
+fn is_schur(n: u64, t: [f64], wr: [f64], wi: [f64]) -> bool {
+    if !is_hessenberg(n, t) { return false }
+    let i: u64 = 0
+    while i < n {
+        if wr[i] != t[i * n + i] { return false }
+        if i + 1 == n || t[(i + 1) * n + i] == 0.0 {
+            if wi[i] != 0.0 { return false }
+            i += 1
+            continue
+        }
+        let (b, c) = (t[i * n + i + 1], t[(i + 1) * n + i])
+        if t[(i + 1) * n + i + 1] != wr[i] || wr[i + 1] != wr[i] || (b < 0.0) == (c < 0.0) { return false }
+        if !(wi[i] > 0.0) || wi[i + 1] != -wi[i] || !near(wi[i], (-b * c).sqrt(), 1e-14) { return false }
+        if i + 2 < n && t[(i + 2) * n + i + 1] != 0.0 { return false }
+        i += 2
+    }
+    true
+}
+
+test "balancing, Hessenberg form and eigenvalues match gonum" {
+    provide { blas.Ref } {
+        for t in spectrum_fixtures() {
+            let n = t.n
+            let a = t.a.clone()
+            let scale = Vec.filled(n, 0.0f64)
+            let (lo, hi) = dgebal(.Both, n, mut a, n, mut scale)
+            assert lo == t.lo && hi == t.hi
+            assert scale == t.scale
+            assert a == t.balanced
+
+            let tau = Vec.filled(reflectors(n), 0.0f64)
+            dgehrd(n, lo, hi, mut a, n, mut tau)
+            assert close(tau, t.tau, 1e-12)
+            assert close(a, t.reduced, 1e-12)
+
+            let z = a.clone()
+            dorghr(n, lo, hi, mut z, n, tau)
+            let only = a.clone()
+            let wr = Vec.filled(n, 0.0f64)
+            let wi = Vec.filled(n, 0.0f64)
+            let none: [f64; 0] = []
+            assert dhseqr(.Eigenvalues, .None, n, lo, hi, mut only, n, mut wr, mut wi, mut none, 1) == 0
+            assert same_spectrum(wr, wi, t.wr, t.wi, t.tolerance)
+            assert dhseqr(.Form, .Update, n, lo, hi, mut a, n, mut wr, mut wi, mut z, n) == 0
+            assert same_spectrum(wr, wi, t.wr, t.wi, t.tolerance)
+            assert is_schur(n, a, wr, wi)
+            let size = dlange(.One, n, n, t.balanced, n)
+            assert similarity_error(n, t.balanced, z, a)? <= 20.0 * n.to_f64() * EPS * size
+            assert orthogonality_error(n, z)? <= 20.0 * n.to_f64() * EPS
+        }
+    }
+}
+
+test "dgebak undoes balancing for right and left eigenvectors" {
+    provide { blas.Ref } {
+        for t in spectrum_fixtures() {
+            let n = t.n
+            let right = identity(n)
+            dgebak(.Both, .Right, n, t.lo, t.hi, t.scale, n, mut right, n)
+            assert similarity_error(n, t.a, right, t.balanced)? <= 1e-14 * dlange(.One, n, n, t.a, n) * dlange(.One, n, n, right, n)
+            let left = identity(n)
+            dgebak(.Both, .Left, n, t.lo, t.hi, t.scale, n, mut left, n)
+            let r = identity(n)
+            blas.Blas.dgemm(.Trans, .NoTrans, n, n, n, 1.0, left, n, right, n, -1.0, mut r, n)?
+            assert dlange(.MaxAbs, n, n, r, n) == 0.0
+        }
+    }
+}
+
+test "dgebal can only permute or only scale, and ends on NaN" {
+    let a: [f64; 9] = [1.0, 0.0, 0.0, 1024.0, 2.0, 0.0625, 0.0, 64.0, 3.0]
+    let scale: [f64; 3] = [0.0; 3]
+    let b = a
+    assert dgebal(.Permute, 3, mut b, 3, mut scale) == (0, 2)
+    let c = a
+    assert dgebal(.Scale, 3, mut c, 3, mut scale) == (0, 3)
+    assert c[1] == 0.0 && c[4] == 2.0
+    let bad: [f64; 4] = [1.0, std.f64.NAN, 3.0, 4.0]
+    let two: [f64; 2] = [0.0; 2]
+    let _ = dgebal(.Both, 2, mut bad, 2, mut two)
+}
+
+test "blocked reduction agrees with unblocked, inside a block and beyond the crossover" {
+    provide { blas.Ref } {
+        for (n, lo, hi) in [(150u64, 0u64, 150u64), (170, 6, 165), (40, 3, 30), (5, 2, 3)] {
+            let a = random(n * n, n)
+            for i in 0..n { for j in 0..i { if j < lo || i >= hi { a[i * n + j] = 0.0 } } }
+            let blocked = a.clone()
+            let plain = a.clone()
+            let tau = Vec.filled(n - 1, 0.0f64)
+            let plain_tau = tau.clone()
+            dgehrd(n, lo, hi, mut blocked, n, mut tau)
+            dgehd2(n, lo, hi, mut plain, n, mut plain_tau)
+            assert worst_difference(n, n, blocked, n, plain, n) <= 1e-10
+
+            let q = blocked.clone()
+            dorghr(n, lo, hi, mut q, n, tau)
+            let h = blocked.clone()
+            for i in 2..n { for j in 0..i - 1 { h[i * n + j] = 0.0 } }
+            assert similarity_error(n, a, q, h)? <= 10.0 * n.to_f64() * EPS * dlange(.One, n, n, a, n)
+            assert orthogonality_error(n, q)? <= 10.0 * n.to_f64() * EPS
+
+            let c = random(n * n, 3)
+            for side in [dblas.Side.Left, dblas.Side.Right] {
+                for trans in [blas.Transpose.NoTrans, blas.Transpose.Trans] {
+                    let want = c.clone()
+                    if side == .Left {
+                        blas.Blas.dgemm(trans, .NoTrans, n, n, n, 1.0, q, n, c, n, 0.0, mut want, n)?
+                    } else {
+                        blas.Blas.dgemm(.NoTrans, trans, n, n, n, 1.0, c, n, q, n, 0.0, mut want, n)?
+                    }
+                    let got = c.clone()
+                    dormhr(side, trans, n, n, lo, hi, blocked, n, tau, mut got, n)
+                    assert worst_difference(n, n, got, n, want, n) <= 1e-12
+                }
+            }
+        }
+    }
+}
+
+test "the Schur form of a random Hessenberg matrix keeps its residuals small" {
+    provide { blas.Ref } {
+        for n in [2u64, 3, 10, 50, 120] {
+            let h = random(n * n, n + 1)
+            for i in 2..n { for j in 0..i - 1 { h[i * n + j] = 0.0 } }
+            let t = h.clone()
+            let z = Vec.filled(n * n, 9.0f64)
+            let wr = Vec.filled(n, 0.0f64)
+            let wi = Vec.filled(n, 0.0f64)
+            assert dhseqr(.Form, .Fresh, n, 0, n, mut t, n, mut wr, mut wi, mut z, n) == 0
+            assert is_schur(n, t, wr, wi)
+            assert similarity_error(n, h, z, t)? <= 20.0 * n.to_f64() * EPS * dlange(.One, n, n, h, n)
+            assert orthogonality_error(n, z)? <= 20.0 * n.to_f64() * EPS
+        }
+    }
+}
+
+test "QR iteration reports a matrix it cannot reduce" {
+    let h = random(25, 1)
+    for i in 2..5u64 { for j in 0..i - 1 { h[i * 5 + j] = 0.0 } }
+    h[7] = std.f64.NAN
+    let (wr, wi) = (Vec.filled(5, 0.0f64), Vec.filled(5, 0.0f64))
+    let none: [f64; 0] = []
+    assert dhseqr(.Eigenvalues, .None, 5, 0, 5, mut h, 5, mut wr, mut wi, mut none, 1) > 0
+}
+
+test "dlanv2 rebuilds its input and dlartg zeroes the second element at any scale" {
+    let values = random(4000, 21)
+    let powers = random(4000, 22)
+    for i in 0..1000u64 {
+        let x: [f64; 4] = [0.0; 4]
+        for j in 0..4 {
+            let e = if i % 2 == 0 { 0.0 } else { powers[4 * i + j] * 30.0 }
+            x[j] = values[4 * i + j] * e.exp()
+        }
+        let s = dlanv2(x[0], x[1], x[2], x[3])
+        assert (s.cs * s.cs + s.sn * s.sn - 1.0).abs() <= 1e-14
+        assert s.c == 0.0 || (s.a == s.d && (s.b < 0.0) != (s.c < 0.0))
+        let (p, q) = (s.cs * s.a - s.sn * s.c, s.cs * s.b - s.sn * s.d)
+        let (r, t) = (s.sn * s.a + s.cs * s.c, s.sn * s.b + s.cs * s.d)
+        let back = [p * s.cs - q * s.sn, p * s.sn + q * s.cs, r * s.cs - t * s.sn, r * s.sn + t * s.cs]
+        let size = dlange(.MaxAbs, 2, 2, x, 2)
+        for j in 0..4 { assert (back[j] - x[j]).abs() <= 1e-14 * size }
+    }
+    for (f, g) in [(3.0f64, 4.0f64), (-3e300, 4e300), (3e-310, -4e-310), (1.0, 0.0), (0.0, -2.0), (1e200, 1e-200)] {
+        let e = dlartg(f, g)
+        assert e.cs >= 0.0 && (e.cs * e.cs + e.sn * e.sn - 1.0).abs() <= 1e-14
+        let size = std.num.max(f.abs(), g.abs())
+        assert (e.cs * (g / size) - e.sn * (f / size)).abs() <= 1e-14
+        assert near(e.cs * f + e.sn * g, e.r, 1e-13)
+    }
+}
+
+test "dgebak undoes several column swaps in the right order" {
+    provide { blas.Ref } {
+        let n: u64 = 5
+        let order: [u64; 5] = [3, 0, 4, 2, 1]
+        let a = Vec.filled(n * n, 0.0f64)
+        for i in 0..n { for j in 0..n { if j >= i || (i == 4 && j == 3) { a[order[i] * n + order[j]] = (1 + i * n + j).to_f64() } } }
+        let balanced = a.clone()
+        let scale = Vec.filled(n, 0.0f64)
+        let (lo, hi) = dgebal(.Both, n, mut balanced, n, mut scale)
+        assert lo == 3 && hi == 5
+        for i in 0..n { for j in 0..std.num.min(i, 3) { assert balanced[i * n + j] == 0.0 } }
+        let v = identity(n)
+        dgebak(.Both, .Right, n, lo, hi, scale, n, mut v, n)
+        assert similarity_error(n, a, v, balanced)? == 0.0
+    }
+}

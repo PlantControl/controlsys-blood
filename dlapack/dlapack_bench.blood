@@ -1,0 +1,47 @@
+/// Factorizations at the sizes of control models: `blood bench -k lapack`.
+namespace dlapack
+
+fn matrix(n: u64) -> Vec<f64> {
+    let v = Vec.with_capacity<f64>(n * n)
+    let x: u64 = 12345
+    for _ in 0..n * n {
+        x = (x * 1103515245 + 12345) % 2147483648
+        v.push((x >> 8).to_f64() / 4194304.0 - 1.0)
+    }
+    v
+}
+
+fn bench_lu(mut b: std.perf.Bencher, n: u64) -> u64 {
+    let a = matrix(n)
+    let lu = a.clone()
+    let ipiv = Vec.filled(n, 0u64)
+    while b.step() {
+        dblas.dlacpy(n, n, a, n, mut lu, n)
+        let _ = dgetrf(n, n, mut lu, n, mut ipiv)
+    }
+    lu[n * n - 1].to_bits()
+}
+
+/// The full path to a Schur form: balance, reduce, form `Q`, iterate.
+fn bench_schur(mut b: std.perf.Bencher, n: u64) -> u64 {
+    let a = matrix(n)
+    let t = a.clone()
+    let z = a.clone()
+    let scale = Vec.filled(n, 0.0f64)
+    let tau = Vec.filled(n - 1, 0.0f64)
+    let (wr, wi) = (scale.clone(), scale.clone())
+    while b.step() {
+        dblas.dlacpy(n, n, a, n, mut t, n)
+        let (lo, hi) = dgebal(.Permute, n, mut t, n, mut scale)
+        dgehrd(n, lo, hi, mut t, n, mut tau)
+        dblas.dlacpy(n, n, t, n, mut z, n)
+        dorghr(n, lo, hi, mut z, n, tau)
+        if dhseqr(.Form, .Update, n, lo, hi, mut t, n, mut wr, mut wi, mut z, n) > 0 { return 0 }
+    }
+    wr[0].to_bits()
+}
+
+pub fn bench_lapack_lu_010(mut b: std.perf.Bencher) -> u64 { bench_lu(mut b, 10) }
+pub fn bench_lapack_lu_200(mut b: std.perf.Bencher) -> u64 { bench_lu(mut b, 200) }
+pub fn bench_lapack_schur_010(mut b: std.perf.Bencher) -> u64 { bench_schur(mut b, 10) }
+pub fn bench_lapack_schur_060(mut b: std.perf.Bencher) -> u64 { bench_schur(mut b, 60) }
