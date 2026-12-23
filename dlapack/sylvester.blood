@@ -1,0 +1,157 @@
+/// Sylvester equations with quasi-triangular coefficients.
+namespace dlapack
+
+/// The solution of a small Sylvester equation: `x` is row-major with two columns. `ok` is false if
+/// the equation was close to singular and its coefficients were perturbed.
+@derive(Copy)
+pub struct SmallSolution { x: [f64; 4], scale: f64, ok: bool }
+
+/// Solves `tl * X + sign * X * tr = scale * b` for an `n1 x n2` matrix `X`, with both orders 1 or 2,
+/// by elimination with complete pivoting. Every matrix is row-major with two columns. Pivots smaller
+/// than `least` are replaced by it. Where gonum takes transpose flags, transpose `tl` or `tr`.
+pub fn dlasy2(sign: f64, n1: u64, n2: u64, tl: [f64; 4], tr: [f64; 4], b: [f64; 4], least: f64) -> SmallSolution
+    requires n1 >= 1 && n1 <= 2 && n2 >= 1 && n2 <= 2 && least > 0.0 {
+    let n = n1 * n2
+    let t: [f64; 16] = [0.0; 16]
+    let rhs: [f64; 4] = [0.0; 4]
+    for j in 0..n2 {
+        for i in 0..n1 {
+            let at = j * n1 + i
+            rhs[at] = b[i * 2 + j]
+            for k in 0..n1 { t[at * 4 + j * n1 + k] += tl[i * 2 + k] }
+            for k in 0..n2 { t[at * 4 + k * n1 + i] += sign * tr[k * 2 + j] }
+        }
+    }
+    let ok: bool = true
+    let order: [u64; 4] = [0, 1, 2, 3]
+    for i in 0..n {
+        let (row, column, top) = (i, i, 0.0f64)
+        for r in i..n {
+            for c in i..n {
+                if t[r * 4 + c].abs() > top {
+                    top = t[r * 4 + c].abs()
+                    row = r
+                    column = c
+                }
+            }
+        }
+        if row != i {
+            for c in 0..n { swap(mut t, row * 4 + c, i * 4 + c) }
+            swap(mut rhs, row, i)
+        }
+        if column != i {
+            for r in 0..n { swap(mut t, r * 4 + column, r * 4 + i) }
+            let held = order[i]
+            order[i] = order[column]
+            order[column] = held
+        }
+        if !(top >= least) {
+            ok = false
+            t[i * 5] = least
+        }
+        for r in i + 1..n {
+            let l = t[r * 4 + i] / t[i * 5]
+            rhs[r] -= l * rhs[i]
+            for c in i + 1..n { t[r * 4 + c] -= l * t[i * 4 + c] }
+        }
+    }
+    let margin = 2.0 * n.to_f64()
+    let (small, size, tight) = (SAFE_MIN / EPS, 0.0f64, false)
+    for i in 0..n {
+        size = std.num.max(size, rhs[i].abs())
+        if margin * small * rhs[i].abs() > t[i * 5].abs() { tight = true }
+    }
+    let scale = if tight { 1.0 / margin / size } else { 1.0 }
+    let x: [f64; 4] = [0.0; 4]
+    let y: [f64; 4] = [0.0; 4]
+    for step in 0..n {
+        let i = n - 1 - step
+        let sum = rhs[i] * scale
+        for j in i + 1..n { sum -= t[i * 4 + j] * y[j] }
+        y[i] = sum / t[i * 5]
+        x[order[i] % n1 * 2 + order[i] / n1] = y[i]
+    }
+    SmallSolution { x, scale, ok }
+}
+
+fn swap(mut a: [f64], i: u64, j: u64) {
+    let held = a[i]
+    a[i] = a[j]
+    a[j] = held
+}
+
+/// The block of a quasi-triangular matrix that holds diagonal element `i`: its start and order.
+fn block_at(i: u64, n: u64, t: [f64], ldt: u64) -> (u64, u64) {
+    if i > 0 && t[i * ldt + i - 1] != 0.0 { return (i - 1, 2) }
+    if i + 1 < n && t[(i + 1) * ldt + i] != 0.0 { return (i, 2) }
+    (i, 1)
+}
+
+/// The diagonal block at `at` of `op(t)`, as a 2x2 row-major matrix.
+fn small_block(trans: blas.Transpose, at: u64, order: u64, t: [f64], ldt: u64) -> [f64; 4] {
+    let d: [f64; 4] = [0.0; 4]
+    for i in 0..order {
+        for j in 0..order {
+            d[i * 2 + j] = if trans is .NoTrans { t[(at + i) * ldt + at + j] } else { t[(at + j) * ldt + at + i] }
+        }
+    }
+    d
+}
+
+/// Solves `op(A) * X + sign * X * op(B) = scale * C` in place of the `m x n` matrix `c`, for `A` and
+/// `B` in Schur form and `sign` 1 or -1. Returns `scale`, at most 1 and chosen to avoid overflow, and
+/// whether the equation was solved as given: false means `A` and `-sign * B` have eigenvalues so
+/// close that it was perturbed.
+pub fn dtrsyl(
+    trans_a: blas.Transpose, trans_b: blas.Transpose, sign: f64, m: u64, n: u64,
+    a: [f64], lda: u64, b: [f64], ldb: u64, mut c: [f64], ldc: u64,
+) -> (f64, bool) requires (sign == 1.0 || sign == -1.0) && dblas.fits_matrix(m, m, lda, a.len())
+    && dblas.fits_matrix(n, n, ldb, b.len()) && dblas.fits_matrix(m, n, ldc, c.len()) {
+    let (scale, ok) = (1.0f64, true)
+    if m == 0 || n == 0 { return (scale, ok) }
+    let size = std.num.max(dlange(.MaxAbs, m, m, a, lda), dlange(.MaxAbs, n, n, b, ldb))
+    let least = std.num.max(SAFE_MIN * (m * n).to_f64() / EPS, EPS * size)
+    let (up, right): (bool, bool) = (trans_a is .NoTrans, trans_b is .NoTrans)
+
+    let rows_left = m
+    while rows_left > 0 {
+        let (k, rows) = block_at(if up { rows_left - 1 } else { m - rows_left }, m, a, lda)
+        for r in k..k + rows {
+            let (lo, hi) = if up { (k + rows, m) } else { (0u64, k) }
+            for i in lo..hi {
+                let factor = if up { a[r * lda + i] } else { a[i * lda + r] }
+                dblas.daxpy_in(n, -factor, mut c, i * ldc, 1, r * ldc, 1)
+            }
+        }
+        let tl = small_block(trans_a, k, rows, a, lda)
+
+        let columns_left = n
+        while columns_left > 0 {
+            let (l, columns) = block_at(if right { n - columns_left } else { columns_left - 1 }, n, b, ldb)
+            let rhs: [f64; 4] = [0.0; 4]
+            for i in 0..rows { for j in 0..columns { rhs[i * 2 + j] = c[(k + i) * ldc + l + j] } }
+            let s = dlasy2(sign, rows, columns, tl, small_block(trans_b, l, columns, b, ldb), rhs, least)
+            if !s.ok { ok = false }
+            if s.scale != 1.0 {
+                for i in 0..m { dblas.dscal(n, s.scale, mut c[i * ldc..i * ldc + n], 1) }
+                scale *= s.scale
+            }
+            let (lo, hi) = if right { (l + columns, n) } else { (0u64, l) }
+            for i in 0..rows {
+                let row = (k + i) * ldc
+                for j in 0..columns {
+                    let x = s.x[i * 2 + j]
+                    c[row + l + j] = x
+                    if right {
+                        dblas.axpy(-sign * x, b[(l + j) * ldb + lo..(l + j) * ldb + hi], mut c[row + lo..row + hi])
+                    } else {
+                        for q in lo..hi { c[row + q] -= sign * x * b[q * ldb + l + j] }
+                    }
+                }
+            }
+            columns_left -= columns
+        }
+        rows_left -= rows
+    }
+    (scale, ok)
+}

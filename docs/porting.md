@@ -31,3 +31,11 @@ traps. Numerical outcomes (singular, not positive definite, not converged) are r
 Put NaN in every triangle or diagonal a routine promises not to read.
 
 **Fixtures.** `cd oracle && go run .` rewrites the `*_fixtures_tests.blood` files. Never edit them.
+
+## Conventions that differ from gonum
+
+- Index ranges are half-open: the active block of a Hessenberg matrix is `lo..hi`, where `hi` is gonum's `ihi + 1`.
+- Householder vectors are passed written out in full, with their leading 1 and zeros, because reading them from the
+  matrix being updated would need two views of one buffer.
+- Routines allocate their own workspace. There are no `work`, `lwork` or workspace queries.
+- Where a port deliberately departs from gonum, its doc comment says so.

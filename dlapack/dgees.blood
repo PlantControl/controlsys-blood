@@ -1,0 +1,87 @@
+/// Real Schur factorization of a general matrix.
+namespace dlapack
+
+@derive(Copy, Eq, Show)
+pub enum SchurOutcome {
+    Done,
+    /// QR iteration did not converge; the results are not a Schur form.
+    NotConverged,
+    /// The factorization is valid, but the selected eigenvalues could not all be moved to the top,
+    /// or rounding while moving them changed which ones are selected.
+    NotOrdered,
+}
+
+/// How many eigenvalues were selected, counting both of a complex pair, and how it went.
+@derive(Copy)
+pub struct Ordered { selected: u64, outcome: SchurOutcome }
+
+/// Factors `A = Z * T * Z^T`, leaving `T` in `a`, its eigenvalues in `wr + i * wi`, and `Z` in `vs`
+/// when `want_vs`. Eigenvalues for which `select` is true come first; selecting either of a complex
+/// pair selects both.
+pub fn dgees(
+    want_vs: bool, n: u64, mut a: [f64], lda: u64, mut wr: [f64], mut wi: [f64], mut vs: [f64], ldvs: u64,
+    select: |f64, f64| -> bool,
+) -> Ordered requires dblas.fits_matrix(n, n, lda, a.len()) && wr.len() == n && wi.len() == n
+    && (!want_vs || dblas.fits_matrix(n, n, ldvs, vs.len())) {
+    if n == 0 { return Ordered { selected: 0, outcome: .Done } }
+    let low = SAFE_MIN.sqrt() / EPS
+    let size = dlange(.MaxAbs, n, n, a, lda)
+    let target = if size > 0.0 && size < low { low } else if size > 1.0 / low { 1.0 / low } else { size }
+    // Both factors are finite: size is at least 5e-324, and target within 1e139 of 1.
+    let (grow, shrink) = (target / size, size / target)
+    if target != size { for i in 0..n { dblas.dscal(n, grow, mut a[i * lda..i * lda + n], 1) } }
+
+    let swaps = Vec.filled(n, 0.0f64)
+    let tau = Vec.filled(reflectors(n), 0.0f64)
+    let (lo, hi) = dgebal(.Permute, n, mut a, lda, mut swaps)
+    dgehrd(n, lo, hi, mut a, lda, mut tau)
+    if want_vs {
+        dblas.dlacpy(n, n, a, lda, mut vs, ldvs)
+        dorghr(n, lo, hi, mut vs, ldvs, tau)
+    }
+    let left = dhseqr(.Form, if want_vs { .Update } else { .None }, n, lo, hi, mut a, lda, mut wr, mut wi, mut vs, ldvs)
+    let outcome: SchurOutcome = if left == 0 { .Done } else { .NotConverged }
+    let count: u64 = 0
+    if left == 0 {
+        if target != size {
+            dblas.dscal(n, shrink, mut wr, 1)
+            dblas.dscal(n, shrink, mut wi, 1)
+        }
+        let selected = Vec.filled(n, false)
+        for i in 0..n { selected[i] = select(wr[i], wi[i]) }
+        let (found, ok) = dtrsen(want_vs, selected, n, mut a, lda, mut vs, ldvs, mut wr, mut wi)
+        count = found
+        if !ok { outcome = .NotOrdered }
+    }
+    if want_vs { dgebak(.Permute, .Right, n, lo, hi, swaps, n, mut vs, ldvs) }
+    if target != size {
+        for i in 0..n { dblas.dscal(n, shrink, mut a[i * lda..i * lda + n], 1) }
+        for i in 1..n { if a[(i - 1) * lda + i] == 0.0 && a[i * lda + i - 1] != 0.0 { flip(want_vs, i - 1, n, mut a, lda, mut vs, ldvs) } }
+        read_eigenvalues(n, a, lda, mut wr, mut wi)
+    }
+    if outcome == .Done && !leading(n, a, lda, wr, wi, select) { outcome = .NotOrdered }
+    Ordered { selected: count, outcome }
+}
+
+/// Makes a 2x2 block upper triangular whose upper element underflowed, by swapping its two rows and
+/// columns. Its diagonal elements are equal.
+fn flip(want_vs: bool, i: u64, n: u64, mut a: [f64], lda: u64, mut vs: [f64], ldvs: u64) {
+    if i > 0 { dblas.dswap_in(i, mut a, i, lda, i + 1, lda) }
+    if i + 2 < n { dblas.dswap_in(n - i - 2, mut a, i * lda + i + 2, 1, (i + 1) * lda + i + 2, 1) }
+    if want_vs { dblas.dswap_in(n, mut vs, i, ldvs, i + 1, ldvs) }
+    a[i * lda + i + 1] = a[(i + 1) * lda + i]
+    a[(i + 1) * lda + i] = 0.0
+}
+
+/// Whether every selected eigenvalue comes before every other one.
+fn leading(n: u64, t: [f64], ldt: u64, wr: [f64], wi: [f64], select: |f64, f64| -> bool) -> bool {
+    let (i, passed) = (0u64, false)
+    while i < n {
+        let size = block_at(i, n, t, ldt).1
+        let chosen = select(wr[i], wi[i]) || (size == 2 && select(wr[i + 1], wi[i + 1]))
+        if chosen && passed { return false }
+        if !chosen { passed = true }
+        i += size
+    }
+    true
+}
