@@ -84,9 +84,8 @@ priv fn settled_at(y: [f64], steady: f64, band: f64, dt: f64) -> Option<f64> {
 }
 
 /// The numbers of the step response of a stable model, by rows: for each output, one for each input. They
-/// are taken against the true steady value, not the last sample. Models with delays inside are refused,
-/// because nothing here settles their stability; use `TimeResponse.step_info`. Go controlsys
-/// `StepInfoForSystem`.
+/// are taken against the true steady value, not the last sample. Models with delays inside fail as `is_stable` does,
+/// and an automatic grid may end before they settle. Go controlsys `StepInfoForSystem`.
 pub fn System.step_info(s: System, grid: Grid, limits: StepLimits) -> Vec<StepInfo> fails { Error } {
     if !s.is_stable()? { fail .Unstable }
     let (steady, r) = (s.dc_gain()?, s.step(grid)?)

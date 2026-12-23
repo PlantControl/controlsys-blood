@@ -47,3 +47,21 @@ test "step metrics refuse what they cannot answer" {
     assert (try { let _ = r.step_info(0, 0, 0.0, std.f64.NAN, StepLimits.usual())?; false } catch { e => e == Error.NotFinite })
     assert (try { let _ = r.step_info(0, 0, -1e308, 1e308, StepLimits.usual())?; false } catch { e => e == Error.Overflow })
 }
+
+test "a loop with dead time has the metrics of its exact response" {
+    // y' = (1 - y(t - 1)) / 2 gives t / 2 up to 1, then t / 2 - (t - 1)^2 / 8 up to 2, and 0.875 + v / 4 - v^2 / 8 + v^3 / 48 for v = t - 2.
+    let back = System.gain(matrix_of(1.0), 0.0)?
+    back.set_input_delay([1.0])?
+    let v = feedback(scalar(0.0, 0.5, 1.0, 0.0, 0.0)?, back, .Negative)?.step_info(.Every { dt: 0.001, count: 40001 }, StepLimits.usual())?[0]
+    let .Some(rise) = v.rise_time else { fail Error.Singular }
+    let u = rise + 0.2 - 2.0
+    assert (0.875 + u / 4.0 - u * u / 8.0 + u * u * u / 48.0 - 0.9).abs() <= 1e-6
+    assert (v.steady - 1.0).abs() <= 1e-14 && v.settling_time is .Some(_) && v.undershoot == 0.0
+    // The peak is where y(t - 1) = 1, a delay after the response first gets there.
+    assert v.overshoot > 1.0 && v.overshoot < 10.0
+    let r = feedback(scalar(0.0, 0.5, 1.0, 0.0, 0.0)?, back, .Negative)?.step(.Every { dt: 0.001, count: 40001 })?
+    assert (r.at(((v.peak_time - 1.0) / 0.001 + 0.5).floor().to_u64(), 0, 0) - 1.0).abs() <= 1e-3
+    // Above pi / 2 the same loop is unstable.
+    let fast = feedback(scalar(0.0, 1.6, 1.0, 0.0, 0.0)?, back, .Negative)?
+    assert (try { let _ = fast.step_info(.Automatic, StepLimits.usual())?; false } catch { e => e == Error.Unstable })
+}
