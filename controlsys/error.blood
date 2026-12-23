@@ -50,6 +50,8 @@ pub enum Error {
     ZeroInternalDelay,
     /// A tolerance, or a drop in gain, that is negative or not finite.
     InvalidTolerance,
+    /// A formula for a sum that cannot be read.
+    InvalidFormula,
     /// A model with states that rounding cannot tell from ones without effect.
     NotMinimal,
     NotSymmetric,

@@ -16,7 +16,7 @@ func responseFixtures() *file {
 			"dt: f64",
 			"a: Vec<f64>", "b: Vec<f64>", "c: Vec<f64>", "d: Vec<f64>", "input: Vec<f64>", "output: Vec<f64>", "path: Vec<f64>",
 			"ka: Vec<f64>", "kb: Vec<f64>", "kc: Vec<f64>", "kd: Vec<f64>", "kinput: Vec<f64>", "koutput: Vec<f64>", "kpath: Vec<f64>",
-			"omega: Vec<f64>", "plant: Vec<f64>", "series: Vec<f64>", "parallel: Vec<f64>", "closed: Vec<f64>", "star: Vec<f64>", "sigma: Vec<f64>",
+			"omega: Vec<f64>", "plant: Vec<f64>", "series: Vec<f64>", "parallel: Vec<f64>", "closed: Vec<f64>", "star: Vec<f64>", "wired: Vec<f64>", "sigma: Vec<f64>",
 			"bode: Vec<f64>", "nichols: Vec<f64>", "grid: Vec<f64>",
 		},
 	}
@@ -80,12 +80,14 @@ func responseFixtures() *file {
 			db = append(db, bode.MagDBAt(i, 1, 0), bode.PhaseAt(i, 1, 0))
 			ni = append(ni, nichols.PhaseAt(i, 1, 0))
 		}
+		links := []controlsys.Junction{{Input: 0, Plus: []int{2}, Minus: []int{1}}, {Input: 2, Plus: []int{0, 0}, Minus: []int{3}}}
 		f.add(strconv.FormatFloat(dt, 'f', 1, 64),
 			floats(v[0]), floats(v[1]), floats(v[2]), floats(v[3]), floats(v[4]), floats(v[5]), floats(v[6]),
 			floats(w[0]), floats(w[1]), floats(w[2]), floats(w[3]), floats(w[4]), floats(w[5]), floats(w[6]),
 			floats(omega), response(s), response(must(controlsys.Series(s, k))), response(must(controlsys.Parallel(s, k))),
 			response(must(controlsys.Feedback(s, k, -1))),
-			response(must(controlsys.LFT(s, k, controlsys.LFTFeedback{Nu: 1, Ny: 1}))), floats(sv), floats(db), floats(ni),
+			response(must(controlsys.LFT(s, k, controlsys.LFTFeedback{Nu: 1, Ny: 1}))),
+			response(must(controlsys.Connect(must(controlsys.BlkDiag(s, k)), links, []int{3, 0}, []int{1, 2, 0}))), floats(sv), floats(db), floats(ni),
 			floats(must(must(controlsys.Feedback(s, k, -1)).DefaultFrequencyGrid(5))))
 	}
 	return f

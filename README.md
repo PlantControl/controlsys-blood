@@ -7,7 +7,7 @@ with the BLAS and LAPACK routines it needs written in pure Blood.
 |---|---|
 | `dblas` | BLAS routines missing from Blood's `blas` package, and a fast `dgemm` |
 | `dlapack` | LAPACK routines ported from gonum |
-| `controlsys` | State-space models with named signals, connections, delays, poles, DC gain, frequency and time response, step metrics, discretization, minimal and balanced reduction, transmission zeros, damping, H2 and H-infinity norms, gain, phase and disk margins, bandwidth, output covariance, Lyapunov equations, Gramians and LQR |
+| `controlsys` | State-space models with named signals, connections, block diagrams, delays, poles, DC gain, frequency and time response, step metrics, discretization, minimal and balanced reduction, transmission zeros, damping, H2 and H-infinity norms, gain, phase and disk margins, bandwidth, output covariance, Lyapunov equations, Gramians and LQR |
 | `example` | LQR for a cart with an inverted pendulum |
 
 ```sh
@@ -24,7 +24,7 @@ LQR here is much shorter than in Go. It checks each answer and fails with a type
 cannot vouch for, so it refuses some badly scaled or nearly unstabilizable problems that the Go version solves.
 
 The goal is parity with Go controlsys. `System` holds exact delays at its inputs, at its outputs, between them and
-inside it, and series, parallel and feedback connections keep them exact. Stability, LQR, Gramians and `c2d` refuse
+inside it, and every connection keeps them exact. Stability, LQR, Gramians and `c2d` refuse
 models with internal delays for now. Time responses with
 delays in a loop use the method of steps, not an approximation.
 

@@ -1,0 +1,190 @@
+/// Block diagrams: many models joined by gains or by the names of their signals.
+namespace controlsys
+
+/// All the models side by side, sharing nothing: their inputs, outputs and states follow one another.
+/// Go controlsys `BlkDiag`.
+pub fn append(models: [System]) -> System fails { Error } {
+    if models.is_empty() { fail .DimensionMismatch }
+    let all = models[0].clone()
+    for k in 1..models.len() { all = beside_each_other(all, models[k])? }
+    all
+}
+
+priv fn beside_each_other(s: System, t: System) -> System fails { Error } {
+    if s.dt != t.dt { fail .DomainMismatch }
+    let (a, b) = (opened(s)?, opened(t)?)
+    let last = Matrix.identity(b.tau.len())
+    let enter = diagonal(swap(s.inputs(), t.inputs(), a.tau.len()), last)
+    let leave = diagonal(swap(s.outputs(), t.outputs(), a.tau.len()), last).transpose()
+    let out = closed(Looped { h: between(leave, side_by_side(a.h, b.h)?, enter)?, tau: all_delays(a, b) })?
+    out.delays = Delays {
+        input: joined(s.delays.input, t.delays.input), output: joined(s.delays.output, t.delays.output),
+        path: diagonal(s.delays.path, t.delays.path),
+    }
+    out.names = Names {
+        input: joined(s.names.input, t.names.input), output: joined(s.names.output, t.names.output), state: both_states(s, t, out),
+    }
+    out
+}
+
+priv fn joined<T: std.Clone>(a: [T], b: [T]) -> Vec<T> {
+    let out = [v.clone() for v in a]
+    for v in b { out.push(v.clone()) }
+    out
+}
+
+/// Closes loops around a model, which is usually the result of `append`: its inputs become
+/// `links * y + r`, where `y` are its outputs and `r` come from outside. The result keeps only the inputs
+/// `r` and the outputs that are listed, each once. Any delay ends up inside the model.
+/// Go controlsys `Connect`.
+pub fn System.interconnect(s: System, links: Matrix, inputs: [u64], outputs: [u64]) -> System fails { Error } {
+    let (m, p) = (s.inputs(), s.outputs())
+    if links.rows != m || links.cols != p || inputs.is_empty() || outputs.is_empty() { fail .DimensionMismatch }
+    if !links.is_finite() { fail .NotFinite }
+    if repeats(inputs) || repeats(outputs) { fail .InvalidIndex }
+    let (enter, leave) = (picked(inputs, m)?.transpose(), picked(outputs, p)?)
+    let l = pulled(s)?
+    let all = Matrix.zeros(l.h.inputs(), l.h.outputs())
+    put(mut all, 0, 0, links)
+    let h = plain_feedback(l.h, System.gain(move all, s.dt)?, 1.0)?
+    let out = closed(dress(leave, Looped { h, tau: l.tau.clone() }, enter)?)?
+    out.names = Names {
+        input: [s.names.input[j].clone() for j in inputs], output: [s.names.output[i].clone() for i in outputs], state: whole_states(s, out),
+    }
+    out
+}
+
+priv fn repeats(which: [u64]) -> bool {
+    for i in 0..which.len() { for j in 0..i { if which[i] == which[j] { return true } } }
+    false
+}
+
+/// Feeds the output called `from` to the input called `to`.
+@derive(std.Eq, std.Show)
+pub struct Link { pub from: str, pub to: str }
+
+/// Joins models by the names of their signals, and keeps the inputs and outputs that are listed. Signs and
+/// gains belong in the models, usually a `sum_block`. An input may take several outputs, which add. A name
+/// that several signals share is refused. Go controlsys `ConnectByName`.
+pub fn connect(models: [System], links: [Link], inputs: [str], outputs: [str]) -> System fails { Error } {
+    let all = append(models)?
+    let gains = Matrix.zeros(all.inputs(), all.outputs())
+    for l in links {
+        let (to, from) = (found([l.to.clone()], all.names.input)?[0], found([l.from.clone()], all.names.output)?[0])
+        if gains.at(to, from) != 0.0 { fail .InvalidIndex }
+        gains.data[to * gains.cols + from] = 1.0
+    }
+    all.interconnect(gains, found(inputs, all.names.input)?, found(outputs, all.names.output)?)?
+}
+
+/// `feedback` around some of the plant's signals: input `k` of the controller reads output `outputs[k]` of
+/// the plant, and its output `k` drives input `inputs[k]`. Every input and output of the plant stays.
+pub fn feedback_at(plant: System, controller: System, inputs: [u64], outputs: [u64], sign: Sign) -> System fails { Error } {
+    if plant.dt != controller.dt { fail .DomainMismatch }
+    if inputs.len() != controller.outputs() || outputs.len() != controller.inputs() { fail .DimensionMismatch }
+    if repeats(inputs) || repeats(outputs) { fail .InvalidIndex }
+    let (drives, reads) = (picked(inputs, plant.inputs())?.transpose(), picked(outputs, plant.outputs())?)
+    let whole = closed(dress(drives, pulled(controller)?, reads)?)?
+    whole.names.state = whole_states(controller, whole)
+    feedback(plant, whole, sign)?
+}
+
+/// A gain that adds signals, from a formula such as `"e = r - 2*y; u = e + d"`. Its outputs and inputs carry
+/// the names in the formula, inputs in the order they appear. Every signal holds `width` values. Go
+/// controlsys `SumBlk`.
+pub fn sum_block(formula: str, width: u64, dt: f64) -> System fails { Error } {
+    if width == 0 { fail .DimensionMismatch }
+    let sums = Formula { text: [b for b in std.bytes.of_str(formula)], at: 0 }.sums()?
+    let (outputs, inputs): (Vec<str>, Vec<str>) = ([], [])
+    for s in sums {
+        if place(outputs, s.output) is .Some(_) { fail .InvalidFormula }
+        outputs.push(s.output.clone())
+        for t in s.terms { if place(inputs, t.signal) == .None { inputs.push(t.signal.clone()) } }
+    }
+    let d = Matrix.zeros(outputs.len() * width, inputs.len() * width)
+    for i in 0..sums.len() {
+        for t in sums[i].terms {
+            let j = place(inputs, t.signal) ?? 0
+            for k in 0..width { d.data[(i * width + k) * d.cols + j * width + k] += t.gain }
+        }
+    }
+    if !d.is_finite() { fail .Overflow }
+    let out = System.gain(move d, dt)?
+    out.names = Names { input: widened(inputs, width), output: widened(outputs, width), state: [] }
+    out
+}
+
+priv fn place(names: [str], name: str) -> Option<u64> {
+    for i in 0..names.len() { if names[i] == name { return .Some(i) } }
+    .None
+}
+
+priv fn widened(names: [str], width: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in names { for k in 0..width { out.push(if width == 1 { n.clone() } else { "${n}(${k + 1})" }) } }
+    out
+}
+
+priv struct Term { signal: str, gain: f64 }
+priv struct Sum { output: str, terms: Vec<Term> }
+
+/// A formula that is being read, and how far.
+priv struct Formula { text: Vec<u8>, at: u64 }
+
+priv fn Formula.sums(move f: Formula) -> Vec<Sum> fails { Error } {
+    let sums: Vec<Sum> = []
+    loop {
+        let output = f.signal()?
+        if !f.takes('=') { fail .InvalidFormula }
+        let terms: Vec<Term> = [f.term()?]
+        while f.next() == '+' || f.next() == '-' { terms.push(f.term()?) }
+        sums.push(Sum { output, terms })
+        if f.next() == 0 { return sums }
+        if !f.takes(';') { fail .InvalidFormula }
+        if f.next() == 0 { return sums }
+    }
+}
+
+/// The next byte that is not a space, or 0 at the end.
+priv fn Formula.next(mut f: Formula) -> u8 {
+    while f.at < f.text.len() && (f.text[f.at] == ' ' || (f.text[f.at] >= 9 && f.text[f.at] <= 13)) { f.at += 1 }
+    if f.at < f.text.len() { f.text[f.at] } else { 0 }
+}
+
+priv fn Formula.takes(mut f: Formula, byte: u8) -> bool {
+    if f.next() != byte { return false }
+    f.at += 1
+    true
+}
+
+priv fn Formula.term(mut f: Formula) -> Term fails { Error } {
+    let gain: f64 = 1.0
+    loop {
+        if f.takes('-') { gain = -gain } else if !f.takes('+') { break }
+    }
+    if is_digit(f.next()) || f.next() == '.' {
+        gain *= f.number()?
+        if !f.takes('*') { fail .InvalidFormula }
+    }
+    Term { signal: f.signal()?, gain }
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// Digits with at most one point.
+priv fn Formula.number(mut f: Formula) -> f64 fails { Error } {
+    let from = f.at
+    while f.at < f.text.len() && (is_digit(f.text[f.at]) || f.text[f.at] == '.') { f.at += 1 }
+    try { std.num.parse_f64_bytes(f.text[from..f.at])? } catch { std.Malformed => fail Error.InvalidFormula }
+}
+
+/// A letter or underscore, then letters, digits and underscores. Any byte beyond ASCII counts as a letter.
+priv fn Formula.signal(mut f: Formula) -> str fails { Error } {
+    let first = f.next()
+    if is_digit(first) || !in_name(first) { fail .InvalidFormula }
+    let from = f.at
+    while f.at < f.text.len() && in_name(f.text[f.at]) { f.at += 1 }
+    try { std.text.from_utf8_slice(f.text[from..f.at])? } catch { std.Malformed => fail Error.InvalidFormula }
+}
+
+priv fn in_name(b: u8) -> bool { is_digit(b) || b == '_' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b >= 128 }

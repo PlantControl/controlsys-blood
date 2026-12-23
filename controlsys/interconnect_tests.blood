@@ -1,0 +1,93 @@
+namespace controlsys
+
+priv fn named(s: System, input: str, output: str) -> System fails { Error } {
+    let out = s.clone()
+    out.set_input_names([input.clone()])?
+    out.set_output_names([output.clone()])?
+    out
+}
+
+/// A loop of a controller, an actuator and a delayed plant, with a disturbance at the plant's input.
+priv fn parts() -> Vec<System> fails { Error } {
+    let plant = scalar(-0.5, 1.0, 2.0, 0.0, 0.0)?
+    plant.set_input_delay([0.3])?
+    let list = [
+        named(scalar(-0.1, 1.0, 0.4, 0.8, 0.0)?, "e", "c")?, named(scalar(-4.0, 1.0, 4.0, 0.0, 0.0)?, "c_in", "u")?, named(plant, "v", "y")?,
+        sum_block("e = r - y; v = u + d", 1, 0.0)?,
+    ]
+    list
+}
+
+priv fn wires(pairs: [(str, str)]) -> Vec<Link> { [Link { from: a.clone(), to: b.clone() } for (a, b) in pairs] }
+
+test "a diagram joined by name is the one joined by hand" {
+    let p = parts()?
+    let links = wires([("e", "e"), ("c", "c_in"), ("u", "u"), ("v", "v"), ("y", "y")])
+    let s = connect(p, links, ["r", "d"], ["y", "u"])?
+    assert s.input_names() == ["r", "d"] && s.output_names() == ["y", "u"]
+    let omega: Vec<f64> = [0.0, 0.2, 1.0, 3.0, 10.0]
+    let drive = series(p[0], p[1])?
+    // From r: P K / (1 + P K). From d: P / (1 + P K).
+    let tracking = feedback(series(drive, p[2])?, System.gain(Matrix.identity(1), 0.0)?, .Negative)?
+    let load = feedback(p[2], drive, .Negative)?
+    assert differ(s.select_by_index([0], [0])?, tracking, omega)? <= 1e-14
+    assert differ(s.select_by_index([1], [0])?, load, omega)? <= 1e-14
+}
+
+test "models side by side keep their delays, names and responses" {
+    let (a, b) = (known("p", 1.0)?, known("q", 0.0)?)
+    a.set_input_delay([0.1, 0.2])?
+    b.set_path_delay(matrix(2, 2, [0.0, 0.3, 0.7, 0.0]))?
+    let inner = feedback(a, System.gain(Matrix.identity(2).scale(0.1), 0.0)?, .Negative)?
+    let s = append([inner.clone(), b.clone(), a.clone()])?
+    assert s.input_names() == ["pu(1)", "pu(2)", "qu(1)", "qu(2)", "pu(1)", "pu(2)"]
+    assert s.input_delay() == [0.0, 0.0, 0.0, 0.0, 0.1, 0.2] && s.path_delay().at(3, 2) == 0.7 && s.path_delay().at(3, 0) == 0.0
+    let omega: Vec<f64> = [0.0, 0.7, 5.0]
+    assert differ(s.select_by_index([0, 1], [0, 1])?, inner, omega)? == 0.0
+    assert differ(s.select_by_index([2, 3], [2, 3])?, b, omega)? == 0.0
+    assert differ(s.select_by_index([4, 5], [4, 5])?, a, omega)? == 0.0
+    let across = s.select_by_index([0, 5], [2, 3])?.frequency_response(omega)?
+    assert off(flat(across.values), Matrix.zeros(12, 2).data) == 0.0
+    assert append([a.clone()])?.state_names() == a.state_names()
+    assert (try { let _ = append([a.clone(), scalar(0.5, 1.0, 1.0, 0.0, 0.1)?])?; false } catch { e => e == Error.DomainMismatch })
+    assert (try { let _ = append([])?; false } catch { e => e == Error.DimensionMismatch })
+}
+
+test "feedback on some channels leaves the others alone" {
+    let plant = known("p", 1.0)?
+    plant.set_output_delay([0.2, 0.0])?
+    let k = scalar(-1.0, 1.0, 2.0, 0.5, 0.0)?
+    let s = feedback_at(plant, k, [1], [0], .Negative)?
+    // The same loop with a controller that fills the other channels with zeros.
+    let full = System.of(matrix(1, 1, [-1.0]), matrix(1, 2, [1.0, 0.0]), matrix(2, 1, [0.0, 2.0]), matrix(2, 2, [0.0, 0.0, 0.5, 0.0]), 0.0)?
+    assert differ(s, feedback(plant, full, .Negative)?, [0.0, 0.5, 2.0, 20.0])? <= 1e-14
+    assert s.input_names() == plant.input_names()
+    assert (try { let _ = feedback_at(plant, k, [2], [0], .Negative)?; false } catch { e => e == Error.InvalidIndex })
+    assert (try { let _ = feedback_at(plant, k, [0, 1], [0], .Negative)?; false } catch { e => e == Error.DimensionMismatch })
+}
+
+test "a loop without an answer and names that do not fit are refused" {
+    let g = named(System.gain(Matrix.identity(1), 0.0)?, "a", "b")?
+    assert (try { let _ = connect([g.clone()], wires([("b", "a")]), ["a"], ["b"])?; false } catch { e => e == Error.AlgebraicLoop })
+    assert (try { let _ = connect([g.clone()], wires([("b", "x")]), ["a"], ["b"])?; false } catch { e => e == Error.UnknownName })
+    assert (try { let _ = connect([g.clone(), g.clone()], [], ["a"], ["b"])?; false } catch { e => e == Error.AmbiguousName })
+    let p = parts()?
+    assert (try { let _ = connect(p, wires([("e", "e"), ("e", "e")]), ["r"], ["y"])?; false } catch { e => e == Error.InvalidIndex })
+    assert (try { let _ = g.interconnect(Matrix.zeros(1, 1), [0, 0], [0])?; false } catch { e => e == Error.InvalidIndex })
+    assert (try { let _ = g.interconnect(Matrix.zeros(1, 1), [], [0])?; false } catch { e => e == Error.DimensionMismatch })
+}
+
+test "sums are read from their formulas" {
+    let s = sum_block(" e = r - 2*y + -.5*d;u=3 * e + r + r; ", 1, 0.1)?
+    assert s.output_names() == ["e", "u"] && s.input_names() == ["r", "y", "d", "e"] && s.dt == 0.1
+    assert s.d.data == [1.0, -2.0, -0.5, 0.0, 2.0, 0.0, 0.0, 3.0]
+    let wide = sum_block("e = r - y_1", 2, 0.0)?
+    assert wide.input_names() == ["r(1)", "r(2)", "y_1(1)", "y_1(2)"] && wide.output_names() == ["e(1)", "e(2)"]
+    assert wide.d.data == [1.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, -1.0]
+    let twice = sum_block("größe = --a", 1, 0.0)?
+    assert twice.output_names() == ["größe"] && twice.d.data == [1.0]
+    for bad in ["", "e", "e =", "= r", "e = 2 r", "e = r @ y", "e = r y", "e = 1.2.3*r", "e = .*r", "e = r; e = y", "e = r;; f = y", "2e = r"] {
+        assert (try { let _ = sum_block(bad, 1, 0.0)?; false } catch { e => e == Error.InvalidFormula })
+    }
+    assert (try { let _ = sum_block("e = r", 0, 0.0)?; false } catch { e => e == Error.DimensionMismatch })
+}

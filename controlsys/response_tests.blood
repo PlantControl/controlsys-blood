@@ -47,6 +47,8 @@ test "responses of delayed models and their connections match Go controlsys" {
         assert off(flat(parallel(s, k)?.frequency_response(t.omega)?.values), t.parallel) <= 1e-12
         assert off(flat(feedback(s, k, .Negative)?.frequency_response(t.omega)?.values), t.closed) <= 1e-12
         assert off(flat(lft(s, k, 1, 1)?.frequency_response(t.omega)?.values), t.star) <= 1e-12
+        let links = matrix(4, 4, [0.0, -1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0])
+        assert off(flat(append([s.clone(), k.clone()])?.interconnect(links, [3, 0], [1, 2, 0])?.frequency_response(t.omega)?.values), t.wired) <= 1e-12
         assert off(r.singular_values()?, t.sigma) <= 1e-13
         let (db, phase, nichols) = (r.gain_db(1, 0), r.phase_deg(1, 0), r.nichols_phase_deg(1, 0))
         for i in 0..t.omega.len() {
