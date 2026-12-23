@@ -1,0 +1,101 @@
+/// Sylvester equations for matrix pairs.
+namespace dlapack
+
+/// The solution of a small generalized Sylvester equation, row-major with two columns. `ok` is false
+/// if the equation was close to singular and was perturbed.
+priv struct SmallPair { r: [f64; 4], l: [f64; 4], scale: f64, ok: bool }
+
+/// Solves `a * R - L * b = scale * c` and `d * R - L * e = scale * f` for `m x n` matrices with `m` and
+/// `n` 1 or 2. Every matrix is row-major with two columns.
+priv fn small_pair(m: u64, n: u64, a: [f64; 4], b: [f64; 4], c: [f64; 4], d: [f64; 4], e: [f64; 4], f: [f64; 4]) -> SmallPair {
+    let half = m * n
+    let order = 2 * half
+    let (t, rhs): ([f64; 64], [f64; 8]) = ([0.0; 64], [0.0; 8])
+    for i in 0..m {
+        for j in 0..n {
+            let row = i * n + j
+            rhs[row] = c[i * 2 + j]
+            rhs[half + row] = f[i * 2 + j]
+            for k in 0..m {
+                t[row * 8 + k * n + j] = a[i * 2 + k]
+                t[(half + row) * 8 + k * n + j] = d[i * 2 + k]
+            }
+            for k in 0..n {
+                t[row * 8 + half + i * n + k] = -b[k * 2 + j]
+                t[(half + row) * 8 + half + i * n + k] = -e[k * 2 + j]
+            }
+        }
+    }
+    let (ipiv, jpiv): ([u64; 8], [u64; 8]) = ([0; 8], [0; 8])
+    let ok = dgetc2(order, mut t, 8, mut ipiv[0..order], mut jpiv[0..order])
+    let scale = dgesc2(order, t, 8, mut rhs[0..order], ipiv[0..order], jpiv[0..order])
+    let (r, l): ([f64; 4], [f64; 4]) = ([0.0; 4], [0.0; 4])
+    for i in 0..m {
+        for j in 0..n {
+            r[i * 2 + j] = rhs[i * n + j]
+            l[i * 2 + j] = rhs[half + i * n + j]
+        }
+    }
+    SmallPair { r, l, scale, ok }
+}
+
+/// Solves `A * R - L * B = scale * C` and `D * R - L * E = scale * F` for the `m x n` matrices `R`, left in
+/// `c`, and `L`, left in `f`. `(A, D)` and `(B, E)` must be in the form `dhgeqz` gives: `A` and `B`
+/// quasi-triangular, `D` and `E` triangular. Returns `scale`, at most 1 and chosen to avoid overflow,
+/// and false if the pairs have eigenvalues so close that the equations were perturbed.
+///
+/// Unblocked, and without gonum's transposed form and estimate of the pairs' separation.
+pub fn dtgsyl(
+    m: u64, n: u64, a: [f64], lda: u64, b: [f64], ldb: u64, mut c: [f64], ldc: u64,
+    d: [f64], ldd: u64, e: [f64], lde: u64, mut f: [f64], ldf: u64,
+) -> (f64, bool) requires dblas.fits_matrix(m, m, lda, a.len()) && dblas.fits_matrix(n, n, ldb, b.len())
+    && dblas.fits_matrix(m, n, ldc, c.len()) && dblas.fits_matrix(m, m, ldd, d.len())
+    && dblas.fits_matrix(n, n, lde, e.len()) && dblas.fits_matrix(m, n, ldf, f.len()) {
+    let (scale, ok) = (1.0f64, true)
+    let end = m
+    while end > 0 {
+        let (k, rows) = block_at(end - 1, m, a, lda)
+        let l: u64 = 0
+        while l < n {
+            let columns = block_at(l, n, b, ldb).1
+            let (x, y): ([f64; 4], [f64; 4]) = ([0.0; 4], [0.0; 4])
+            for i in 0..rows {
+                for j in 0..columns {
+                    x[i * 2 + j] = c[(k + i) * ldc + l + j]
+                    y[i * 2 + j] = f[(k + i) * ldf + l + j]
+                }
+            }
+            let s = small_pair(
+                rows, columns, small_block(.NoTrans, k, rows, a, lda), small_block(.NoTrans, l, columns, b, ldb), x,
+                small_block(.NoTrans, k, rows, d, ldd), small_block(.NoTrans, l, columns, e, lde), y,
+            )
+            if !s.ok { ok = false }
+            if s.scale != 1.0 {
+                for i in 0..m {
+                    dblas.dscal(n, s.scale, mut c[i * ldc..i * ldc + n], 1)
+                    dblas.dscal(n, s.scale, mut f[i * ldf..i * ldf + n], 1)
+                }
+                scale *= s.scale
+            }
+            for i in 0..rows {
+                let (row_c, row_f) = ((k + i) * ldc, (k + i) * ldf)
+                for j in 0..columns {
+                    let (r, left) = (s.r[i * 2 + j], s.l[i * 2 + j])
+                    c[row_c + l + j] = r
+                    f[row_f + l + j] = left
+                    for above in 0..k {
+                        c[above * ldc + l + j] -= a[above * lda + k + i] * r
+                        f[above * ldf + l + j] -= d[above * ldd + k + i] * r
+                    }
+                    for q in l + columns..n {
+                        c[row_c + q] += left * b[(l + j) * ldb + q]
+                        f[row_f + q] += left * e[(l + j) * lde + q]
+                    }
+                }
+            }
+            l += columns
+        }
+        end = k
+    }
+    (scale, ok)
+}

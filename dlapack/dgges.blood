@@ -1,0 +1,250 @@
+/// Reordering the eigenvalues of a matrix pair, and its ordered Schur factorization.
+namespace dlapack
+
+/// Multiplies `count` groups of `order` elements that lie `gap` apart by `U^T`, the first group at
+/// `at` and each next one `step` further.
+priv fn turn_groups(count: u64, order: u64, u: [f64; 16], mut m: [f64], at: u64, step: u64, gap: u64) {
+    for i in 0..count {
+        let out: [f64; 4] = [0.0; 4]
+        for r in 0..order { for k in 0..order { out[r] += u[k * 4 + r] * m[at + i * step + k * gap] } }
+        for r in 0..order { m[at + i * step + r * gap] = out[r] }
+    }
+}
+
+/// An orthogonal matrix whose first `n2` columns span those of `[-x; scale * I]`, with `x` `n1 x n2`.
+priv fn spanning(n1: u64, n2: u64, x: [f64; 4], scale: f64) -> [f64; 16] {
+    let (u, tau): ([f64; 16], [f64; 4]) = ([0.0; 16], [0.0; 4])
+    for j in 0..n2 {
+        for i in 0..n1 { u[i * 4 + j] = -x[i * 2 + j] }
+        u[(n1 + j) * 4 + j] = scale
+    }
+    dgeqrf(n1 + n2, n2, mut u, 4, mut tau[0..n2])
+    dorgqr(n1 + n2, n1 + n2, n2, mut u, 4, tau[0..n2])
+    u
+}
+
+/// The largest element in the first `n2` columns below row `n2`.
+priv fn left_over(order: u64, n2: u64, s: [f64; 16]) -> f64 {
+    let top: f64 = 0.0
+    for i in n2..order { for j in 0..n2 { top = worse(top, s[i * 4 + j].abs()) } }
+    top
+}
+
+/// Swaps the adjacent diagonal blocks of orders `n1` and `n2` that start at `j` in a pair from
+/// `dhgeqz`. Returns false, changing nothing, if the blocks' eigenvalues are too close to swap
+/// accurately. The diagonal of `B` may change sign outside 2x2 blocks.
+pub fn dtgex2(mut p: Pencil, j: u64, n1: u64, n2: u64) -> bool
+    requires is_pencil(p) && n1 >= 1 && n1 <= 2 && n2 >= 1 && n2 <= 2 && j + n1 + n2 <= p.n {
+    let (n, order) = (p.n, n1 + n2)
+    let at = j * n + j
+    let (s, t): ([f64; 16], [f64; 16]) = ([0.0; 16], [0.0; 16])
+    dblas.dlacpy(order, order, p.a[at..n * n], n, mut s, 4)
+    dblas.dlacpy(order, order, p.b[at..n * n], n, mut t, 4)
+    let (sn, tn) = (dlange(.Frobenius, order, order, s, 4), dlange(.Frobenius, order, order, t, 4))
+    let (limit_s, limit_t) = (std.num.max(20.0 * EPS * sn, SAFE_MIN / EPS), std.num.max(20.0 * EPS * tn, SAFE_MIN / EPS))
+    let (q, z): ([f64; 16], [f64; 16]) = ([0.0; 16], [0.0; 16])
+    if order == 2 {
+        // The new first column of Z is the eigenvector for the second eigenvalue.
+        let r = dlartg(s[5] * t[0] - t[5] * s[0], s[5] * t[1] - t[5] * s[1])
+        z[0] = r.sn
+        z[1] = r.cs
+        z[4] = -r.cs
+        z[5] = r.sn
+        turn_groups(2, 2, z, mut s, 0, 4, 1)
+        turn_groups(2, 2, z, mut t, 0, 4, 1)
+        let by_a = (p.a[at + n + 1] * p.b[at]).abs() >= (p.a[at] * p.b[at + n + 1]).abs()
+        let l = if by_a { dlartg(s[0], s[4]) } else { dlartg(t[0], t[4]) }
+        q[0] = l.cs
+        q[1] = -l.sn
+        q[4] = l.sn
+        q[5] = l.cs
+    } else {
+        // Scaled to norm 1, neither equation looks negligible beside the other.
+        let (gs, gt) = (1.0 / std.num.max(sn, SAFE_MIN), 1.0 / std.num.max(tn, SAFE_MIN))
+        let (u, v) = (s, t)
+        dblas.dscal(16, gs, mut u, 1)
+        dblas.dscal(16, gt, mut v, 1)
+        let (c, f): ([f64; 4], [f64; 4]) = ([0.0; 4], [0.0; 4])
+        for r in 0..n1 {
+            for k in 0..n2 {
+                c[r * 2 + k] = u[r * 4 + n1 + k]
+                f[r * 2 + k] = v[r * 4 + n1 + k]
+            }
+        }
+        let x = small_pair(
+            n1, n2, small_block(.NoTrans, 0, n1, u, 4), small_block(.NoTrans, n1, n2, u, 4), c,
+            small_block(.NoTrans, 0, n1, v, 4), small_block(.NoTrans, n1, n2, v, 4), f,
+        )
+        z = spanning(n1, n2, x.r, x.scale)
+        q = spanning(n1, n2, x.l, x.scale)
+        turn_groups(order, order, z, mut s, 0, 4, 1)
+        turn_groups(order, order, z, mut t, 0, 4, 1)
+    }
+    turn_groups(order, order, q, mut s, 0, 1, 4)
+    turn_groups(order, order, q, mut t, 0, 1, 4)
+    if !(left_over(order, n2, s) <= limit_s && left_over(order, n2, t) <= limit_t) { return false }
+
+    turn_groups(n - j, order, q, mut p.a, at, 1, n)
+    turn_groups(n - j, order, q, mut p.b, at, 1, n)
+    turn_groups(j + order, order, z, mut p.a, j, n, 1)
+    turn_groups(j + order, order, z, mut p.b, j, n, 1)
+    if p.q.len() > 0 { turn_groups(n, order, q, mut p.q, j, n, 1) }
+    if p.z.len() > 0 { turn_groups(n, order, z, mut p.z, j, n, 1) }
+    for r in n2..order {
+        for k in 0..n2 {
+            p.a[at + r * n + k] = 0.0
+            p.b[at + r * n + k] = 0.0
+        }
+    }
+    if n2 == 2 { settle_block(mut p, j) }
+    if n1 == 2 { settle_block(mut p, j + n2) }
+    true
+}
+
+/// Brings a full 2x2 block to the form `dhgeqz` gives: triangular if its eigenvalues are real, and
+/// otherwise with a positive diagonal in `B`.
+priv fn settle_block(mut p: Pencil, j: u64) {
+    let n = p.n
+    let d = j * n + j
+    let r = dlartg(p.b[d], p.b[d + n])
+    turn_pencil_rows(mut p, j, j + 1, j, r.cs, r.sn)
+    p.b[d] = r.r
+    p.b[d + n] = 0.0
+    let tiny = 100.0 * SAFE_MIN
+    let (before, triangle) = pencil_block(p, j)
+    if dlag2(before, triangle, tiny).wi != 0.0 { standardize_pencil(mut p, j) }
+    // Rounding may have made a nearly double eigenvalue real, so look again.
+    let (a, b) = pencil_block(p, j)
+    let e = dlag2(a, b, tiny)
+    if e.wi != 0.0 { return }
+    let (h1, h2) = (e.s1 * a[0] - e.w1 * b[0], e.s1 * a[1] - e.w1 * b[1])
+    let (h3, h4) = (e.s1 * a[2], e.s1 * a[3] - e.w1 * b[2])
+    let c = if dlapy2(h1, h2) > dlapy2(h3, h4) { dlartg(h2, h1) } else { dlartg(h4, h3) }
+    turn_pencil_columns(mut p, j, j + 1, j + 2, c.cs, -c.sn)
+    let size_a = std.num.max(a[0].abs() + a[1].abs(), a[2].abs() + a[3].abs())
+    let size_b = std.num.max(b[0].abs() + b[1].abs(), b[2].abs())
+    let l = if e.s1 * size_a >= e.w1.abs() * size_b { dlartg(p.b[d], p.b[d + n]) } else { dlartg(p.a[d], p.a[d + n]) }
+    turn_pencil_rows(mut p, j, j + 1, j, l.cs, l.sn)
+    p.a[d + n] = 0.0
+    p.b[d + n] = 0.0
+}
+
+/// Moves the diagonal block holding row `from` up to the row `to`, which must start a block. Returns
+/// false if two blocks were too close to swap, which leaves a valid Schur form with the block on its
+/// way. A 2x2 block that splits into two real eigenvalues keeps moving as one.
+///
+/// Only moves up, the one direction controlsys needs; gonum's moves both ways.
+pub fn dtgexc(mut p: Pencil, from: u64, to: u64) -> bool requires is_pencil(p) && from < p.n && to <= from {
+    let (here, size) = block_at(from, p.n, p.a, p.n)
+    while here > to {
+        let (above, order) = block_at(here - 1, p.n, p.a, p.n)
+        if !dtgex2(mut p, above, order, size) { return false }
+        here = above
+    }
+    true
+}
+
+/// Moves the selected eigenvalues of a pair from `dhgeqz` to the top, keeping their order; selecting
+/// either of a complex pair selects both. Reads the eigenvalues again, and returns how many were
+/// selected, and false if a swap was refused, which leaves a valid Schur form only partly reordered.
+/// gonum's `pl` and `pr` come from `dtgsen_condition`.
+pub fn dtgsen(selected: [bool], mut p: Pencil, mut alphar: [f64], mut alphai: [f64], mut beta: [f64]) -> (u64, bool)
+    requires is_pencil(p) && selected.len() == p.n && alphar.len() == p.n && alphai.len() == p.n && beta.len() == p.n {
+    let n = p.n
+    let (count, ok) = (0u64, true)
+    let k: u64 = 0
+    while k < n {
+        let size = block_at(k, n, p.a, n).1
+        if selected[k] || (size == 2 && selected[k + 1]) {
+            if ok && k > count && !dtgexc(mut p, k, count) { ok = false }
+            count += size
+        }
+        k += size
+    }
+    read_pencil(mut p, mut alphar, mut alphai, mut beta)
+    (count, ok)
+}
+
+/// Lower bounds on the reciprocal norms of the projections onto the left and right subspaces of the
+/// first `m` eigenvalues of a pair from `dhgeqz`. Near 1 they are well separated from the others, near
+/// 0 not. `m` must not split a 2x2 block.
+pub fn dtgsen_condition(m: u64, p: Pencil) -> (f64, f64)
+    requires is_pencil(p) && m <= p.n && (m == 0 || m == p.n || p.a[m * p.n + m - 1] == 0.0) {
+    let n = p.n
+    if m == 0 || m == n { return (1.0, 1.0) }
+    let k = n - m
+    let (c, f) = (Vec.filled(m * k, 0.0f64), Vec.filled(m * k, 0.0f64))
+    dblas.dlacpy(m, k, p.a[m..n * n], n, mut c, k)
+    dblas.dlacpy(m, k, p.b[m..n * n], n, mut f, k)
+    let rest = m * n + m
+    let (scale, _) = dtgsyl(m, k, p.a, n, p.a[rest..n * n], n, mut c, k, p.b, n, p.b[rest..n * n], n, mut f, k)
+    (projection(scale, dlange(.Frobenius, m, k, c, k)), projection(scale, dlange(.Frobenius, m, k, f, k)))
+}
+
+/// Factors `A = Q * S * Z^T` and `B = Q * T * Z^T` with `S` quasi-triangular and `T` triangular, as `dhgeqz`
+/// describes, and returns `S`, `T` and, where asked for, `Q` and `Z`. The eigenvalues are
+/// `(alphar + i * alphai) / beta`. Those for which `select`, given the three numbers, is true come first;
+/// selecting either of a complex pair selects both. Leaves `a` and `b` alone, where gonum
+/// overwrites them.
+pub fn dgges(
+    left: Vectors, right: Vectors, n: u64, a: [f64], lda: u64, b: [f64], ldb: u64,
+    mut alphar: [f64], mut alphai: [f64], mut beta: [f64], select: (f64, f64, f64) -> bool,
+) -> (Pencil, Ordered) requires dblas.fits_matrix(n, n, lda, a.len()) && dblas.fits_matrix(n, n, ldb, b.len())
+    && alphar.len() == n && alphai.len() == n && beta.len() == n {
+    let (sa, sb) = (dlange(.MaxAbs, n, n, a, lda), dlange(.MaxAbs, n, n, b, ldb))
+    let (ta, tb) = (safe_size(sa), safe_size(sb))
+    let (ga, gb) = (if ta == sa { 1.0 } else { ta / sa }, if tb == sb { 1.0 } else { tb / sb })
+    let r = reduce_pencil(left, right, n, a, lda, ga, b, ldb, gb)
+    let p = r.pencil
+    if !sa.is_finite() || !sb.is_finite() || !dhgeqz(r.lo, r.hi, mut p, mut alphar, mut alphai, mut beta) {
+        return (p, Ordered { selected: 0, outcome: .NotConverged })
+    }
+    let (ha, hb) = (if ta == sa { 1.0 } else { sa / ta }, if tb == sb { 1.0 } else { sb / tb })
+    let selected = [select(ha * alphar[i], ha * alphai[i], hb * beta[i]) for i in 0..n]
+    let (count, ok) = dtgsen(selected, mut p, mut alphar, mut alphai, mut beta)
+    if p.q.len() > 0 { dggbak(.Permute, n, r.lo, r.hi, r.left, n, mut p.q, n) }
+    if p.z.len() > 0 { dggbak(.Permute, n, r.lo, r.hi, r.right, n, mut p.z, n) }
+    if ha != 1.0 || hb != 1.0 {
+        dblas.dscal(n * n, ha, mut p.a, 1)
+        dblas.dscal(n * n, hb, mut p.b, 1)
+        dblas.dscal(n, ha, mut alphar, 1)
+        dblas.dscal(n, ha, mut alphai, 1)
+        dblas.dscal(n, hb, mut beta, 1)
+        split_underflowed(mut p, mut alphar, mut alphai, mut beta)
+    }
+    let outcome: SchurOutcome = if ok && leading_pencil(p, alphar, alphai, beta, select) { .Done } else { .NotOrdered }
+    (p, Ordered { selected: count, outcome })
+}
+
+/// Makes triangular the 2x2 blocks that lost an off-diagonal element of `A` to underflow.
+priv fn split_underflowed(mut p: Pencil, mut alphar: [f64], mut alphai: [f64], mut beta: [f64]) {
+    let n = p.n
+    for j in 1..n {
+        let d = (j - 1) * n + j - 1
+        let lower = p.a[d + n] != 0.0 && p.a[d + 1] == 0.0
+        if lower {
+            turn_pencil_rows(mut p, j - 1, j, j - 1, 0.0, 1.0)
+            turn_pencil_columns(mut p, j - 1, j, j + 1, 0.0, 1.0)
+            p.a[d + n] = 0.0
+        }
+        if !lower && !(alphai[j - 1] > 0.0 && p.a[d + n] == 0.0) { continue }
+        for k in j - 1..=j {
+            alphar[k] = p.a[k * n + k]
+            alphai[k] = 0.0
+            beta[k] = p.b[k * n + k]
+        }
+    }
+}
+
+/// Whether every selected eigenvalue comes before every other one.
+priv fn leading_pencil(p: Pencil, alphar: [f64], alphai: [f64], beta: [f64], select: (f64, f64, f64) -> bool) -> bool {
+    let (i, passed) = (0u64, false)
+    while i < p.n {
+        let size = block_at(i, p.n, p.a, p.n).1
+        let chosen = select(alphar[i], alphai[i], beta[i]) || (size == 2 && select(alphar[i + 1], alphai[i + 1], beta[i + 1]))
+        if chosen && passed { return false }
+        if !chosen { passed = true }
+        i += size
+    }
+    true
+}

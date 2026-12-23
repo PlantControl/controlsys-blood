@@ -1,0 +1,185 @@
+namespace dlapack
+
+test "dtrsen_condition and dtgsen_condition match gonum" {
+    let cases = separated_fixtures()
+    assert cases.len() >= 6
+    for c in cases {
+        let e = dtrsen_condition(c.m, c.n, c.t, c.n)
+        assert near(e.s, c.s, 1e-11)
+        assert near(e.sep, c.sep, 1e-10)
+        let none: Vec<f64> = []
+        let p = Pencil { n: c.n, a: c.pa.clone(), b: c.b.clone(), q: none.clone(), z: none }
+        let (pl, pr) = dtgsen_condition(c.m, p)
+        assert near(pl, c.pl, 1e-10)
+        assert near(pr, c.pr, 1e-10)
+    }
+    let t: [f64; 4] = [1.0, 2.0, 0.0, 3.0]
+    assert dtrsen_condition(0, 2, t, 2).s == 1.0
+    assert dtrsen_condition(2, 2, t, 2).sep == 5.0
+    // X = -1 solves 1 * X - X * 3 = 2.
+    assert near(dtrsen_condition(1, 2, t, 2).s, 0.5f64.sqrt(), 1e-15)
+    assert near(dtrsen_condition(1, 2, t, 2).sep, 2.0, 1e-15)
+}
+
+priv fn random_pencil(n: u64, seed: u64, mut wr: [f64], mut wi: [f64], mut beta: [f64]) -> Pencil {
+    let (p, r) = dgges(.Compute, .Compute, n, random(n * n, seed), n, random(n * n, seed + 50), n, mut wr, mut wi, mut beta, { (_a: f64, _b: f64, _c: f64) -> bool => false })
+    assert r.outcome == .Done
+    assert r.selected == 0
+    p
+}
+
+test "dtgsyl solves both equations for blocks of every shape" {
+    provide { blas.Ref } {
+        let shapes: [u64; 4] = [0; 4]
+        for (m, n) in [(1u64, 1u64), (2, 5), (6, 3), (9, 8)] {
+            for seed in 1..=4u64 {
+                let (w1, w2, w3) = (Vec.filled(m, 0.0f64), Vec.filled(m, 0.0f64), Vec.filled(m, 0.0f64))
+                let (x1, x2, x3) = (Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64))
+                let left = random_pencil(m, seed, mut w1, mut w2, mut w3)
+                let right = random_pencil(n, seed + 9, mut x1, mut x2, mut x3)
+                for i in 0..m { for j in 0..n { shapes[(if w2[i] != 0.0 { 2 } else { 0 }) + (if x2[j] != 0.0 { 1 } else { 0 })] += 1 } }
+                let ld = n + 1
+                let (c, f) = (random(m * ld, seed + 1), random(m * ld, seed + 2))
+                let (r, l) = (c.clone(), f.clone())
+                for i in 0..m { r[i * ld + n] = std.f64.NAN }
+                let (scale, ok) = dtgsyl(m, n, left.a, m, right.a, n, mut r, ld, left.b, m, right.b, n, mut l, ld)
+                assert ok
+                assert scale == 1.0
+                let size = 1.0 + dlange(.MaxAbs, m, n, r, ld) + dlange(.MaxAbs, m, n, l, ld)
+                blas.Blas.dgemm(.NoTrans, .NoTrans, m, n, m, 1.0, left.a, m, r, ld, -1.0, mut c, ld)?
+                blas.Blas.dgemm(.NoTrans, .NoTrans, m, n, n, -1.0, l, ld, right.a, n, 1.0, mut c, ld)?
+                blas.Blas.dgemm(.NoTrans, .NoTrans, m, n, m, 1.0, left.b, m, r, ld, -1.0, mut f, ld)?
+                blas.Blas.dgemm(.NoTrans, .NoTrans, m, n, n, -1.0, l, ld, right.b, n, 1.0, mut f, ld)?
+                assert dlange(.MaxAbs, m, n, c, ld) <= 100.0 * EPS * size * (m + n).to_f64()
+                assert dlange(.MaxAbs, m, n, f, ld) <= 100.0 * EPS * size * (m + n).to_f64()
+            }
+        }
+        for count in shapes { assert count > 0 }
+    }
+}
+
+test "dtgsyl scales instead of overflowing and reports shared eigenvalues" {
+    let (one, zero, big): ([f64; 1], [f64; 1], [f64; 1]) = ([1.0], [0.0], [1e300])
+    let (c, f): ([f64; 1], [f64; 1]) = ([1e300], [1e300])
+    let small: [f64; 1] = [1e-20]
+    // R - L * 1 = C and 1e-20 * R = F, so R is F * 1e20.
+    let (scale, ok) = dtgsyl(1, 1, one, 1, one, 1, mut c, 1, small, 1, zero, 1, mut f, 1)
+    assert c[0].is_finite() && f[0].is_finite()
+    assert !ok || scale < 1.0
+    let (r, l) = (big, big)
+    let (s, distinct) = dtgsyl(1, 1, one, 1, one, 1, mut r, 1, one, 1, one, 1, mut l, 1)
+    assert !distinct
+    assert s < 1.0
+    assert r[0].is_finite() && l[0].is_finite()
+}
+
+test "dtgexc moves blocks of every size up, keeping the pair and its spectrum" {
+    provide { blas.Ref } {
+        let n: u64 = 9
+        let kinds: [u64; 4] = [0; 4]
+        for seed in 1..=8u64 {
+            let (a, b) = (random(n * n, seed), random(n * n, seed + 50))
+            let (wr, wi, beta) = (Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64))
+            let start = random_pencil(n, seed, mut wr, mut wi, mut beta)
+            for from in 1..n {
+                for to in 0..from {
+                    let (here, size) = block_at(from, n, start.a, n)
+                    if block_at(to, n, start.a, n).0 != to || to >= here { continue }
+                    let p = start.clone()
+                    assert dtgexc(mut p, from, to)
+                    kinds[(size - 1) * 2 + block_at(here - 1, n, start.a, n).1 - 1] += 1
+                    let (vr, vi, vb) = (Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64))
+                    read_pencil(mut p, mut vr, mut vi, mut vb)
+                    assert is_generalized_schur(p)
+                    assert equivalence_error(a, b, p)? <= 100.0 * n.to_f64() * EPS * n.to_f64()
+                    assert near(vr[to] / vb[to], wr[here] / beta[here], 1e-9)
+                    assert near(vi[to] / vb[to], wi[here] / beta[here], 1e-9)
+                }
+            }
+        }
+        for count in kinds { assert count > 10 }
+    }
+}
+
+test "dtgex2 refuses swaps it cannot make accurately, changing nothing, and gets the others right" {
+    provide { blas.Ref } {
+        let (refused, made, split) = (0u64, 0u64, 0u64)
+        for power in 0..60u64 {
+            // Two complex pairs, `gap` apart, the second close to splitting into real eigenvalues.
+            let gap: f64 = 1.0
+            for _ in 0..power { gap *= 0.5 }
+            for (weight, bend) in [(1.0f64, 1.0f64), (1e4, 1e-3), (1.0, 1e-15), (30.0, 1e-16)] {
+                let a: Vec<f64> = [
+                    1.0, 0.7, 3.0 * weight, -2.0 * weight,
+                    -0.7 * bend, 1.0, weight, 4.0 * weight,
+                    0.0, 0.0, 1.0 + gap, 0.7,
+                    0.0, 0.0, -0.7 * bend, 1.0 + gap,
+                ]
+                let b: Vec<f64> = [2.0, 0.0, 1.0, 5.0, 0.0, 1.0, -3.0, 1.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+                let p = Pencil { n: 4, a: a.clone(), b: b.clone(), q: identity(4), z: identity(4) }
+                if !dtgex2(mut p, 0, 2, 2) {
+                    refused += 1
+                    assert p.a == a && p.b == b && p.q == identity(4) && p.z == identity(4)
+                    continue
+                }
+                made += 1
+                if p.a[4] == 0.0 || p.a[14] == 0.0 { split += 1 }
+                let (wr, wi, beta): ([f64; 4], [f64; 4], [f64; 4]) = ([0.0; 4], [0.0; 4], [0.0; 4])
+                read_pencil(mut p, mut wr, mut wi, mut beta)
+                assert is_generalized_schur(p)
+                assert equivalence_error(a, b, p)? <= 200.0 * EPS * dlange(.One, 4, 4, a, 4)
+            }
+        }
+        assert refused > 0
+        assert made > 100
+        assert split > 0
+    }
+}
+
+test "dgges puts selected eigenvalues first, infinite ones included, and never splits a pair" {
+    provide { blas.Ref } {
+        for n in [1u64, 2, 7, 20, 35] {
+            let (a, b) = (random(n * n, n + 3), random(n * n, n + 4))
+            if n > 2 { for j in 0..n { b[n + j] = b[j] } }
+            let (wr, wi, beta) = (Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64))
+            let (p, r) = dgges(.Compute, .Compute, n, a, n, b, n, mut wr, mut wi, mut beta, { (x: f64, _y: f64, d: f64) -> bool => x < 0.0 && d > 1e-12 })
+            assert r.outcome == .Done
+            for i in 0..n { assert (wr[i] < 0.0 && beta[i] > 1e-12) == (i < r.selected) }
+            assert is_generalized_schur(p)
+            assert equivalence_error(a, b, p)? <= 100.0 * n.to_f64() * EPS * n.to_f64()
+            let (q, none) = dgges(.Omit, .Omit, n, a, n, b, n, mut wr, mut wi, mut beta, { (_x: f64, _y: f64, d: f64) -> bool => d <= 1e-12 })
+            assert none.outcome == .Done
+            assert none.selected == (if n > 2 { 1 } else { 0 })
+            assert q.q.len() == 0 && q.z.len() == 0
+            if n > 2 { assert q.b[0].abs() <= 1e-12 }
+        }
+    }
+}
+
+test "dgges is safe near the ends of the range and refuses NaN" {
+    let n: u64 = 6
+    let (a, b) = (random(n * n, 3), random(n * n, 4))
+    let (wr, wi, beta) = (Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64))
+    let (vr, vi, vb) = (wr.clone(), wi.clone(), beta.clone())
+    let (_, r) = dgges(.Omit, .Omit, n, a, n, b, n, mut wr, mut wi, mut beta, { (x: f64, _y: f64, _d: f64) -> bool => x > 0.0 })
+    assert r.outcome == .Done
+    for (sa, sb) in [(1e-290f64, 1.0f64), (1e300, 1.0), (1.0, 1e-290), (1e200, 1e200)] {
+        let (c, d) = ([x * sa for x in a], [x * sb for x in b])
+        let (_, s) = dgges(.Omit, .Omit, n, c, n, d, n, mut vr, mut vi, mut vb, { (x: f64, _y: f64, _d: f64) -> bool => x > 0.0 })
+        assert s.outcome == .Done
+        assert s.selected == r.selected
+        for i in 0..n {
+            assert near((vr[i] / sa) / (vb[i] / sb), wr[i] / beta[i], 1e-10)
+            assert near((vi[i] / sa) / (vb[i] / sb), wi[i] / beta[i], 1e-10)
+        }
+    }
+    // Elements this small round away, which can split a pair but must leave a Schur form.
+    for seed in 1..=20u64 {
+        let tiny = [x * 1e-323 for x in random(n * n, seed)]
+        let (p, _) = dgges(.Omit, .Omit, n, tiny, n, b, n, mut vr, mut vi, mut vb, { (_x: f64, _y: f64, _d: f64) -> bool => false })
+        assert is_generalized_schur(p)
+        for i in 0..n { if i + 1 < n && p.a[(i + 1) * n + i] != 0.0 { assert p.a[i * n + i + 1] != 0.0 } }
+    }
+    b[7] = std.f64.NAN
+    assert dgges(.Omit, .Omit, n, a, n, b, n, mut vr, mut vi, mut vb, { (_x: f64, _y: f64, _d: f64) -> bool => false }).1.outcome == .NotConverged
+}

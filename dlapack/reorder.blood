@@ -165,7 +165,8 @@ priv fn read_eigenvalues(n: u64, t: [f64], ldt: u64, mut wr: [f64], mut wi: [f64
 
 /// Moves the selected eigenvalues to the top of a Schur form, keeping their order; selecting either
 /// of a complex pair selects both. Returns how many were selected, and false if a swap was refused,
-/// which leaves a valid Schur form only partly reordered. gonum's condition numbers are not computed.
+/// which leaves a valid Schur form only partly reordered. gonum's condition numbers come from
+/// `dtrsen_condition`.
 pub fn dtrsen(vectors: Vectors, selected: [bool], n: u64, mut t: [f64], ldt: u64, mut q: [f64], ldq: u64, mut wr: [f64], mut wi: [f64]) -> (u64, bool)
     requires selected.len() == n && wr.len() == n && wi.len() == n && dblas.fits_matrix(n, n, ldt, t.len())
         && (vectors is .Omit || dblas.fits_matrix(n, n, ldq, q.len())) {
@@ -182,4 +183,39 @@ pub fn dtrsen(vectors: Vectors, selected: [bool], n: u64, mut t: [f64], ldt: u64
     }
     read_eigenvalues(n, t, ldt, mut wr, mut wi)
     (count, ok)
+}
+
+/// How well the leading eigenvalues of a Schur form are separated from the rest. `s` is the
+/// reciprocal condition number of their average, and `sep` that of their invariant subspace.
+@derive(Copy)
+pub struct Separation { pub s: f64, pub sep: f64 }
+
+/// Finds how well the first `m` eigenvalues of a Schur form are separated from the others. `m` must
+/// not split a 2x2 block, so do not use this after `dtrsen` refused a swap, where gonum returns zeros.
+pub fn dtrsen_condition(m: u64, n: u64, t: [f64], ldt: u64) -> Separation
+    requires m <= n && dblas.fits_matrix(n, n, ldt, t.len()) && (m == 0 || m == n || t[m * ldt + m - 1] == 0.0) {
+    if m == 0 || m == n { return Separation { s: 1.0, sep: dlange(.One, n, n, t, ldt) } }
+    let k = n - m
+    let rest = m * ldt + m
+    let x = Vec.filled(m * k, 0.0f64)
+    dblas.dlacpy(m, k, t[m..t.len()], ldt, mut x, k)
+    let (scale, _) = dtrsyl(.NoTrans, .NoTrans, -1.0, m, k, t, ldt, t[rest..t.len()], ldt, mut x, k)
+    let s = projection(scale, dlange(.Frobenius, m, k, x, k))
+
+    let (v, signs, e) = (Vec.filled(m * k, 0.0f64), Vec.filled(m * k, 0.0f64), Estimate.new())
+    let last: f64 = 1.0
+    while true {
+        let request = dlacn2(mut v, mut signs, mut e)
+        if request == .Done { break }
+        for i in 0..m { for j in 0..k { x[i * k + j] = v[j * m + i] } }
+        let trans: blas.Transpose = if request == .Multiply { .NoTrans } else { .Trans }
+        last = dtrsyl(trans, trans, -1.0, m, k, t, ldt, t[rest..t.len()], ldt, mut x, k).0
+        for i in 0..m { for j in 0..k { v[j * m + i] = x[i * k + j] } }
+    }
+    Separation { s, sep: last / e.value }
+}
+
+/// `1 / sqrt(1 + (norm / scale)^2)`, without overflow.
+priv fn projection(scale: f64, norm: f64) -> f64 {
+    if norm == 0.0 { 1.0 } else { scale / ((scale * scale / norm + norm).sqrt() * norm.sqrt()) }
 }
