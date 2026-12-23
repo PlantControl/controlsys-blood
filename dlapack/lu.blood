@@ -1,0 +1,103 @@
+/// LU factorization with partial pivoting, and solves with the factors.
+namespace dlapack
+
+const LU_BLOCK: u64 = 64
+
+/// Smallest magnitude whose reciprocal does not overflow.
+pub const SAFE_MIN: f64 = 2.2250738585072014e-308
+
+/// The length of a rectangular matrix's diagonal, and so of its pivots.
+pub fn smaller(m: u64, n: u64) -> u64 { std.num.min(m, n) }
+
+@derive(Copy, Eq)
+pub enum SwapOrder { Forward, Backward }
+
+/// Swaps row `k` with row `ipiv[k]` across `n` columns for every `k` in `k1..k2`.
+pub fn dlaswp(n: u64, mut a: [f64], lda: u64, k1: u64, k2: u64, ipiv: [u64], order: SwapOrder)
+    requires k1 <= k2 && k2 <= ipiv.len() && dblas.fits_matrix(k2, n, lda, a.len()) {
+    for step in 0..k2 - k1 {
+        let k = if order == .Forward { k1 + step } else { k2 - 1 - step }
+        if ipiv[k] != k { dblas.dswap_in(n, mut a, k * lda, 1, ipiv[k] * lda, 1) }
+    }
+}
+
+/// Unblocked `P * A = L * U` in place. Returns false if a pivot is exactly zero; the factorization
+/// still completes. Differs from gonum v0.20.27 in dividing the whole column by a pivot below
+/// `SAFE_MIN`, where gonum divides only its first element, repeatedly.
+pub fn dgetf2(m: u64, n: u64, mut a: [f64], lda: u64, mut ipiv: [u64]) -> bool
+    requires dblas.fits_matrix(m, n, lda, a.len()) && ipiv.len() == smaller(m, n) {
+    let ok: bool = true
+    let len = a.len()
+    for j in 0..ipiv.len() {
+        let jp = j + dblas.idamax(m - j, a[j * lda + j..len], lda)
+        ipiv[j] = jp
+        if a[jp * lda + j] == 0.0 {
+            ok = false
+            continue
+        }
+        if jp != j { dblas.dswap_in(n, mut a, j * lda, 1, jp * lda, 1) }
+        let pivot = a[j * lda + j]
+        let inverse = 1.0 / pivot
+        for i in j + 1..m {
+            let l = if pivot.abs() >= SAFE_MIN { a[i * lda + j] * inverse } else { a[i * lda + j] / pivot }
+            a[i * lda + j] = l
+            if l != 0.0 && j + 1 < n { dblas.daxpy_in(n - j - 1, -l, mut a, j * lda + j + 1, 1, i * lda + j + 1, 1) }
+        }
+    }
+    ok
+}
+
+/// Blocked `P * A = L * U` in place, with zero-based pivots: row `i` was swapped with row
+/// `ipiv[i]`. Returns false if `U` has an exactly zero diagonal element.
+pub fn dgetrf(m: u64, n: u64, mut a: [f64], lda: u64, mut ipiv: [u64]) -> bool
+    requires dblas.fits_matrix(m, n, lda, a.len()) && ipiv.len() == smaller(m, n) {
+    let mn = ipiv.len()
+    if mn <= LU_BLOCK { return dgetf2(m, n, mut a, lda, mut ipiv) }
+    let ok: bool = true
+    let len = a.len()
+    let left = Vec.filled(m * LU_BLOCK, 0.0f64)
+    let top = Vec.filled(LU_BLOCK * n, 0.0f64)
+    let j: u64 = 0
+    while j < mn {
+        let jb = std.num.min(LU_BLOCK, mn - j)
+        let next = j + jb
+        if !dgetf2(m - j, jb, mut a[j * lda + j..len], lda, mut ipiv[j..next]) { ok = false }
+        for i in j..next { ipiv[i] += j }
+        dlaswp(j, mut a, lda, j, next, ipiv, .Forward)
+        if next < n {
+            let rest = n - next
+            swap_right(n, mut a, lda, j, next, ipiv)
+            dblas.dlacpy(jb, jb, a[j * lda + j..len], lda, mut left, jb)
+            dblas.dtrsm(.Left, .Lower, .NoTrans, .Unit, jb, rest, 1.0, left, jb, mut a[j * lda + next..len], lda)
+            if next < m {
+                dblas.dlacpy(m - next, jb, a[next * lda + j..len], lda, mut left, jb)
+                dblas.dlacpy(jb, rest, a[j * lda + next..len], lda, mut top, rest)
+                dblas.dgemm(.NoTrans, .NoTrans, m - next, rest, jb, -1.0, left, jb, top, rest, 1.0, mut a[next * lda + next..len], lda)
+            }
+        }
+        j = next
+    }
+    ok
+}
+
+/// Applies the swaps for rows `k1..k2` to the columns right of `k2`.
+fn swap_right(n: u64, mut a: [f64], lda: u64, k1: u64, k2: u64, ipiv: [u64]) {
+    let len = a.len()
+    dlaswp(n - k2, mut a[k2..len], lda, k1, k2, ipiv, .Forward)
+}
+
+/// Solves `op(A) * X = B` in place from the factors `dgetrf` left in `a`. A singular `U` gives
+/// infinities or NaN, as in gonum: check what `dgetrf` returned.
+pub fn dgetrs(trans: blas.Transpose, n: u64, nrhs: u64, a: [f64], lda: u64, ipiv: [u64], mut b: [f64], ldb: u64)
+    requires dblas.fits_matrix(n, n, lda, a.len()) && dblas.fits_matrix(n, nrhs, ldb, b.len()) && ipiv.len() == n {
+    if n == 0 || nrhs == 0 { return }
+    if trans is .NoTrans {
+        dlaswp(nrhs, mut b, ldb, 0, n, ipiv, .Forward)
+        dblas.dtrsm(.Left, .Lower, .NoTrans, .Unit, n, nrhs, 1.0, a, lda, mut b, ldb)
+        dblas.dtrsm(.Left, .Upper, .NoTrans, .NonUnit, n, nrhs, 1.0, a, lda, mut b, ldb)
+    } else {
+        dblas.dtrsm(.Left, .Upper, .Trans, .NonUnit, n, nrhs, 1.0, a, lda, mut b, ldb)
+        dblas.dtrsm(.Left, .Lower, .Trans, .Unit, n, nrhs, 1.0, a, lda, mut b, ldb)
+        dlaswp(nrhs, mut b, ldb, 0, n, ipiv, .Backward)
+    }
+}

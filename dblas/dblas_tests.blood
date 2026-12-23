@@ -1,0 +1,111 @@
+namespace dblas
+
+test "vector operations respect offsets and strides inside one buffer" {
+    let a: [f64; 9] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]
+    dswap_in(3, mut a, 0, 3, 2, 3)
+    assert a == [3.0, 2.0, 1.0, 6.0, 5.0, 4.0, 9.0, 8.0, 7.0]
+    daxpy_in(3, 2.0, mut a, 0, 1, 6, 1)
+    assert a == [3.0, 2.0, 1.0, 6.0, 5.0, 4.0, 15.0, 12.0, 9.0]
+    drot_in(2, mut a, 0, 1, 3, 1, 0.0, 1.0)
+    assert a == [6.0, 5.0, 1.0, -3.0, -2.0, 4.0, 15.0, 12.0, 9.0]
+    dscal(3, 10.0, mut a[1..9], 3)
+    assert a == [6.0, 50.0, 1.0, -3.0, -20.0, 4.0, 15.0, 120.0, 9.0]
+    assert dasum(3, a[1..9], 3) == 190.0
+    let y: [f64; 3] = [0.0; 3]
+    dcopy(2, a, 4, mut y, 2)
+    assert y == [6.0, 0.0, -20.0]
+}
+
+test "daxpy_in equals the scalar loop at every length around the SIMD width" {
+    for n in 0..=13u64 {
+        let a = whole(40, n + 1)
+        let want = a.clone()
+        for i in 0..n { want[20 + i] += -3.0 * want[1 + i] }
+        daxpy_in(n, -3.0, mut a, 1, 1, 20, 1)
+        assert all_same(a, want)
+    }
+}
+
+test "idamax takes the first maximum and matches gonum on NaN" {
+    assert idamax(4, [1.0, -5.0, 5.0, 2.0], 1) == 1
+    assert idamax(2, [1.0, 9.0, -3.0], 2) == 1
+    assert idamax(3, [1.0, std.f64.NAN, 2.0], 1) == 2
+    assert idamax(3, [std.f64.NAN, 1.0, 2.0], 1) == 0
+}
+
+test "dger adds the outer product and leaves padding alone" {
+    let a: [f64; 7] = [1.0, 1.0, 1.0, 99.0, 1.0, 1.0, 1.0]
+    dger(2, 3, 2.0, [1.0, 0.0, 3.0], 2, [1.0, 2.0, 3.0], 1, mut a, 4)
+    assert a == [3.0, 5.0, 7.0, 99.0, 7.0, 13.0, 19.0]
+    dger(1, 2, 1.0, [1.0], 1, [1.0, 0.0, 5.0], 2, mut a, 4)
+    assert a == [4.0, 10.0, 7.0, 99.0, 7.0, 13.0, 19.0]
+}
+
+/// A whole-number triangle with diagonal 1, 2 or 4, so solves are exact. `hidden` fills what the
+/// routine must not read.
+fn triangle(uplo: Uplo, diag: Diag, n: u64, lda: u64, hidden: f64) -> Vec<f64> {
+    let a = Vec.filled(n * lda, hidden)
+    for i in 0..n {
+        for j in 0..n {
+            if (uplo == .Upper && j > i) || (uplo == .Lower && j < i) { a[i * lda + j] = ((i * 5 + j * 3) % 7).to_f64() - 3.0 }
+        }
+        a[i * lda + i] = if diag == .NonUnit { [1.0f64, 2.0, 4.0][i % 3] } else { hidden }
+    }
+    a
+}
+
+/// The same triangle with its hidden part spelled out, for `blas.Ref` to multiply by.
+fn spelled(diag: Diag, n: u64, lda: u64, move a: Vec<f64>) -> Vec<f64> {
+    if diag == .Unit { for i in 0..n { a[i * lda + i] = 1.0 } }
+    a
+}
+
+test "dtrsm undoes multiplication for all 16 option sets without reading hidden entries" {
+    provide { blas.Ref } {
+        for side in [Side.Left, Side.Right] {
+            for uplo in [Uplo.Upper, Uplo.Lower] {
+                for trans in [blas.Transpose.NoTrans, blas.Transpose.Trans] {
+                    for diag in [Diag.NonUnit, Diag.Unit] {
+                        for m in [1u64, 2, 5, 9] {
+                            let n: u64 = 6
+                            let k = if side == .Left { m } else { n }
+                            let (lda, ldb) = (k + 2, n + 1)
+                            let full = spelled(diag, k, lda, triangle(uplo, diag, k, lda, 0.0))
+                            let x = whole(m * ldb, 4)
+                            let b = x.clone()
+                            if side == .Left {
+                                blas.Blas.dgemm(trans, .NoTrans, m, n, m, 0.5, full, lda, x, ldb, 0.0, mut b, ldb)?
+                            } else {
+                                blas.Blas.dgemm(.NoTrans, trans, m, n, n, 0.5, x, ldb, full, lda, 0.0, mut b, ldb)?
+                            }
+                            let a = triangle(uplo, diag, k, lda, std.f64.NAN)
+                            dtrsm(side, uplo, trans, diag, m, n, 2.0, a, lda, mut b, ldb)
+                            assert all_same(b, x)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "dtrsm with alpha zero clears b without reading a" {
+    let b: [f64; 5] = [std.f64.NAN, 1.0, 7.0, 2.0, 3.0]
+    dtrsm(.Left, .Upper, .NoTrans, .NonUnit, 2, 2, 0.0, [std.f64.NAN; 4], 2, mut b, 3)
+    assert b == [0.0, 0.0, 7.0, 0.0, 0.0]
+}
+
+test "dtrsv agrees with dtrsm on a strided vector" {
+    for uplo in [Uplo.Upper, Uplo.Lower] {
+        for trans in [blas.Transpose.NoTrans, blas.Transpose.Trans] {
+            for diag in [Diag.NonUnit, Diag.Unit] {
+                let a = triangle(uplo, diag, 7, 8, std.f64.NAN)
+                let x = whole(7 * 3, 5)
+                let want = x.clone()
+                dtrsm(.Left, uplo, trans, diag, 7, 1, 1.0, a, 8, mut want, 3)
+                dtrsv(uplo, trans, diag, 7, a, 8, mut x, 3)
+                assert all_same(x, want)
+            }
+        }
+    }
+}

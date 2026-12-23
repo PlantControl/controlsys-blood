@@ -1,0 +1,8 @@
+/// `dblas`: the double-precision BLAS routines LAPACK needs, in pure Blood.
+Package {
+    name: "dblas"
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [Dep { name: "blas", source: .Blood }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

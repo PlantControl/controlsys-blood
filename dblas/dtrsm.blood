@@ -1,0 +1,71 @@
+/// Triangular solves.
+namespace dblas
+
+/// Solves `op(a) * x = b` in place for one strided vector.
+pub fn dtrsv(uplo: Uplo, trans: blas.Transpose, diag: Diag, n: u64, a: [f64], lda: u64, mut x: [f64], incx: u64)
+    requires fits_matrix(n, n, lda, a.len()) && fits(n, 0, incx, x.len()) {
+    let t = view(trans, a, lda)
+    let forward = (uplo == .Lower) == (trans is .NoTrans)
+    for step in 0..n {
+        let i = if forward { step } else { n - 1 - step }
+        let (lo, hi) = if forward { (0u64, i) } else { (i + 1, n) }
+        let sum: f64 = 0.0
+        for k in lo..hi { sum += t.data[i * t.row + k * t.col] * x[k * incx] }
+        x[i * incx] -= sum
+        if diag == .NonUnit { x[i * incx] /= t.data[i * (lda + 1)] }
+    }
+}
+
+/// Solves `op(a) * x = alpha * b` (`Left`) or `x * op(a) = alpha * b` (`Right`), overwriting the
+/// `m x n` matrix `b` with `x`. The other triangle of `a` is not read, nor its diagonal for `Unit`.
+pub fn dtrsm(
+    side: Side, uplo: Uplo, trans: blas.Transpose, diag: Diag, m: u64, n: u64,
+    alpha: f64, a: [f64], lda: u64, mut b: [f64], ldb: u64,
+) requires fits_matrix(m, n, ldb, b.len())
+    && fits_matrix(if side == .Left { m } else { n }, if side == .Left { m } else { n }, lda, a.len()) {
+    if m == 0 || n == 0 { return }
+    scale_rows(m, n, alpha, mut b, ldb)
+    if alpha == 0.0 { return }
+    let t = view(trans, a, lda)
+    let lower = (uplo == .Lower) == (trans is .NoTrans)
+    if side == .Left {
+        solve_left(t, lower, diag, m, n, mut b, ldb)
+    } else {
+        for i in 0..m { solve_row(t, lower, diag, mut b[i * ldb..i * ldb + n]) }
+    }
+}
+
+fn solve_left(t: View, lower: bool, diag: Diag, m: u64, n: u64, mut b: [f64], ldb: u64) {
+    for step in 0..m {
+        let i = if lower { step } else { m - 1 - step }
+        let (lo, hi) = if lower { (0u64, i) } else { (i + 1, m) }
+        for k in lo..hi {
+            let v = t.data[i * t.row + k * t.col]
+            if v != 0.0 { daxpy_in(n, -v, mut b, k * ldb, 1, i * ldb, 1) }
+        }
+        if diag == .NonUnit {
+            let d = t.data[i * (t.row + t.col)]
+            for j in 0..n { b[i * ldb + j] /= d }
+        }
+    }
+}
+
+/// Solves `x * op(a) = x` for one row, using whichever of `a`'s rows are contiguous.
+fn solve_row(t: View, lower: bool, diag: Diag, mut x: [f64]) {
+    let n = x.len()
+    for step in 0..n {
+        let k = if lower { n - 1 - step } else { step }
+        let (lo, hi) = if lower { (0u64, k) } else { (k + 1, n) }
+        if t.col == 1 {
+            if x[k] == 0.0 { continue }
+            if diag == .NonUnit { x[k] /= t.data[k * (t.row + 1)] }
+            axpy(-x[k], t.data[k * t.row + lo..k * t.row + hi], mut x[lo..hi])
+        } else {
+            let (from, to) = if lower { (k + 1, n) } else { (0u64, k) }
+            let sum: f64 = 0.0
+            for j in from..to { sum += x[j] * t.data[k * t.col + j] }
+            x[k] -= sum
+            if diag == .NonUnit { x[k] /= t.data[k * (t.col + 1)] }
+        }
+    }
+}

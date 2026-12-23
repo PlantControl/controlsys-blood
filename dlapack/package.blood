@@ -1,0 +1,9 @@
+/// `dlapack`: double-precision LAPACK routines ported from gonum, in pure Blood.
+Package {
+    name: "dlapack"
+    caps: []
+    deps: [
+        Dep { name: "blas", source: .Blood },
+        Dep { name: "dblas" },
+    ]
+}

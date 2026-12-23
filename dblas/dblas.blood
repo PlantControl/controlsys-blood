@@ -1,0 +1,137 @@
+/// Options shared by the triangular and symmetric routines, and the vector operations under them.
+///
+/// The `_in` routines work on two vectors inside one buffer, given by offset and stride, because
+/// Blood cannot hand out two writable views of one matrix.
+namespace dblas
+
+@derive(Copy, Eq, Show)
+pub enum Side { Left, Right }
+
+@derive(Copy, Eq, Show)
+pub enum Uplo { Upper, Lower }
+
+@derive(Copy, Eq, Show)
+pub enum Diag { NonUnit, Unit }
+
+/// Whether a buffer of `len` holds `n` elements from offset `at` with stride `inc`.
+pub fn fits(n: u64, at: u64, inc: u64, len: u64) -> bool {
+    inc > 0 && (n == 0 || at + (n - 1) * inc < len)
+}
+
+/// Whether a buffer of `len` holds an `m x n` matrix with leading dimension `ld`.
+pub fn fits_matrix(m: u64, n: u64, ld: u64, len: u64) -> bool {
+    ld >= std.num.max(1, n) && (m == 0 || n == 0 || (m - 1) * ld + n <= len)
+}
+
+/// `y += alpha * x` over whole slices.
+@inline @overflow(wrap)
+pub fn axpy(alpha: f64, x: [f64], mut y: [f64]) requires x.len() == y.len() {
+    let n = y.len()
+    let al = std.simd.f64x4.splat(alpha)
+    let i: u64 = 0
+    while i + 4 <= n {
+        let v = std.simd.f64x4.fma(al, std.simd.f64x4.load_slice(x, i), std.simd.f64x4.load_slice(y, i))
+        std.simd.f64x4.store_slice(v, mut y, i)
+        i += 4
+    }
+    while i < n {
+        y[i] = alpha.fma(x[i], y[i])
+        i += 1
+    }
+}
+
+/// `y += alpha * x` for two vectors in one buffer. The vectors must not overlap.
+@overflow(wrap)
+pub fn daxpy_in(n: u64, alpha: f64, mut a: [f64], x0: u64, incx: u64, y0: u64, incy: u64)
+    requires fits(n, x0, incx, a.len()) && fits(n, y0, incy, a.len()) {
+    let i: u64 = 0
+    if incx == 1 && incy == 1 {
+        let al = std.simd.f64x4.splat(alpha)
+        while i + 4 <= n {
+            let v = std.simd.f64x4.fma(al, std.simd.f64x4.load_slice(a, x0 + i), std.simd.f64x4.load_slice(a, y0 + i))
+            std.simd.f64x4.store_slice(v, mut a, y0 + i)
+            i += 4
+        }
+    }
+    while i < n {
+        a[y0 + i * incy] = alpha.fma(a[x0 + i * incx], a[y0 + i * incy])
+        i += 1
+    }
+}
+
+/// Exchanges two vectors in one buffer.
+pub fn dswap_in(n: u64, mut a: [f64], x0: u64, incx: u64, y0: u64, incy: u64)
+    requires fits(n, x0, incx, a.len()) && fits(n, y0, incy, a.len()) {
+    for i in 0..n {
+        let t = a[x0 + i * incx]
+        a[x0 + i * incx] = a[y0 + i * incy]
+        a[y0 + i * incy] = t
+    }
+}
+
+/// Applies the plane rotation `(x, y) := (c * x + s * y, c * y - s * x)` to two vectors in one buffer.
+pub fn drot_in(n: u64, mut a: [f64], x0: u64, incx: u64, y0: u64, incy: u64, c: f64, s: f64)
+    requires fits(n, x0, incx, a.len()) && fits(n, y0, incy, a.len()) {
+    for i in 0..n {
+        let x = a[x0 + i * incx]
+        let y = a[y0 + i * incy]
+        a[x0 + i * incx] = c * x + s * y
+        a[y0 + i * incy] = c * y - s * x
+    }
+}
+
+/// `x := alpha * x`.
+pub fn dscal(n: u64, alpha: f64, mut x: [f64], incx: u64) requires fits(n, 0, incx, x.len()) {
+    for i in 0..n { x[i * incx] *= alpha }
+}
+
+/// `y := x`.
+pub fn dcopy(n: u64, x: [f64], incx: u64, mut y: [f64], incy: u64)
+    requires fits(n, 0, incx, x.len()) && fits(n, 0, incy, y.len()) {
+    for i in 0..n { y[i * incy] = x[i * incx] }
+}
+
+/// Copies an `m x n` matrix.
+pub fn dlacpy(m: u64, n: u64, a: [f64], lda: u64, mut b: [f64], ldb: u64)
+    requires fits_matrix(m, n, lda, a.len()) && fits_matrix(m, n, ldb, b.len()) {
+    for i in 0..m {
+        for j in 0..n { b[i * ldb + j] = a[i * lda + j] }
+    }
+}
+
+/// Sum of absolute values.
+pub fn dasum(n: u64, x: [f64], incx: u64) -> f64 requires fits(n, 0, incx, x.len()) {
+    let sum: f64 = 0.0
+    for i in 0..n { sum += x[i * incx].abs() }
+    sum
+}
+
+/// Index of the first element of largest magnitude. As in gonum, a NaN is passed over unless it
+/// comes first, and then it is the answer.
+pub fn idamax(n: u64, x: [f64], incx: u64) -> u64 requires n > 0 && fits(n, 0, incx, x.len()) {
+    let at: u64 = 0
+    let best = x[0].abs()
+    for i in 1..n {
+        let v = x[i * incx].abs()
+        if v > best {
+            best = v
+            at = i
+        }
+    }
+    at
+}
+
+/// `a += alpha * x * y^T` for an `m x n` matrix.
+pub fn dger(m: u64, n: u64, alpha: f64, x: [f64], incx: u64, y: [f64], incy: u64, mut a: [f64], lda: u64)
+    requires fits(m, 0, incx, x.len()) && fits(n, 0, incy, y.len()) && fits_matrix(m, n, lda, a.len()) {
+    if n == 0 || alpha == 0.0 { return }
+    for i in 0..m {
+        let t = alpha * x[i * incx]
+        if t == 0.0 { continue }
+        if incy == 1 {
+            axpy(t, y[0..n], mut a[i * lda..i * lda + n])
+        } else {
+            for j in 0..n { a[i * lda + j] += t * y[j * incy] }
+        }
+    }
+}

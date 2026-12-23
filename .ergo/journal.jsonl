@@ -1,0 +1,43 @@
+{"version":1,"task_id":"6AEYGZ","kind":"created","at":"2026-12-23T07:00:45.748298Z"}
+{"version":1,"task_id":"WNDQ74","kind":"created","at":"2026-12-23T07:00:45.764631Z"}
+{"version":1,"task_id":"K4XJ5P","kind":"created","at":"2026-12-23T07:00:45.779062Z"}
+{"version":1,"task_id":"VC57ZK","kind":"created","at":"2026-12-23T07:00:45.791947Z"}
+{"version":1,"task_id":"QS5KO5","kind":"created","at":"2026-12-23T07:00:45.80603Z"}
+{"version":1,"task_id":"6JJ2TF","kind":"created","at":"2026-12-23T07:00:45.819377Z"}
+{"version":1,"task_id":"RZ45U2","kind":"created","at":"2026-12-23T07:00:45.833435Z"}
+{"version":1,"task_id":"E2LFP5","kind":"created","at":"2026-12-23T07:00:45.846448Z"}
+{"version":1,"task_id":"EUJLZX","kind":"created","at":"2026-12-23T07:00:45.859503Z"}
+{"version":1,"task_id":"DP6HPA","kind":"open","at":"2026-12-23T07:00:55.595292Z"}
+{"version":1,"task_id":"RKLQLZ","kind":"open","at":"2026-12-23T07:00:55.610197Z"}
+{"version":1,"task_id":"KJL5HP","kind":"open","at":"2026-12-23T07:00:55.624664Z"}
+{"version":1,"task_id":"2TIAZ7","kind":"open","at":"2026-12-23T07:00:55.638477Z"}
+{"version":1,"task_id":"FYEK4M","kind":"open","at":"2026-12-23T07:00:55.653049Z"}
+{"version":1,"task_id":"SD3C2M","kind":"open","at":"2026-12-23T07:00:55.667368Z"}
+{"version":1,"task_id":"CTVT65","kind":"open","at":"2026-12-23T07:00:55.681491Z"}
+{"version":1,"task_id":"4OL2BH","kind":"open","at":"2026-12-23T07:00:55.696441Z"}
+{"version":1,"task_id":"CD4IGA","kind":"open","at":"2026-12-23T07:00:55.711177Z"}
+{"version":1,"task_id":"SPSYFX","kind":"open","at":"2026-12-23T07:00:55.724953Z"}
+{"version":1,"task_id":"5OVCM7","kind":"open","at":"2026-12-23T07:00:55.739417Z"}
+{"version":1,"task_id":"4BMYBX","kind":"open","at":"2026-12-23T07:00:55.754008Z"}
+{"version":1,"task_id":"AF4LEE","kind":"open","at":"2026-12-23T07:00:55.767951Z"}
+{"version":1,"task_id":"EWCT6Q","kind":"open","at":"2026-12-23T07:00:55.796255Z"}
+{"version":1,"task_id":"I4KQVT","kind":"open","at":"2026-12-23T07:00:55.811143Z"}
+{"version":1,"task_id":"NZS5QA","kind":"open","at":"2026-12-23T07:00:55.825704Z"}
+{"version":1,"task_id":"FMX64A","kind":"open","at":"2026-12-23T07:00:55.843361Z"}
+{"version":1,"task_id":"7XXWAD","kind":"open","at":"2026-12-23T07:00:55.857405Z"}
+{"version":1,"task_id":"KUZUQT","kind":"open","at":"2026-12-23T07:00:55.872152Z"}
+{"version":1,"task_id":"MO5HWK","kind":"open","at":"2026-12-23T07:00:55.886046Z"}
+{"version":1,"task_id":"EQ5JDQ","kind":"open","at":"2026-12-23T07:00:55.900098Z"}
+{"version":1,"task_id":"4AMLSD","kind":"open","at":"2026-12-23T07:00:55.913081Z"}
+{"version":1,"task_id":"ZFDMNW","kind":"open","at":"2026-12-23T07:00:55.927566Z"}
+{"version":1,"task_id":"J4X2H7","kind":"open","at":"2026-12-23T07:00:55.942846Z"}
+{"version":1,"task_id":"A5T2UJ","kind":"open","at":"2026-12-23T07:00:55.957402Z"}
+{"version":1,"task_id":"LIWVRK","kind":"open","at":"2026-12-23T07:00:55.971311Z"}
+{"version":1,"task_id":"F6P5LN","kind":"open","at":"2026-12-23T07:00:56.008017Z"}
+{"version":1,"task_id":"YDNBOS","kind":"open","at":"2026-12-23T07:00:56.052129Z"}
+{"version":1,"task_id":"3KRWUA","kind":"done","at":"2026-12-23T07:05:52.748929Z","agent":"claude-opus-5-6@macbook","text":"Workspace dblas + dlapack, porting rules, README, licence and gonum notice. check, lint, test pass."}
+{"version":1,"task_id":"7Z2IYP","kind":"done","at":"2026-12-23T07:05:52.781041Z","agent":"claude-opus-5-6@macbook","text":"dgemm/dgemm_par with a SIMD path for small sizes. n=4: 38-45 ns vs 52 ns blas.Ref; n=8: 138 vs 315 ns. Bit-exact on whole numbers."}
+{"version":1,"task_id":"LV44A7","kind":"done","at":"2026-12-23T07:05:52.811022Z","agent":"claude-opus-5-6@macbook","text":"Offset-based level 1 routines and dger, with stride, padding and NaN tests."}
+{"version":1,"task_id":"TH4AZP","kind":"done","at":"2026-12-23T07:05:52.837711Z","agent":"claude-opus-5-6@macbook","text":"dtrsm/dtrsv: all 16 option sets exact with NaN in unread entries."}
+{"version":1,"task_id":"HXPERD","kind":"done","at":"2026-12-23T07:05:52.86408Z","agent":"claude-opus-5-6@macbook","text":"oracle/ writes LU fixtures from gonum v0.20.27; regenerating gives identical bytes."}
+{"version":1,"task_id":"HZYWRP","kind":"done","at":"2026-12-23T07:05:52.890878Z","agent":"claude-opus-5-6@macbook","text":"dlaswp, dgetf2, dgetrf, dgetrs match gonum; residuals within bound across the block size; 6 planted bugs caught. gonum v0.20.27 Dgetf2 returns Inf/NaN for pivots below 2.2e-308 (loop ignores its index); fixed in the port."}

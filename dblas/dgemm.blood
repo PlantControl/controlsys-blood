@@ -1,0 +1,261 @@
+/// Pure-Blood `dgemm`: packed panels, a 6x8 SIMD kernel and optional threads. No FFI, no `Unsafe`.
+///
+/// Like `blas.Blas.dgemm`, except that wrong dimensions trap: row-major, `beta == 0.0` overwrites, and `alpha == 0.0`
+/// reads neither input. Sums are fused and reordered, so results match `blas.Ref` to rounding.
+namespace dblas
+
+const MR: u64 = 6
+const NR: u64 = 8
+const KC: u64 = 512
+const MC: u64 = 12
+const NC: u64 = 2048
+const PAR_MIN_WORK: u64 = 1000000
+const PACK_MIN_WORK: u64 = 1000
+
+@derive(Copy)
+struct View { data: [f64], row: u64, col: u64 }
+
+@derive(Copy)
+struct Block { jc: u64, nc: u64, pc: u64, kc: u64 }
+
+fn view(trans: blas.Transpose, data: [f64], ld: u64) -> View {
+    match trans {
+        .NoTrans => View { data, row: ld, col: 1 },
+        .Trans => View { data, row: 1, col: ld },
+    }
+}
+
+fn round_up(x: u64, step: u64) -> u64 { (x + step - 1) / step * step }
+
+@overflow(wrap)
+fn pack_a(a: View, i0: u64, mb: u64, bl: Block, mut dst: [f64]) {
+    for i in 0..mb {
+        let panel = i / MR * MR * bl.kc
+        let r = i % MR
+        let from = (i0 + i) * a.row + bl.pc * a.col
+        for p in 0..bl.kc { dst[panel + p * MR + r] = a.data[from + p * a.col] }
+    }
+}
+
+@overflow(wrap)
+fn pack_b_sliver(b: View, j0: u64, nb: u64, bl: Block, mut dst: [f64]) {
+    if b.col == 1 && nb == NR {
+        for p in 0..bl.kc {
+            let from = (bl.pc + p) * b.row + j0
+            std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(b.data, from), mut dst, p * NR)
+            std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(b.data, from + 4), mut dst, p * NR + 4)
+        }
+        return
+    }
+    for j in 0..nb {
+        let from = bl.pc * b.row + (j0 + j) * b.col
+        for p in 0..bl.kc { dst[p * NR + j] = b.data[from + p * b.row] }
+    }
+}
+
+/// `c[r * ldc + j] += alpha * sum_p ap[p * MR + r] * bp[p * NR + j]` for a full `MR x NR` tile.
+@inline(never) @overflow(wrap)
+fn kernel(kc: u64, alpha: f64, ap: [f64], bp: [f64], mut c: [f64], ldc: u64) {
+    let zero = std.simd.f64x4.splat(0.0)
+    let s00 = zero
+    let s01 = zero
+    let s10 = zero
+    let s11 = zero
+    let s20 = zero
+    let s21 = zero
+    let s30 = zero
+    let s31 = zero
+    let s40 = zero
+    let s41 = zero
+    let s50 = zero
+    let s51 = zero
+    for p in 0..kc {
+        // One slice per panel leaves a single bounds check each instead of one per load.
+        let br = bp[p * NR..p * NR + NR]
+        let ar = ap[p * MR..p * MR + MR]
+        let b0 = std.simd.f64x4.load_slice(br, 0)
+        let b1 = std.simd.f64x4.load_slice(br, 4)
+        let a0 = std.simd.f64x4.splat(ar[0])
+        s00 = std.simd.f64x4.fma(a0, b0, s00)
+        s01 = std.simd.f64x4.fma(a0, b1, s01)
+        let a1 = std.simd.f64x4.splat(ar[1])
+        s10 = std.simd.f64x4.fma(a1, b0, s10)
+        s11 = std.simd.f64x4.fma(a1, b1, s11)
+        let a2 = std.simd.f64x4.splat(ar[2])
+        s20 = std.simd.f64x4.fma(a2, b0, s20)
+        s21 = std.simd.f64x4.fma(a2, b1, s21)
+        let a3 = std.simd.f64x4.splat(ar[3])
+        s30 = std.simd.f64x4.fma(a3, b0, s30)
+        s31 = std.simd.f64x4.fma(a3, b1, s31)
+        let a4 = std.simd.f64x4.splat(ar[4])
+        s40 = std.simd.f64x4.fma(a4, b0, s40)
+        s41 = std.simd.f64x4.fma(a4, b1, s41)
+        let a5 = std.simd.f64x4.splat(ar[5])
+        s50 = std.simd.f64x4.fma(a5, b0, s50)
+        s51 = std.simd.f64x4.fma(a5, b1, s51)
+    }
+    let al = std.simd.f64x4.splat(alpha)
+    add_row(al, s00, s01, mut c, 0 * ldc)
+    add_row(al, s10, s11, mut c, 1 * ldc)
+    add_row(al, s20, s21, mut c, 2 * ldc)
+    add_row(al, s30, s31, mut c, 3 * ldc)
+    add_row(al, s40, s41, mut c, 4 * ldc)
+    add_row(al, s50, s51, mut c, 5 * ldc)
+}
+
+@inline(always) @overflow(wrap)
+fn add_row(al: simd<f64, 4>, lo: simd<f64, 4>, hi: simd<f64, 4>, mut c: [f64], at: u64) {
+    std.simd.f64x4.store_slice(std.simd.f64x4.fma(al, lo, std.simd.f64x4.load_slice(c, at)), mut c, at)
+    std.simd.f64x4.store_slice(std.simd.f64x4.fma(al, hi, std.simd.f64x4.load_slice(c, at + 4)), mut c, at + 4)
+}
+
+/// Adds one packed block's product into `c`, whose first row is row `i0` of the full matrix.
+@overflow(wrap)
+fn update_rows(a: View, i0: u64, mb: u64, bl: Block, alpha: f64, pb: [f64], mut c: [f64], ldc: u64) {
+    let pa = Vec.filled(round_up(mb, MR) * bl.kc, 0.0f64)
+    pack_a(a, i0, mb, bl, mut pa)
+    let j: u64 = 0
+    while j < bl.nc {
+        let nb = std.num.min(NR, bl.nc - j)
+        let bp = pb[j * bl.kc..(j + NR) * bl.kc]
+        let i: u64 = 0
+        while i < mb {
+            let rows = std.num.min(MR, mb - i)
+            let ap = pa[i * bl.kc..(i + MR) * bl.kc]
+            let at = i * ldc + bl.jc + j
+            if rows == MR && nb == NR {
+                kernel(bl.kc, alpha, ap, bp, mut c[at..at + (MR - 1) * ldc + NR], ldc)
+            } else {
+                let tile: [f64; 48] = [0.0; 48]
+                kernel(bl.kc, alpha, ap, bp, mut tile, NR)
+                for r in 0..rows {
+                    for q in 0..nb { c[at + r * ldc + q] += tile[r * NR + q] }
+                }
+            }
+            i += MR
+        }
+        j += NR
+    }
+}
+
+fn scale_rows(rows: u64, n: u64, beta: f64, mut c: [f64], ldc: u64) {
+    if beta == 1.0 { return }
+    for i in 0..rows { scale_row(beta, mut c[i * ldc..i * ldc + n]) }
+}
+
+fn scale_row(beta: f64, mut row: [f64]) {
+    if beta == 0.0 {
+        for x in mut row { x = 0.0 }
+    } else {
+        for x in mut row { x = beta * x }
+    }
+}
+
+/// Whether every matrix of a product fits its buffer.
+fn gemm_fits(
+    trans_a: blas.Transpose, trans_b: blas.Transpose, m: u64, n: u64, k: u64,
+    a_len: u64, lda: u64, b_len: u64, ldb: u64, c_len: u64, ldc: u64,
+) -> bool {
+    let a = if trans_a is .NoTrans { fits_matrix(m, k, lda, a_len) } else { fits_matrix(k, m, lda, a_len) }
+    let b = if trans_b is .NoTrans { fits_matrix(k, n, ldb, b_len) } else { fits_matrix(n, k, ldb, b_len) }
+    a && b && fits_matrix(m, n, ldc, c_len)
+}
+
+/// Unpacked `c += alpha * op(a) * op(b)`, for products too small to repay packing.
+@overflow(wrap)
+fn small(a: View, b: View, m: u64, n: u64, k: u64, alpha: f64, mut c: [f64], ldc: u64) {
+    let al = std.simd.f64x4.splat(alpha)
+    for i in 0..m {
+        let j: u64 = 0
+        while b.col == 1 && j + 4 <= n {
+            let sum = std.simd.f64x4.splat(0.0)
+            for p in 0..k {
+                let v = std.simd.f64x4.splat(a.data[i * a.row + p * a.col])
+                sum = std.simd.f64x4.fma(v, std.simd.f64x4.load_slice(b.data, p * b.row + j), sum)
+            }
+            let at = i * ldc + j
+            std.simd.f64x4.store_slice(std.simd.f64x4.fma(al, sum, std.simd.f64x4.load_slice(c, at)), mut c, at)
+            j += 4
+        }
+        while j < n {
+            let sum: f64 = 0.0
+            for p in 0..k { sum += a.data[i * a.row + p * a.col] * b.data[p * b.row + j * b.col] }
+            c[i * ldc + j] += alpha * sum
+            j += 1
+        }
+    }
+}
+
+/// Single-threaded `c := alpha * op(a) * op(b) + beta * c`.
+pub fn dgemm(
+    trans_a: blas.Transpose, trans_b: blas.Transpose, m: u64, n: u64, k: u64,
+    alpha: f64, a: [f64], lda: u64, b: [f64], ldb: u64,
+    beta: f64, mut c: [f64], ldc: u64,
+) requires gemm_fits(trans_a, trans_b, m, n, k, a.len(), lda, b.len(), ldb, c.len(), ldc) {
+    if m == 0 || n == 0 { return }
+    scale_rows(m, n, beta, mut c, ldc)
+    if alpha == 0.0 || k == 0 { return }
+    let va = view(trans_a, a, lda)
+    let vb = view(trans_b, b, ldb)
+    if m.to_f64() * n.to_f64() * k.to_f64() < PACK_MIN_WORK.to_f64() {
+        small(va, vb, m, n, k, alpha, mut c, ldc)
+        return
+    }
+    let pb = Vec.filled(round_up(std.num.min(n, NC), NR) * std.num.min(k, KC), 0.0f64)
+    let used = c.len()
+    let jc: u64 = 0
+    while jc < n {
+        let nc = std.num.min(NC, n - jc)
+        let pc: u64 = 0
+        while pc < k {
+            let bl = Block { jc, nc, pc, kc: std.num.min(KC, k - pc) }
+            let sliver = NR * bl.kc
+            for s in 0..(nc + NR - 1) / NR {
+                let j = s * NR
+                pack_b_sliver(vb, jc + j, std.num.min(NR, nc - j), bl, mut pb[s * sliver..(s + 1) * sliver])
+            }
+            let i: u64 = 0
+            while i < m {
+                update_rows(va, i, std.num.min(MC, m - i), bl, alpha, pb, mut c[i * ldc..used], ldc)
+                i += MC
+            }
+            pc += KC
+        }
+        jc += NC
+    }
+}
+
+/// `dgemm` across the workers of `std.tasks.Tasks`; small products stay on the calling thread.
+pub fn dgemm_par(
+    trans_a: blas.Transpose, trans_b: blas.Transpose, m: u64, n: u64, k: u64,
+    alpha: f64, a: [f64], lda: u64, b: [f64], ldb: u64,
+    beta: f64, mut c: [f64], ldc: u64,
+) needs { std.tasks.Tasks } requires gemm_fits(trans_a, trans_b, m, n, k, a.len(), lda, b.len(), ldb, c.len(), ldc) {
+    if alpha == 0.0 || m.to_f64() * n.to_f64() * k.to_f64() < PAR_MIN_WORK.to_f64() {
+        dgemm(trans_a, trans_b, m, n, k, alpha, a, lda, b, ldb, beta, mut c, ldc)
+        return
+    }
+    let used = (m - 1) * ldc + n
+    let va = view(trans_a, a, lda)
+    let vb = view(trans_b, b, ldb)
+    let pb = Vec.filled(round_up(std.num.min(n, NC), NR) * std.num.min(k, KC), 0.0f64)
+    let jc: u64 = 0
+    while jc < n {
+        let nc = std.num.min(NC, n - jc)
+        let pc: u64 = 0
+        while pc < k {
+            let bl = Block { jc, nc, pc, kc: std.num.min(KC, k - pc) }
+            let packed = round_up(nc, NR) * bl.kc
+            std.tasks.par_for_chunks_mut(mut pb[0..packed], NR * bl.kc) { s, mut sliver =>
+                pack_b_sliver(vb, bl.jc + s * NR, std.num.min(NR, bl.nc - s * NR), bl, mut sliver)
+            }
+            std.tasks.par_for_chunks_mut(mut c[0..used], MC * ldc) { t, mut rows =>
+                let mb = std.num.min(MC, m - t * MC)
+                if bl.jc == 0 && bl.pc == 0 { scale_rows(mb, n, beta, mut rows, ldc) }
+                update_rows(va, t * MC, mb, bl, alpha, pb, mut rows, ldc)
+            }
+            pc += KC
+        }
+        jc += NC
+    }
+}

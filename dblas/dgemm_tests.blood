@@ -1,0 +1,121 @@
+namespace dblas
+
+/// Whole numbers in `-50..=50`, so every product and sum below is exact in `f64` and results must
+/// match bit for bit, whatever the summation order.
+fn whole(len: u64, seed: u64) -> Vec<f64> {
+    let v = Vec.with_capacity<f64>(len)
+    let x = (seed * 2654435761 + 12345) % 2147483648
+    for _ in 0..len {
+        x = (x * 1103515245 + 12345) % 2147483648
+        v.push(((x >> 12) % 101).to_f64() - 50.0)
+    }
+    v
+}
+
+fn all_same(xs: [f64], ys: [f64]) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] != ys[i] && !(xs[i].is_nan() && ys[i].is_nan()) { return false }
+    }
+    xs.len() == ys.len()
+}
+
+/// Serial and threaded results equal `blas.Ref` exactly, over all of `c` including its padding.
+fn exact(ta: blas.Transpose, tb: blas.Transpose, m: u64, n: u64, k: u64, pad: u64, alpha: f64, beta: f64) -> bool needs { blas.Blas, std.tasks.Tasks } fails { blas.Error } {
+    let (ar, ac) = if ta is .NoTrans { (m, k) } else { (k, m) }
+    let (br, bc) = if tb is .NoTrans { (k, n) } else { (n, k) }
+    let (lda, ldb, ldc) = (ac + pad, bc + pad, n + pad)
+    let a = whole(ar * lda, 1)
+    let b = whole(br * ldb, 2)
+    let want = whole((m - 1) * ldc + n, 3)
+    let serial = want.clone()
+    let par = want.clone()
+    blas.Blas.dgemm(ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, mut want, ldc)?
+    dgemm(ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, mut serial, ldc)
+    dgemm_par(ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, mut par, ldc)
+    all_same(want, serial) && all_same(want, par)
+}
+
+fn exact_all_transposes(m: u64, n: u64, k: u64, pad: u64, alpha: f64, beta: f64) -> bool needs { blas.Blas, std.tasks.Tasks } fails { blas.Error } {
+    exact(.NoTrans, .NoTrans, m, n, k, pad, alpha, beta)?
+        && exact(.NoTrans, .Trans, m, n, k, pad, alpha, beta)?
+        && exact(.Trans, .NoTrans, m, n, k, pad, alpha, beta)?
+        && exact(.Trans, .Trans, m, n, k, pad, alpha, beta)?
+}
+
+test "exhaustive: every shape up to MC + 1 by 2 NR + 1 is exact in all transpose pairs" {
+    provide { blas.Ref, std.tasks.PoolTasks } {
+        for m in 1..=MC + 1 {
+            for n in 1..=2 * NR + 1 {
+                for k in 1..=3u64 { assert exact_all_transposes(m, n, k, 2, 3.0, -2.0)? }
+            }
+        }
+    }
+}
+
+test "exhaustive: every side of the KC and NC limits is exact, serial and threaded" {
+    provide { blas.Ref, std.tasks.PoolTasks } {
+        for k in [KC - 1, KC, KC + 1] {
+            assert exact_all_transposes(MC * 3 + 5, NR * 7 + 3, k, 1, -1.0, 1.0)?
+        }
+        for n in [NC - 1, NC, NC + 1] {
+            assert exact_all_transposes(MC * 2 + 1, n, 21, 0, 2.0, 0.0)?
+        }
+    }
+}
+
+test "random threaded shapes and scalars are exact" {
+    provide { blas.Ref, std.tasks.PoolTasks } {
+        verify.property(seed: 7, trials: 40) { mut t =>
+            let ta: blas.Transpose = if t.bool() { .Trans } else { .NoTrans }
+            let tb: blas.Transpose = if t.bool() { .Trans } else { .NoTrans }
+            let m = t.uint_span(45, 80)
+            let n = t.uint_span(45, 80)
+            let k = t.uint_span(KC - 10, KC + 10)
+            let pad = t.uint_span(0, 9)
+            let alpha = t.uint_span(0, 6).to_f64() - 3.0
+            let beta = t.uint_span(0, 6).to_f64() - 3.0
+            let same = try exact(ta, tb, m, n, k, pad, alpha, beta)
+            same.unwrap_or(false)
+        }
+    }
+}
+
+fn special(m: u64, alpha: f64, beta: f64, poison: f64, c0: f64) -> (Vec<f64>, Vec<f64>, Vec<f64>) needs { blas.Blas, std.tasks.Tasks } fails { blas.Error } {
+    let a = Vec.filled(m * m, 1.0f64)
+    let b = Vec.filled(m * m, 1.0f64)
+    a[m + 1] = poison
+    let r = Vec.filled(m * m, c0)
+    let s = Vec.filled(m * m, c0)
+    let p = Vec.filled(m * m, c0)
+    blas.Blas.dgemm(.NoTrans, .NoTrans, m, m, m, alpha, a, m, b, m, beta, mut r, m)?
+    dgemm(.NoTrans, .NoTrans, m, m, m, alpha, a, m, b, m, beta, mut s, m)
+    dgemm_par(.NoTrans, .NoTrans, m, m, m, alpha, a, m, b, m, beta, mut p, m)
+    (r, s, p)
+}
+
+test "NaN and infinity follow the blas contract" {
+    provide { blas.Ref, std.tasks.PoolTasks } {
+        for m in [7u64, 101] {
+            let (r, s, p) = special(m, 1.0, 0.0, 1.0, std.f64.NAN)?
+            assert s[0] == m.to_f64() && all_same(r, s) && all_same(r, p)
+            let (r, s, p) = special(m, 0.0, 2.0, std.f64.NAN, 3.0)?
+            assert s[0] == 6.0 && all_same(r, s) && all_same(r, p)
+            let (r, s, p) = special(m, 1.0, 1.0, std.f64.INFINITY, 3.0)?
+            assert s[m] == std.f64.INFINITY && all_same(r, s) && all_same(r, p)
+            let (r, s, p) = special(m, 1.0, 1.0, std.f64.NAN, 3.0)?
+            assert s[m].is_nan() && !s[0].is_nan() && all_same(r, s) && all_same(r, p)
+        }
+    }
+}
+
+test "empty dimensions" {
+    provide { std.tasks.PoolTasks } {
+        let none: [f64; 0] = []
+        let empty: [f64; 0] = []
+        let c: [f64; 4] = [1.0, 2.0, 3.0, 4.0]
+        dgemm(.NoTrans, .NoTrans, 2, 2, 0, 1.0, none, 1, none, 2, 2.0, mut c, 2)
+        assert c == [2.0, 4.0, 6.0, 8.0]
+        dgemm_par(.NoTrans, .NoTrans, 0, 2, 2, 1.0, none, 2, c, 2, 0.0, mut empty, 2)
+        assert c == [2.0, 4.0, 6.0, 8.0]
+    }
+}
