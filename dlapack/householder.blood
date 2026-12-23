@@ -1,0 +1,101 @@
+/// Householder reflectors `H = I - tau * v * v^T`.
+///
+/// Here `v` is always written out in full, with its leading 1 and any zeros. gonum reads it from the
+/// matrix being factored, which would mean two views of one buffer.
+namespace dlapack
+
+/// `sqrt(x^2 + y^2)` without early overflow or underflow.
+pub fn dlapy2(x: f64, y: f64) -> f64 {
+    if x.is_nan() || y.is_nan() { return std.f64.NAN }
+    let big = std.num.max(x.abs(), y.abs())
+    let small = std.num.min(x.abs(), y.abs())
+    if small == 0.0 || big == std.f64.INFINITY { return big }
+    big * (1.0 + (small / big) * (small / big)).sqrt()
+}
+
+/// Makes the reflector that turns the vector `(alpha, x)`, with `n` elements in all, into
+/// `(beta, 0)`. Leaves `v` without its leading 1 in `x`, and returns `(beta, tau)`.
+pub fn dlarfg(n: u64, alpha: f64, mut x: [f64], incx: u64) -> (f64, f64)
+    requires n <= 1 || dblas.fits(n - 1, 0, incx, x.len()) {
+    if n <= 1 { return (alpha, 0.0) }
+    let norm = dblas.dnrm2(n - 1, x, incx)
+    if norm == 0.0 { return (alpha, 0.0) }
+    let head = alpha
+    let beta = opposite(head, dlapy2(head, norm))
+    let least = SAFE_MIN / (EPS / 2.0)
+    let steps: u64 = 0
+    if beta.abs() < least {
+        while beta.abs() < least {
+            steps += 1
+            dblas.dscal(n - 1, 1.0 / least, mut x, incx)
+            beta /= least
+            head /= least
+        }
+        beta = opposite(head, dlapy2(head, dblas.dnrm2(n - 1, x, incx)))
+    }
+    let tau = (beta - head) / beta
+    dblas.dscal(n - 1, 1.0 / (head - beta), mut x, incx)
+    for _ in 0..steps { beta *= least }
+    (beta, tau)
+}
+
+/// `size` with the sign opposite to that of `x`.
+fn opposite(x: f64, size: f64) -> f64 { -size.copysign(x) }
+
+/// Applies one reflector to the `m x n` matrix `c`: `H * c` for `Left`, `c * H` for `Right`.
+/// `work` needs `n` elements for `Left` and `m` for `Right`.
+pub fn dlarf(side: dblas.Side, m: u64, n: u64, v: [f64], tau: f64, mut c: [f64], ldc: u64, mut work: [f64])
+    requires dblas.fits_matrix(m, n, ldc, c.len()) && v.len() == (if side == .Left { m } else { n })
+        && work.len() >= (if side == .Left { n } else { m }) {
+    if tau == 0.0 || m == 0 || n == 0 { return }
+    if side == .Left {
+        dblas.dgemv(.Trans, m, n, 1.0, c, ldc, v, 1, 0.0, mut work, 1)
+        dblas.dger(m, n, -tau, v, 1, work, 1, mut c, ldc)
+    } else {
+        dblas.dgemv(.NoTrans, m, n, 1.0, c, ldc, v, 1, 0.0, mut work, 1)
+        dblas.dger(m, n, -tau, work, 1, v, 1, mut c, ldc)
+    }
+}
+
+/// The upper triangular `T` for which `H_0 * H_1 * ... * H_(k-1) = I - V * T * V^T`, where column `i`
+/// of the `n x k` matrix `v` is the vector of `H_i`.
+pub fn dlarft(n: u64, k: u64, v: [f64], ldv: u64, tau: [f64], mut t: [f64], ldt: u64)
+    requires k <= n && dblas.fits_matrix(n, k, ldv, v.len()) && dblas.fits_matrix(k, k, ldt, t.len()) && tau.len() == k {
+    let column = Vec.filled(k, 0.0f64)
+    for i in 0..k {
+        if i > 0 {
+            dblas.dgemv(.Trans, n, i, -tau[i], v, ldv, v[i..v.len()], ldv, 0.0, mut column, 1)
+            dblas.dtrmv(.Upper, .NoTrans, .NonUnit, i, t, ldt, mut column, 1)
+            for j in 0..i { t[j * ldt + i] = column[j] }
+        }
+        t[i * ldt + i] = tau[i]
+    }
+}
+
+/// Applies `Q = I - V * T * V^T`, or its transpose, to the `m x n` matrix `c` from either side.
+pub fn dlarfb(
+    side: dblas.Side, trans: blas.Transpose, m: u64, n: u64, k: u64, v: [f64], ldv: u64,
+    t: [f64], ldt: u64, mut c: [f64], ldc: u64,
+) requires dblas.fits_matrix(m, n, ldc, c.len()) && dblas.fits_matrix(k, k, ldt, t.len())
+    && dblas.fits_matrix(if side == .Left { m } else { n }, k, ldv, v.len()) {
+    if m == 0 || n == 0 || k == 0 { return }
+    if side == .Left {
+        let w = Vec.filled(k * n, 0.0f64)
+        dblas.dgemm(.Trans, .NoTrans, k, n, m, 1.0, v, ldv, c, ldc, 0.0, mut w, n)
+        dblas.dtrmm(.Left, .Upper, trans, .NonUnit, k, n, 1.0, t, ldt, mut w, n)
+        dblas.dgemm(.NoTrans, .NoTrans, m, n, k, -1.0, v, ldv, w, n, 1.0, mut c, ldc)
+    } else {
+        let w = Vec.filled(m * k, 0.0f64)
+        dblas.dgemm(.NoTrans, .NoTrans, m, k, n, 1.0, c, ldc, v, ldv, 0.0, mut w, k)
+        dblas.dtrmm(.Right, .Upper, trans, .NonUnit, m, k, 1.0, t, ldt, mut w, k)
+        dblas.dgemm(.NoTrans, .Trans, m, n, k, -1.0, w, k, v, ldv, 1.0, mut c, ldc)
+    }
+}
+
+/// Copies the reflectors a QR factorization left below the diagonal of the `m x k` matrix `a` into
+/// `v`, writing out their ones and zeros.
+fn unpack_columns(m: u64, k: u64, a: [f64], lda: u64, mut v: [f64], ldv: u64) {
+    for i in 0..m {
+        for j in 0..k { v[i * ldv + j] = if i > j { a[i * lda + j] } else if i == j { 1.0 } else { 0.0 } }
+    }
+}

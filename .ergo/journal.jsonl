@@ -51,3 +51,7 @@
 {"version":1,"task_id":"I4KQVT","kind":"done","at":"2026-12-23T07:16:32.72496Z","agent":"claude-opus-5-6@macbook","text":"dtrti2, dtrtri, dgetri; singular returns false; |A*inv(A)-I|_1 \u003c= n*eps/rcond up to n=140."}
 {"version":1,"task_id":"LIWVRK","kind":"claim","at":"2026-12-23T07:16:32.738718Z","agent":"claude-opus-5-6@macbook"}
 {"version":1,"task_id":"LIWVRK","kind":"done","at":"2026-12-23T07:16:32.751811Z","agent":"claude-opus-5-6@macbook","text":"dpotf2/dpotrf/dpotrs/dpotri/dpocon/dlauu2/dlauum match gonum; hidden triangle holds NaN and survives; blocked sizes to 200."}
+{"version":1,"task_id":"J4X2H7","kind":"claim","at":"2026-12-23T07:18:17.153952Z","agent":"claude-opus-5-6@macbook"}
+{"version":1,"task_id":"A5T2UJ","kind":"claim","at":"2026-12-23T07:18:17.174497Z","agent":"claude-opus-5-6@macbook"}
+{"version":1,"task_id":"J4X2H7","kind":"done","at":"2026-12-23T07:19:42.70275Z","agent":"claude-opus-5-6@macbook","text":"R and tau match gonum for square, tall, wide, rank-deficient, 1e-310 and 1e300; blocked agrees with unblocked; |A-QR|_1 \u003c= 4*m*eps*|A|_1."}
+{"version":1,"task_id":"A5T2UJ","kind":"done","at":"2026-12-23T07:19:42.722801Z","agent":"claude-opus-5-6@macbook","text":"dorg2r/dorgqr/dorm2r/dormqr equal the explicit Q from both sides; dlantr and dtrcon match gonum for all options. 3 planted bugs caught."}

@@ -1,0 +1,113 @@
+/// QR factorization, and forming and applying its orthogonal factor.
+namespace dlapack
+
+const QR_BLOCK: u64 = 32
+
+/// Unblocked `A = Q * R` in place. `R` is left on and above the diagonal, and the reflectors that
+/// make up `Q` below it and in `tau`.
+pub fn dgeqr2(m: u64, n: u64, mut a: [f64], lda: u64, mut tau: [f64])
+    requires dblas.fits_matrix(m, n, lda, a.len()) && tau.len() == smaller(m, n) {
+    let len = a.len()
+    let v = Vec.filled(m, 0.0f64)
+    let work = Vec.filled(n, 0.0f64)
+    for i in 0..tau.len() {
+        let below = std.num.min(i + 1, m - 1) * lda + i
+        let (beta, t) = dlarfg(m - i, a[i * lda + i], mut a[below..len], lda)
+        a[i * lda + i] = beta
+        tau[i] = t
+        if i + 1 == n { continue }
+        v[0] = 1.0
+        for r in i + 1..m { v[r - i] = a[r * lda + i] }
+        dlarf(.Left, m - i, n - i - 1, v[0..m - i], t, mut a[i * lda + i + 1..len], lda, mut work)
+    }
+}
+
+/// Blocked `A = Q * R` in place, laid out as by `dgeqr2`.
+pub fn dgeqrf(m: u64, n: u64, mut a: [f64], lda: u64, mut tau: [f64])
+    requires dblas.fits_matrix(m, n, lda, a.len()) && tau.len() == smaller(m, n) {
+    let k = tau.len()
+    let nb = QR_BLOCK
+    if k <= nb {
+        dgeqr2(m, n, mut a, lda, mut tau)
+        return
+    }
+    let len = a.len()
+    let v = Vec.filled(m * nb, 0.0f64)
+    let t = Vec.filled(nb * nb, 0.0f64)
+    let i: u64 = 0
+    while i < k {
+        let ib = std.num.min(nb, k - i)
+        let next = i + ib
+        dgeqr2(m - i, ib, mut a[i * lda + i..len], lda, mut tau[i..next])
+        if next < n {
+            unpack_columns(m - i, ib, a[i * lda + i..len], lda, mut v, ib)
+            dlarft(m - i, ib, v, ib, tau[i..next], mut t, ib)
+            dlarfb(.Left, .Trans, m - i, n - next, ib, v, ib, t, ib, mut a[i * lda + next..len], lda)
+        }
+        i = next
+    }
+}
+
+/// Replaces the first `k` reflectors in the `m x n` matrix `a` with the first `n` columns of their
+/// product `Q`, one reflector at a time.
+pub fn dorg2r(m: u64, n: u64, k: u64, mut a: [f64], lda: u64, tau: [f64])
+    requires m >= n && n >= k && dblas.fits_matrix(m, n, lda, a.len()) && tau.len() == k { form_q(m, n, k, mut a, lda, tau, 1) }
+
+/// Blocked `dorg2r`.
+pub fn dorgqr(m: u64, n: u64, k: u64, mut a: [f64], lda: u64, tau: [f64])
+    requires m >= n && n >= k && dblas.fits_matrix(m, n, lda, a.len()) && tau.len() == k { form_q(m, n, k, mut a, lda, tau, QR_BLOCK) }
+
+fn form_q(m: u64, n: u64, k: u64, mut a: [f64], lda: u64, tau: [f64], nb: u64) {
+    let len = a.len()
+    let v = Vec.filled(m * k, 0.0f64)
+    unpack_columns(m, k, a, lda, mut v, k)
+    for i in 0..m { for j in 0..n { a[i * lda + j] = if i == j { 1.0 } else { 0.0 } } }
+    let t = Vec.filled(nb * nb, 0.0f64)
+    let blocks = (k + nb - 1) / nb
+    for step in 0..blocks {
+        let i = (blocks - 1 - step) * nb
+        let ib = std.num.min(nb, k - i)
+        let own = v[i * k + i..v.len()]
+        dlarft(m - i, ib, own, k, tau[i..i + ib], mut t, ib)
+        dlarfb(.Left, .NoTrans, m - i, n - i, ib, own, k, t, ib, mut a[i * lda + i..len], lda)
+    }
+}
+
+/// Multiplies the `m x n` matrix `c` by the `Q` whose `k` reflectors `dgeqrf` left in `a` and `tau`,
+/// one reflector at a time.
+pub fn dorm2r(side: dblas.Side, trans: blas.Transpose, m: u64, n: u64, k: u64, a: [f64], lda: u64, tau: [f64], mut c: [f64], ldc: u64)
+    requires k <= (if side == .Left { m } else { n }) && tau.len() == k && dblas.fits_matrix(m, n, ldc, c.len())
+        && dblas.fits_matrix(if side == .Left { m } else { n }, k, lda, a.len()) {
+    apply_q(side, trans, m, n, k, a, lda, tau, mut c, ldc, 1)
+}
+
+/// Blocked `dorm2r`.
+pub fn dormqr(side: dblas.Side, trans: blas.Transpose, m: u64, n: u64, k: u64, a: [f64], lda: u64, tau: [f64], mut c: [f64], ldc: u64)
+    requires k <= (if side == .Left { m } else { n }) && tau.len() == k && dblas.fits_matrix(m, n, ldc, c.len())
+        && dblas.fits_matrix(if side == .Left { m } else { n }, k, lda, a.len()) {
+    apply_q(side, trans, m, n, k, a, lda, tau, mut c, ldc, QR_BLOCK)
+}
+
+fn apply_q(
+    side: dblas.Side, trans: blas.Transpose, m: u64, n: u64, k: u64, a: [f64], lda: u64,
+    tau: [f64], mut c: [f64], ldc: u64, nb: u64,
+) {
+    if m == 0 || n == 0 || k == 0 { return }
+    let order = if side == .Left { m } else { n }
+    let len = c.len()
+    let v = Vec.filled(order * nb, 0.0f64)
+    let t = Vec.filled(nb * nb, 0.0f64)
+    let blocks = (k + nb - 1) / nb
+    let forward = (side == .Left) != (trans is .NoTrans)
+    for step in 0..blocks {
+        let i = (if forward { step } else { blocks - 1 - step }) * nb
+        let ib = std.num.min(nb, k - i)
+        unpack_columns(order - i, ib, a[i * lda + i..a.len()], lda, mut v, ib)
+        dlarft(order - i, ib, v, ib, tau[i..i + ib], mut t, ib)
+        if side == .Left {
+            dlarfb(side, trans, m - i, n, ib, v, ib, t, ib, mut c[i * ldc..len], ldc)
+        } else {
+            dlarfb(side, trans, m, n - i, ib, v, ib, t, ib, mut c[i..len], ldc)
+        }
+    }
+}

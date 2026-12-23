@@ -74,3 +74,31 @@ pub fn dlange(norm: Norm, m: u64, n: u64, a: [f64], lda: u64) -> f64 requires db
     }
     top
 }
+
+/// The chosen norm of an `m x n` triangular or trapezoidal matrix. The other triangle is not read,
+/// nor the diagonal for `Unit`.
+pub fn dlantr(norm: Norm, uplo: dblas.Uplo, diag: dblas.Diag, m: u64, n: u64, a: [f64], lda: u64) -> f64
+    requires dblas.fits_matrix(m, n, lda, a.len()) {
+    if m == 0 || n == 0 { return 0.0 }
+    let ones = if diag == .Unit { smaller(m, n) } else { 0 }
+    let sums = Vec.filled(n, 0.0f64)
+    let top = if ones > 0 && norm == .MaxAbs { 1.0 } else { 0.0 }
+    let (scale, sum) = (if ones > 0 { 1.0f64 } else { 0.0 }, if ones > 0 { ones.to_f64() } else { 1.0 })
+    for i in 0..m {
+        let skip: u64 = if ones > 0 { 1 } else { 0 }
+        let (lo, hi) = if uplo == .Upper { (std.num.min(i + skip, n), n) } else { (0u64, std.num.min(i + 1 - skip, n)) }
+        let row = a[i * lda + lo..i * lda + hi]
+        match norm {
+            .MaxAbs => for v in row { top = worse(top, v.abs()) }
+            .Inf => top = worse(top, dblas.dasum(hi - lo, row, 1) + (if i < ones { 1.0 } else { 0.0 }))
+            .One => for j in lo..hi { sums[j] += a[i * lda + j].abs() }
+            .Frobenius => {
+                let next = dlassq(hi - lo, row, 1, scale, sum)
+                scale = next.0
+                sum = next.1
+            }
+        }
+    }
+    if norm == .One { for j in 0..n { top = worse(top, sums[j] + (if j < ones { 1.0 } else { 0.0 })) } }
+    if norm == .Frobenius { scale * sum.sqrt() } else { top }
+}

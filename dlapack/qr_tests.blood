@@ -1,0 +1,112 @@
+namespace dlapack
+
+fn worst_difference(m: u64, n: u64, a: [f64], lda: u64, b: [f64], ldb: u64) -> f64 {
+    let top: f64 = 0.0
+    for i in 0..m { for j in 0..n { top = worse(top, (a[i * lda + j] - b[i * ldb + j]).abs()) } }
+    top
+}
+
+test "QR factors, triangular norms and triangular conditions match gonum" {
+    for t in qr_fixtures() {
+        let qr = t.a.clone()
+        let tau = Vec.filled(smaller(t.m, t.n), 0.0f64)
+        dgeqrf(t.m, t.n, mut qr, t.lda, mut tau)
+        let size = dlange(.MaxAbs, t.m, t.n, t.a, t.lda)
+        let tol = if t.name == "tiny" { 1e-12 } else { 1e-14 }
+        assert close(tau, t.tau, tol * 10.0)
+        for i in 0..t.m {
+            for j in 0..t.n {
+                let scale = if j >= i { size * 10.0 } else { 10.0 }
+                assert (qr[i * t.lda + j] - t.qr[i * t.lda + j]).abs() <= tol * scale
+            }
+        }
+        let (at, rcond_at) = (0u64, 0u64)
+        for uplo in [dblas.Uplo.Upper, dblas.Uplo.Lower] {
+            for diag in [dblas.Diag.NonUnit, dblas.Diag.Unit] {
+                for norm in [Norm.MaxAbs, Norm.One, Norm.Inf, Norm.Frobenius] {
+                    assert near(dlantr(norm, uplo, diag, t.m, t.n, t.a, t.lda), t.norms[at], 1e-14)
+                    at += 1
+                }
+                if t.m == t.n {
+                    for norm in [Norm.One, Norm.Inf] {
+                        assert near(dtrcon(norm, uplo, diag, t.n, t.a, t.lda), t.rcond[rcond_at], 1e-11)
+                        rcond_at += 1
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "dlantr skips the hidden triangle" {
+    let a: [f64; 4] = [3.0, 4.0, std.f64.NAN, 5.0]
+    assert dlantr(.One, .Upper, .NonUnit, 2, 2, a, 2) == 9.0
+    assert dlantr(.Inf, .Upper, .Unit, 2, 2, [std.f64.NAN, 4.0, std.f64.NAN, std.f64.NAN], 2) == 5.0
+    assert dlantr(.MaxAbs, .Lower, .NonUnit, 2, 2, a, 2).is_nan()
+}
+
+test "blocked QR agrees with unblocked, Q is orthogonal, and QR reproduces A" {
+    provide { blas.Ref } {
+        for (m, n) in [(5u64, 5u64), (32, 32), (33, 33), (90, 70), (70, 90), (100, 20)] {
+            let k = smaller(m, n)
+            let lda = n + 2
+            let a = random(m * lda, m + n)
+            for i in 0..m { a[i * lda + k - 1] = a[i * lda] }
+            let qr = a.clone()
+            let plain = a.clone()
+            let tau = Vec.filled(k, 0.0f64)
+            let plain_tau = tau.clone()
+            dgeqrf(m, n, mut qr, lda, mut tau)
+            dgeqr2(m, n, mut plain, lda, mut plain_tau)
+            assert worst_difference(m, k - 1, qr, lda, plain, lda) <= 1e-12
+            assert qr[(k - 1) * lda + k - 1].abs() <= 1e-13
+
+            let q = Vec.filled(m * m, 7.0f64)
+            dblas.dlacpy(m, k, qr, lda, mut q, m)
+            let one = q.clone()
+            dorgqr(m, m, k, mut q, m, tau)
+            dorg2r(m, m, k, mut one, m, tau)
+            assert worst_difference(m, m, q, m, one, m) <= 1e-13
+            let r = identity(m)
+            blas.Blas.dgemm(.Trans, .NoTrans, m, m, m, 1.0, q, m, q, m, -1.0, mut r, m)?
+            assert dlange(.One, m, m, r, m) <= 4.0 * m.to_f64() * EPS
+
+            let upper = Vec.filled(m * n, 0.0f64)
+            for i in 0..m { for j in i..n { upper[i * n + j] = qr[i * lda + j] } }
+            let back = a.clone()
+            blas.Blas.dgemm(.NoTrans, .NoTrans, m, n, m, 1.0, q, m, upper, n, -1.0, mut back, lda)?
+            assert dlange(.One, m, n, back, lda) <= 4.0 * m.to_f64() * EPS * dlange(.One, m, n, a, lda)
+
+            for side in [dblas.Side.Left, dblas.Side.Right] {
+                for trans in [blas.Transpose.NoTrans, blas.Transpose.Trans] {
+                    let (rows, cols) = if side == .Left { (m, 6u64) } else { (6u64, m) }
+                    let ldc = cols + 1
+                    let c = random(rows * ldc, 11)
+                    let want = c.clone()
+                    if side == .Left {
+                        blas.Blas.dgemm(trans, .NoTrans, rows, cols, m, 1.0, q, m, c, ldc, 0.0, mut want, ldc)?
+                    } else {
+                        blas.Blas.dgemm(.NoTrans, trans, rows, cols, m, 1.0, c, ldc, q, m, 0.0, mut want, ldc)?
+                    }
+                    let single = c.clone()
+                    dormqr(side, trans, rows, cols, k, qr, lda, tau, mut c, ldc)
+                    dorm2r(side, trans, rows, cols, k, qr, lda, tau, mut single, ldc)
+                    assert worst_difference(rows, cols, c, ldc, want, ldc) <= 1e-13
+                    assert worst_difference(rows, cols, single, ldc, want, ldc) <= 1e-13
+                    assert c[cols] == want[cols]
+                }
+            }
+        }
+    }
+}
+
+test "dlarf applies one reflector from either side" {
+    let v: [f64; 2] = [1.0, 2.0]
+    let work: [f64; 3] = [0.0; 3]
+    let c: [f64; 6] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    dlarf(.Left, 2, 3, v, 0.5, mut c, 3, mut work)
+    assert c == [-3.5, -4.0, -4.5, -5.0, -7.0, -9.0]
+    let d: [f64; 6] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    dlarf(.Right, 3, 2, v, 0.5, mut d, 2, mut work)
+    assert d == [-1.5, -3.0, -2.5, -7.0, -3.5, -11.0]
+}

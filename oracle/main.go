@@ -4,7 +4,7 @@ package main
 import "log"
 
 func main() {
-	for _, f := range []*file{luFixtures(), conditionFixtures(), choleskyFixtures()} {
+	for _, f := range []*file{luFixtures(), conditionFixtures(), choleskyFixtures(), qrFixtures()} {
 		if err := f.write(); err != nil {
 			log.Fatal(err)
 		}

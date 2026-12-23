@@ -319,3 +319,15 @@ pub fn dgecon(norm: Norm, n: u64, a: [f64], lda: u64, anorm: f64) -> f64
     ]
     if norm == .One { reciprocal(n, a, lda, anorm, direct, transposed) } else { reciprocal(n, a, lda, anorm, transposed, direct) }
 }
+
+/// Estimates `1 / (|A| * |A^-1|)` for a triangular matrix in the 1-norm or infinity norm.
+pub fn dtrcon(norm: Norm, uplo: dblas.Uplo, diag: dblas.Diag, n: u64, a: [f64], lda: u64) -> f64
+    requires (norm == .One || norm == .Inf) && dblas.fits_matrix(n, n, lda, a.len()) {
+    if n == 0 { return 1.0 }
+    let anorm = dlantr(norm, uplo, diag, n, n, a, lda)
+    if anorm.is_nan() { return anorm }
+    if anorm == 0.0 || anorm == std.f64.INFINITY { return 0.0 }
+    let direct = [Solve { uplo, trans: .NoTrans, diag }]
+    let transposed = [Solve { uplo, trans: .Trans, diag }]
+    if norm == .One { reciprocal(n, a, lda, anorm, direct, transposed) } else { reciprocal(n, a, lda, anorm, transposed, direct) }
+}
