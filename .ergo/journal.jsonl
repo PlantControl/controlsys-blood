@@ -228,3 +228,11 @@
 {"version":1,"task_id":"W4A4LQ","kind":"claim","at":"2026-12-23T09:58:55.563645Z","agent":"claude-opus-5-6@macbook"}
 {"version":1,"task_id":"W4A4LQ","kind":"done","at":"2026-12-23T09:58:55.579581Z","agent":"claude-opus-5-6@macbook","text":"Zpk, System.zpk, TransferFunction.zpk, Zpk.transfer_function, Zpk.system as a chain of parts of order 1 and 2, which keeps repeated roots."}
 {"version":1,"task_id":"CBOR2S","kind":"claim","at":"2026-12-23T09:58:55.595513Z","agent":"claude-opus-5-6@macbook"}
+{"version":1,"task_id":"CBOR2S","kind":"done","at":"2026-12-23T10:07:32.670114Z","agent":"claude-opus-5-6@macbook","text":"FrequencyResponse now stands for measured data too: of, select, join, map, series, parallel, feedback, peak gain, crossovers, encirclements."}
+{"version":1,"task_id":"E4BLPW","kind":"claim","at":"2026-12-23T10:07:32.692298Z","agent":"claude-opus-5-6@macbook"}
+{"version":1,"task_id":"E4BLPW","kind":"done","at":"2026-12-23T10:07:32.711242Z","agent":"claude-opus-5-6@macbook","text":"A separate Descriptor type, so System stays explicit. split() finds the explicit part and the terms that grow with s for any index, and checks both against the equations. System.inverse, TransferFunction.descriptor. Not done: delays in descriptor models; design functions take Descriptor.system()."}
+{"version":1,"task_id":"X26W7U","kind":"claim","at":"2026-12-23T10:07:32.726742Z","agent":"claude-opus-5-6@macbook"}
+{"version":1,"task_id":"X26W7U","kind":"done","at":"2026-12-23T10:07:32.74203Z","agent":"claude-opus-5-6@macbook","text":"ModelArray: of, model, select, stack, concat, frequency_response, step."}
+{"version":1,"task_id":"2TDNQV","kind":"claim","at":"2026-12-23T10:07:32.757293Z","agent":"claude-opus-5-6@macbook"}
+{"version":1,"task_id":"2TDNQV","kind":"done","at":"2026-12-23T10:07:32.772273Z","agent":"claude-opus-5-6@macbook","text":"assemble(components, joints). Ports name their channels; Go also claims unused ones by order."}
+{"version":1,"task_id":"GJFCRU","kind":"claim","at":"2026-12-23T10:07:32.78881Z","agent":"claude-opus-5-6@macbook"}

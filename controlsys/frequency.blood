@@ -51,9 +51,10 @@ priv fn delay_factor(at: Point, t: f64) -> dblas.Complex fails { Error } {
     dblas.Complex { re: size * (cos * cos_rest - sin * sin_rest), im: -size * (sin * cos_rest + cos * sin_rest) }
 }
 
-/// The response of a model from each input to each output at a list of frequencies.
+/// The response from each input to each output at a list of frequencies, worked out from a model or measured. `dt` is
+/// the sample time, or 0 in continuous time. Go controlsys `FRD` and `FreqResponseMatrix`.
 @derive(std.Eq, std.Show)
-pub struct FrequencyResponse { priv omega: Vec<f64>, priv outputs: u64, priv inputs: u64, priv values: Vec<dblas.Complex> }
+pub struct FrequencyResponse { priv dt: f64, priv omega: Vec<f64>, priv outputs: u64, priv inputs: u64, priv values: Vec<dblas.Complex> }
 
 /// The response at each frequency, in radians per unit of time, with every delay exact. Fails with
 /// `AtPole` at a pole on the axis, and with `Inaccurate` where rounding may have moved an entry by more
@@ -63,7 +64,7 @@ pub fn System.frequency_response(s: System, omega: [f64]) -> FrequencyResponse f
     let values: Vec<dblas.Complex> = []
     let ready: Option<Hessenberg> = if omega.len() >= SWEEP_POINTS && s.states() >= SWEEP_STATES { hessenberg(l.h) } else { .None }
     for w in omega { for v in respond(s, l, on_axis(s.dt, w)?, ready)? { values.push(v) } }
-    FrequencyResponse { omega: [w for w in omega], outputs: s.outputs(), inputs: s.inputs(), values }
+    FrequencyResponse { dt: s.dt, omega: omega.to_vec(), outputs: s.outputs(), inputs: s.inputs(), values }
 }
 
 /// The response at one point `s`, or `z` for a discrete model, by rows. Fails as `frequency_response`.

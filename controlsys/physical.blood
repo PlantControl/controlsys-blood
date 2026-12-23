@@ -1,0 +1,170 @@
+/// Building models from physical parts, joined where they share a motion or a voltage.
+namespace controlsys
+
+/// What a port shares with those joined to it, and what adds up to zero there.
+@derive(Copy, std.Eq, std.Show)
+pub enum PortKind {
+    /// A displacement, and forces.
+    Displacement,
+    /// An effort such as a voltage or a pressure, and flows.
+    Effort,
+}
+
+/// A port takes some inputs of a part, its forces or flows, and as many outputs, its displacements or efforts.
+@derive(std.Eq, std.Show)
+pub struct Port { pub name: str, pub kind: PortKind, pub inputs: Vec<u64>, pub outputs: Vec<u64> }
+
+@derive(std.Eq, std.Show)
+pub struct Component { pub name: str, pub model: Descriptor, pub ports: Vec<Port> }
+
+/// Joins two ports, each given as `component.port`, or holds one at zero.
+@derive(std.Eq, std.Show)
+pub enum Joint { Between { from: str, to: str }, Ground { port: str } }
+
+/// A port by the numbers of its signals among those of all parts.
+priv struct Socket { label: str, kind: PortKind, inputs: Vec<u64>, outputs: Vec<u64>, node: Option<u64>, grounded: bool }
+
+/// Joins the parts. At each node the displacements or efforts are equal and the forces or flows add up to zero. Signals
+/// of ports not joined stay inputs and outputs, named `component.signal`. Go controlsys `AssemblePhysical`.
+pub fn assemble(components: [Component], joints: [Joint]) -> Descriptor fails { Error } {
+    if components.is_empty() { fail .DimensionMismatch }
+    for i in 0..components.len() { for j in 0..i { if components[i].name == components[j].name { fail .AmbiguousName } } }
+    let whole = all_parts(components)?
+    let sockets = sockets_of(components, joints)?
+    let (n, m, p) = (whole.states(), whole.inputs(), whole.outputs())
+    let held: Vec<u64> = []
+    let shown: Vec<u64> = []
+    for s in sockets {
+        if s.node is .None { continue }
+        for v in s.inputs { held.push(v) }
+        for v in s.outputs { shown.push(v) }
+    }
+    let (free, open) = (others(m, held), others(p, shown))
+    let q = held.len()
+
+    // The held inputs become unknowns, with an equation at the nodes for each.
+    let (into, across) = (Matrix.zeros(q, p), Matrix.zeros(q, q))
+    let row: u64 = 0
+    let nodes: Vec<u64> = []
+    for s in sockets { if s.node is .Some(v) { if !contains(nodes, v) { nodes.push(v) } } }
+    for v in nodes {
+        let members = [s.clone() for s in sockets if s.node == .Some(v)]
+        let grounded = false
+        for s in members { if s.grounded { grounded = true } }
+        if !grounded && members.len() < 2 { fail .InvalidJoint }
+        for d in 0..members[0].inputs.len() {
+            for k in 0..members.len() {
+                if grounded || k > 0 {
+                    into.data[row * p + members[k].outputs[d]] += 1.0
+                    if !grounded { into.data[row * p + members[0].outputs[d]] -= 1.0 }
+                } else { for s in members { across.data[row * q + index_in(held, s.inputs[d])] = 1.0 } }
+                row += 1
+            }
+        }
+    }
+    let (b1, b2) = (chosen_columns(whole.b, free), chosen_columns(whole.b, held))
+    let (d1, d2) = (chosen_columns(whole.d, free), chosen_columns(whole.d, held))
+    let out = Descriptor.of(
+        diagonal(whole.e, Matrix.zeros(q, q)), blocks(whole.a, b2, into.mul(whole.c), into.mul(d2).add(1.0, across)),
+        stacked(b1, into.mul(d1)), chosen_rows(beside(whole.c, d2), open), chosen_rows(d1, open), whole.dt,
+    )?
+    out.names.input = [whole.names.input[k].clone() for k in free]
+    out.names.output = [whole.names.output[k].clone() for k in open]
+    out
+}
+
+priv fn contains(all: [u64], v: u64) -> bool {
+    for x in all { if x == v { return true } }
+    false
+}
+
+priv fn index_in(all: [u64], v: u64) -> u64 {
+    let at: u64 = 0
+    while all[at] != v { at += 1 }
+    at
+}
+
+priv fn others(count: u64, taken: [u64]) -> Vec<u64> { [k for k in 0..count if !contains(taken, k)] }
+
+priv fn chosen_columns(m: Matrix, which: [u64]) -> Matrix { chosen_rows(m.transpose(), which).transpose() }
+
+priv fn chosen_rows(m: Matrix, which: [u64]) -> Matrix {
+    let out = Matrix.zeros(which.len(), m.cols)
+    for r in 0..which.len() { for j in 0..m.cols { out.data[r * m.cols + j] = m.at(which[r], j) } }
+    out
+}
+
+/// All parts in one model, with nothing joined.
+priv fn all_parts(components: [Component]) -> Descriptor fails { Error } {
+    let out = components[0].model.clone()
+    out.names = labelled(components[0])
+    for k in 1..components.len() {
+        let g = components[k].model
+        if g.dt != out.dt { fail .DomainMismatch }
+        let names = labelled(components[k])
+        let (input, output, state) = (out.names.input.clone(), out.names.output.clone(), out.names.state.clone())
+        for v in names.input { input.push(v.clone()) }
+        for v in names.output { output.push(v.clone()) }
+        for v in names.state { state.push(v.clone()) }
+        out = Descriptor.of(diagonal(out.e, g.e), diagonal(out.a, g.a), diagonal(out.b, g.b), diagonal(out.c, g.c), diagonal(out.d, g.d), g.dt)?
+        out.names = Names { input, output, state }
+    }
+    out
+}
+
+priv fn labelled(c: Component) -> Names {
+    Names { input: with_label(c.name, c.model.names.input, "input"), output: with_label(c.name, c.model.names.output, "output"), state: with_label(c.name, c.model.names.state, "state") }
+}
+
+priv fn with_label(label: str, names: [str], kind: str) -> Vec<str> {
+    [if names[i] == "" { "${label}.${kind}${i + 1}" } else { "${label}.${names[i]}" } for i in 0..names.len()]
+}
+
+/// The ports of all parts, with those joined given one node.
+priv fn sockets_of(components: [Component], joints: [Joint]) -> Vec<Socket> fails { Error } {
+    let out: Vec<Socket> = []
+    let (m, p) = (0u64, 0u64)
+    for c in components {
+        let (used, seen): (Vec<u64>, Vec<u64>) = ([], [])
+        for v in c.ports {
+            if v.inputs.is_empty() || v.inputs.len() != v.outputs.len() { fail .DimensionMismatch }
+            for i in v.inputs {
+                if i >= c.model.inputs() || contains(used, i) { fail .InvalidIndex }
+                used.push(i)
+            }
+            for i in v.outputs {
+                if i >= c.model.outputs() || contains(seen, i) { fail .InvalidIndex }
+                seen.push(i)
+            }
+            let label = "${c.name}.${v.name}"
+            for s in out { if s.label == label { fail .AmbiguousName } }
+            out.push(Socket { label, kind: v.kind, inputs: [m + i for i in v.inputs], outputs: [p + i for i in v.outputs], node: .None, grounded: false })
+        }
+        m += c.model.inputs()
+        p += c.model.outputs()
+    }
+    for j in joints {
+        match j {
+            .Ground { port } => {
+                let k = socket_named(out, port)?
+                if out[k].grounded { fail .InvalidJoint }
+                out[k].grounded = true
+                if out[k].node is .None { out[k].node = .Some(k) }
+            },
+            .Between { from, to } => {
+                let (a, b) = (socket_named(out, from)?, socket_named(out, to)?)
+                if a == b || out[a].kind != out[b].kind || out[a].inputs.len() != out[b].inputs.len() { fail .InvalidJoint }
+                let (x, y) = (out[a].node ?? a, out[b].node ?? b)
+                out[a].node = .Some(x)
+                out[b].node = .Some(x)
+                for k in 0..out.len() { if out[k].node == .Some(y) { out[k].node = .Some(x) } }
+            },
+        }
+    }
+    out
+}
+
+priv fn socket_named(all: [Socket], name: str) -> u64 fails { Error } {
+    for k in 0..all.len() { if all[k].label == name { return k } }
+    fail .UnknownName
+}

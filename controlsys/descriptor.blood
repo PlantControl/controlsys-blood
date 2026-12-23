@@ -1,0 +1,305 @@
+/// Models with a matrix before their derivative, which may hold algebraic equations.
+namespace controlsys
+
+/// `E x' = A x + B u`, `y = C x + D u`, or `E x[k+1] = ...` when `dt > 0`, without delays. `E` may be singular.
+/// Everything else works on `System`, which `Descriptor.system` gives where there is one.
+@derive(std.Eq, std.Show)
+pub struct Descriptor { priv e: Matrix, priv a: Matrix, priv b: Matrix, priv c: Matrix, priv d: Matrix, priv dt: f64, priv names: Names }
+
+/// A descriptor model as an explicit one, and what grows with the frequency.
+@derive(std.Eq, std.Show)
+pub struct Split {
+    pub proper: System,
+    /// The matrices that multiply `s`, `s^2` and so on. Empty for a proper model.
+    pub rest: Vec<Matrix>,
+}
+
+/// How much smaller than its largest singular value the least one of `E` may be for `E` to be inverted.
+priv const E_CONDITION: f64 = 1e-8
+
+pub fn Descriptor.of(move e: Matrix, move a: Matrix, move b: Matrix, move c: Matrix, move d: Matrix, dt: f64) -> Descriptor fails { Error } {
+    if e.rows != a.rows || e.cols != a.cols { fail .DimensionMismatch }
+    if !e.is_finite() { fail .NotFinite }
+    let checked = System.of(a.clone(), b.clone(), c.clone(), d.clone(), dt)?
+    Descriptor { e, a, b, c, d, dt, names: checked.names.clone() }
+}
+
+/// The same model with `E = I`. Models with delays are refused.
+pub fn System.descriptor(s: System) -> Descriptor fails { Error } {
+    if s.has_delay() { fail .DelayUnsupported }
+    Descriptor { e: Matrix.identity(s.states()), a: s.a.clone(), b: s.b.clone(), c: s.c.clone(), d: s.d.clone(), dt: s.dt, names: s.names.clone() }
+}
+
+pub fn Descriptor.states(g: Descriptor) -> u64 { g.a.rows }
+pub fn Descriptor.inputs(g: Descriptor) -> u64 { g.d.cols }
+pub fn Descriptor.outputs(g: Descriptor) -> u64 { g.d.rows }
+pub fn Descriptor.input_names(g: Descriptor) -> Vec<str> { g.names.input.clone() }
+pub fn Descriptor.output_names(g: Descriptor) -> Vec<str> { g.names.output.clone() }
+
+pub fn Descriptor.frequency_response(g: Descriptor, omega: [f64]) -> FrequencyResponse fails { Error } {
+    let values: Vec<dblas.Complex> = []
+    for w in omega { for v in g.evaluate(on_axis(g.dt, w)?)? { values.push(v) } }
+    FrequencyResponse { dt: g.dt, omega: omega.to_vec(), outputs: g.outputs(), inputs: g.inputs(), values }
+}
+
+/// The response at one point `s`, or `z` for a discrete model, by rows. Works for improper models too.
+pub fn Descriptor.response_at(g: Descriptor, point: dblas.Complex) -> Vec<dblas.Complex> fails { Error } {
+    g.evaluate(at_point(g.dt, point)?)?
+}
+
+priv fn Descriptor.evaluate(g: Descriptor, at: Point) -> Vec<dblas.Complex> fails { Error } {
+    let (n, m) = (g.states(), g.inputs())
+    let direct = [real(v) for v in g.d.data]
+    if n == 0 || m == 0 { return direct }
+    let z = dblas.Complex { re: at.from_dc.re + at.dc, im: at.from_dc.im }
+    let (lhs, x) = ([z.scale(g.e.data[k]).sub(real(g.a.data[k])) for k in 0..n * n], [real(v) for v in g.b.data])
+    for i in 0..n {
+        let size: f64 = 0.0
+        for j in 0..n { size = std.num.max(size, lhs[i * n + j].abs1()) }
+        if size == 0.0 { fail .AtPole }
+        let by = power(1.0 / size)
+        for j in 0..n { lhs[i * n + j] = lhs[i * n + j].scale(by) }
+        for j in 0..m { x[i * m + j] = x[i * m + j].scale(by) }
+    }
+    let step = settle(n, m, lhs, mut x)?
+    let shown = [real(v) for v in g.c.data]
+    let (out, doubt) = response_of(n, m, direct, shown, x, step)?
+    if !(doubt <= ACCURACY) { fail .Inaccurate { estimate: doubt } }
+    out
+}
+
+/// Whether the response stays bounded as the frequency grows.
+pub fn Descriptor.is_proper(g: Descriptor) -> bool fails { Error } { g.split()?.rest.is_empty() }
+
+/// The finite poles, those of states without effect included.
+pub fn Descriptor.poles(g: Descriptor) -> Vec<dblas.Complex> fails { Error } { g.split()?.proper.poles()? }
+
+/// The explicit model with the same response. It keeps the states where `E` can be inverted. Fails with `Improper` if
+/// there is none. Go controlsys `ToExplicit`.
+pub fn Descriptor.system(g: Descriptor) -> System fails { Error } {
+    let parts = g.split()?
+    if !parts.rest.is_empty() { fail .Improper }
+    parts.proper.clone()
+}
+
+/// Separates what is bounded from what grows with the frequency, and checks the two against the equations.
+pub fn Descriptor.split(g: Descriptor) -> Split fails { Error } {
+    let (n, even) = (g.states(), g.evened_rows())
+    let (_, sizes) = left_vectors(even.e)?
+    let out = if n == 0 || sizes[n - 1] > E_CONDITION * sizes[0] {
+        let .Some(solved) = solve(even.e, beside(even.a, even.b)) else { fail .SingularPencil }
+        let model = computed(part(solved, 0, 0, n, n), part(solved, 0, n, n, g.inputs()), g.c.clone(), g.d.clone(), g.dt)?
+        model.names = g.names.clone()
+        Split { proper: model, rest: [] }
+    } else { even.separated()? }
+    g.check(out)?
+    out
+}
+
+priv fn Descriptor.check(g: Descriptor, parts: Split) fails { Error } {
+    let known = Roots { zeros: [], poles: parts.proper.poles()?, gain: 1.0 }
+    let other = shaken(parts.proper)?
+    for at in landmarks(g.dt, known, norm1(other.a))? {
+        let want = try { g.evaluate(at)? } catch {
+            Error.AtPole => continue,
+            Error.Inaccurate { .. } => continue,
+            e => fail e,
+        }
+        let .Some((got, near)) = known_response(parts.proper, other, at)? else { continue }
+        let z = dblas.Complex { re: at.from_dc.re + at.dc, im: at.from_dc.im }
+        let (gap, size) = (0.0f64, 0.0f64)
+        for k in 0..want.len() {
+            let (sum, by) = (got[k], z)
+            for r in parts.rest {
+                sum = sum.add(by.scale(r.data[k]))
+                by = by.mul(z)
+            }
+            let doubt = near[k].sub(got[k]).abs()
+            if doubt <= 0.01 * got[k].abs() { gap = std.num.max(gap, sum.sub(want[k]).abs() - 10.0 * doubt) }
+            size = std.num.max(size, want[k].abs())
+        }
+        if !(relative(gap, size) <= CONVERSION_ACCURACY) { fail .Inaccurate { estimate: relative(gap, size) } }
+    }
+}
+
+/// Scales each equation by a power of two, which changes nothing but its units.
+priv fn Descriptor.evened_rows(g: Descriptor) -> Descriptor {
+    let n = g.states()
+    let (es, asize) = (norm1(g.e), norm1(g.a))
+    let unit = if es > 0.0 && asize > 0.0 { power(asize / es) } else { 1.0 }
+    let rows = Vec.filled(n, 1.0f64)
+    for i in 0..n {
+        let size: f64 = 0.0
+        for j in 0..n { size = std.num.max(size, std.num.max(g.e.at(i, j).abs() * unit, g.a.at(i, j).abs())) }
+        rows[i] = power(1.0 / size)
+    }
+    let (one, columns) = (Vec.filled(n, 1.0f64), Vec.filled(g.inputs(), 1.0f64))
+    Descriptor {
+        e: sided(rows, g.e, one), a: sided(rows, g.a, one), b: sided(rows, g.b, columns),
+        c: g.c.clone(), d: g.d.clone(), dt: g.dt, names: g.names.clone(),
+    }
+}
+
+/// With `w = 1 / (s - from)` the model is `D + w K (w I - M)^-1 B` for `M = -E (from E - A)^-1` and
+/// `K = C (from E - A)^-1`. What was at infinity is then at `w = 0`, an eigenvalue like any other.
+priv fn Descriptor.separated(g: Descriptor) -> Split fails { Error } {
+    let (n, m) = (g.states(), g.inputs())
+    let (es, asize) = (norm1(g.e), norm1(g.a))
+    let unit = if es > 0.0 && asize > 0.0 { power(asize / es) } else { 1.0 }
+    let (from, inverse, best) = (0.0f64, Matrix.zeros(n, n), std.f64.INFINITY)
+    for by in [1.0f64, -1.0, 0.4, -0.4, 2.7, -2.7] {
+        let shifted = g.a.scale(-1.0).add(by * unit, g.e)
+        let .Some(inv) = solve(shifted, Matrix.identity(n)) else { continue }
+        let condition = norm1(shifted) * norm1(inv)
+        if condition < best {
+            from = by * unit
+            inverse = inv.clone()
+            best = condition
+        }
+    }
+    if !best.is_finite() { fail .SingularPencil }
+    let (big, b, k) = (g.e.mul(inverse).scale(-1.0), g.b.clone(), g.c.mul(inverse))
+
+    // Brings the states at w = 0 to the front, a layer at a time.
+    let least = 10.0 * n.to_f64() * EPS * dlapack.dlange(.Frobenius, n, n, big.data, n)
+    let front: u64 = 0
+    while front < n {
+        let left = n - front
+        let (v, sizes) = left_vectors(part(big, front, front, left, left).transpose())?
+        let rank = rank_of(sizes, least)
+        if rank == left { break }
+        let turn = diagonal(Matrix.identity(front), beside(part(v, 0, rank, left, left - rank), part(v, 0, 0, left, rank)))
+        let back = turn.transpose()
+        big = back.mul(big).mul(turn)
+        b = back.mul(b)
+        k = k.mul(turn)
+        for i in front..n { for j in front..n - rank { big.data[i * n + j] = 0.0 } }
+        front = n - rank
+    }
+    let rest = n - front
+    let (nil, core, across) = (part(big, 0, 0, front, front), part(big, front, front, rest, rest), part(big, 0, front, front, rest))
+    let (b1, b2, k1, k2) = (part(b, 0, 0, front, m), part(b, front, 0, rest, m), part(k, 0, 0, k.rows, front), part(k, 0, front, k.rows, rest))
+    if front > 0 && rest > 0 {
+        // Undoes what couples the two: nil * X - X * core = -across.
+        let l = factor(core, .Continuous)?
+        let x = across.scale(-1.0).mul(l.u)
+        let (scale, ok) = dlapack.dtrsyl(.NoTrans, .NoTrans, -1.0, front, rest, nil.data, front, l.t.data, rest, mut x.data, rest)
+        if !ok || scale == 0.0 { fail .Singular }
+        x = x.scale(1.0 / scale).mul(l.u.transpose())
+        b1 = b1.add(-1.0, x.mul(b2))
+        k2 = k2.add(1.0, k1.mul(x))
+    }
+
+    // The front gives the polynomial with terms k1 * nil^i * b1 * (s - from)^i.
+    let terms: Vec<Matrix> = []
+    let (reach, size) = (b1.clone(), total(k) * total(b))
+    for i in 0..front {
+        terms.push(cleared(k1.mul(reach), 100.0 * n.to_f64() * EPS * size))
+        reach = nil.mul(reach)
+        size *= std.num.max(total(nil), 1.0)
+    }
+    let last = terms.len()
+    while last > 1 && total(terms[last - 1]) == 0.0 { last -= 1 }
+    let powers: Vec<Matrix> = []
+    for i in 0..last {
+        let next: Vec<Matrix> = [terms[last - 1 - i].clone()]
+        for r in 0..powers.len() {
+            next[r] = next[r].add(-from, powers[r])
+            next.push(powers[r].clone())
+        }
+        powers = move next
+    }
+    let direct = if powers.is_empty() { g.d.clone() } else { cleared(g.d.add(1.0, powers[0]), 100.0 * n.to_f64() * EPS * total(k) * total(b)) }
+
+    let .Some(back) = solve(core, beside(Matrix.identity(rest), b2)) else { fail .Singular }
+    let a = part(back, 0, 0, rest, rest)
+    for i in 0..rest { a.data[i * (rest + 1)] += from }
+    let model = computed(move a, part(back, 0, rest, rest, m), k2.scale(-1.0), move direct, g.dt)?
+    model.names.input = g.names.input.clone()
+    model.names.output = g.names.output.clone()
+    Split { proper: model, rest: [powers[i].clone() for i in 1..powers.len()] }
+}
+
+/// Entries no larger than `least`, which rounding alone could give, become 0.
+priv fn cleared(m: Matrix, least: f64) -> Matrix {
+    let out = m.clone()
+    for v in mut out.data { if v.abs() <= least { v = 0.0 } }
+    out
+}
+
+/// The model that takes the outputs back to the inputs, for as many of one as of the other. Improper unless `D` can be
+/// inverted. Go controlsys `Inv`.
+pub fn System.inverse(s: System) -> Descriptor fails { Error } {
+    if s.has_delay() { fail .DelayUnsupported }
+    let (n, m) = (s.states(), s.inputs())
+    if m != s.outputs() { fail .DimensionMismatch }
+    let e = diagonal(Matrix.identity(n), Matrix.zeros(m, m))
+    let out = if solve(s.d, Matrix.identity(m)) is .Some(back) {
+        let into = s.b.mul(back)
+        Descriptor.of(Matrix.identity(n), s.a.add(-1.0, into.mul(s.c)), into, back.mul(s.c).scale(-1.0), back, s.dt)?
+    } else {
+        let b = stacked(Matrix.zeros(n, m), Matrix.identity(m).scale(-1.0))
+        Descriptor.of(e, blocks(s.a, s.b, s.c, s.d), b, beside(Matrix.zeros(m, n), Matrix.identity(m)), Matrix.zeros(m, m), s.dt)?
+    }
+    out.names.input = s.names.output.clone()
+    out.names.output = s.names.input.clone()
+    out
+}
+
+/// A model for a transfer function that may be improper, without its delays, which must be zero.
+pub fn TransferFunction.descriptor(f: TransferFunction) -> Descriptor fails { Error } {
+    if total(f.delay) != 0.0 { fail .DelayUnsupported }
+    let (p, m) = (f.outputs, f.inputs)
+    let whole: Vec<Poly> = []
+    let channels: Vec<Fraction> = []
+    let length: u64 = 0
+    for c in f.channels {
+        let (over, under) = divided(c.num, c.den)?
+        length = std.num.max(length, over.degree())
+        whole.push(move over)
+        channels.push(Fraction { num: under, den: c.den.clone() })
+    }
+    let base = TransferFunction.of(p, m, move channels, f.dt)?.system()?
+    // For each input a chain x0 = u, x1 = x0', x2 = x1' and so on.
+    let k = length + 1
+    let (e, a, b, c) = (Matrix.zeros(m * k, m * k), Matrix.identity(m * k), Matrix.zeros(m * k, m), Matrix.zeros(p, m * k))
+    for j in 0..m {
+        b.data[j * k * m + j] = -1.0
+        for i in 1..k { e.data[(j * k + i) * m * k + j * k + i - 1] = 1.0 }
+        for i in 0..p {
+            let terms = whole[i * m + j].terms
+            for r in 0..terms.len() { c.data[i * m * k + j * k + r] = terms[terms.len() - 1 - r] }
+        }
+    }
+    let n = base.states()
+    Descriptor.of(diagonal(Matrix.identity(n), e), diagonal(base.a, a), stacked(base.b, b), beside(base.c, c), base.d.clone(), f.dt)?
+}
+
+/// The whole part and the rest of `num / den`.
+priv fn divided(num: Poly, den: Poly) -> (Poly, Poly) fails { Error } {
+    if num.terms.len() < den.terms.len() { return (Poly { terms: [] }, num.clone()) }
+    let (left, count) = (num.terms.clone(), num.terms.len() + 1 - den.terms.len())
+    let whole = Vec.filled(count, 0.0f64)
+    for i in 0..count {
+        whole[i] = left[i] / den.terms[0]
+        left[i] = 0.0
+        for j in 1..den.terms.len() { left[i + j] -= whole[i] * den.terms[j] }
+    }
+    for v in whole { if !v.is_finite() { fail .Overflow } }
+    for v in left { if !v.is_finite() { fail .Overflow } }
+    (trimmed(whole), trimmed(left))
+}
+
+/// The transfer function of the model, improper or not.
+pub fn Descriptor.transfer_function(g: Descriptor) -> TransferFunction fails { Error } {
+    let parts = g.split()?
+    let f = parts.proper.transfer_function()?
+    let last = parts.rest.len()
+    let channels: Vec<Fraction> = []
+    for k in 0..f.channels.len() {
+        let growing = [parts.rest[last - 1 - r].data[k] for r in 0..last]
+        growing.push(0.0)
+        channels.push(Fraction { num: f.channels[k].num.add(1.0, f.channels[k].den.mul(trimmed(growing))), den: f.channels[k].den.clone() })
+    }
+    TransferFunction.of(f.outputs, f.inputs, move channels, f.dt)?
+}

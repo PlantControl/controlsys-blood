@@ -1,0 +1,99 @@
+/// Models in a grid, such as one for each value of a parameter.
+namespace controlsys
+
+/// A grid of models with the same inputs, outputs, sample time and signal names, whose places may be empty. They lie in
+/// the order in which the last index moves fastest. Go controlsys `ModelArray`.
+@derive(std.Eq, std.Show)
+pub struct ModelArray { priv shape: Vec<u64>, priv models: Vec<Option<System>> }
+
+pub fn ModelArray.of(shape: [u64], move models: Vec<Option<System>>) -> ModelArray fails { Error } {
+    let size: u64 = 1
+    for n in shape { size *= n }
+    if shape.is_empty() || size == 0 || models.len() != size { fail .DimensionMismatch }
+    let first: Option<System> = .None
+    for m in models {
+        let .Some(s) = m else { continue }
+        if first is .Some(f) { check_alike(f, s)? } else { first = .Some(s.clone()) }
+    }
+    if first is .None { fail .VoidModel }
+    ModelArray { shape: shape.to_vec(), models }
+}
+
+priv fn check_alike(s: System, t: System) fails { Error } {
+    if s.dt != t.dt { fail .DomainMismatch }
+    if s.inputs() != t.inputs() || s.outputs() != t.outputs() { fail .DimensionMismatch }
+    if s.names.input != t.names.input || s.names.output != t.names.output { fail .UnknownName }
+}
+
+pub fn ModelArray.shape(a: ModelArray) -> Vec<u64> { a.shape.clone() }
+pub fn ModelArray.len(a: ModelArray) -> u64 { a.models.len() }
+
+/// The number of the place with these indices.
+priv fn ModelArray.place_of(a: ModelArray, index: [u64]) -> u64 fails { Error } {
+    if index.len() != a.shape.len() { fail .DimensionMismatch }
+    let at: u64 = 0
+    for k in 0..index.len() {
+        if index[k] >= a.shape[k] { fail .InvalidIndex }
+        at = at * a.shape[k] + index[k]
+    }
+    at
+}
+
+pub fn ModelArray.has_model(a: ModelArray, index: [u64]) -> bool fails { Error } { a.models[a.place_of(index)?] is .Some(_) }
+
+/// The model at a place, or `VoidModel` if it is empty.
+pub fn ModelArray.model(a: ModelArray, index: [u64]) -> System fails { Error } {
+    let .Some(s) = a.models[a.place_of(index)?] else { fail .VoidModel }
+    s.clone()
+}
+
+/// The models whose numbers these are, counted through the whole grid, in one row.
+pub fn ModelArray.select(a: ModelArray, which: [u64]) -> ModelArray fails { Error } {
+    let models: Vec<Option<System>> = []
+    for k in which {
+        if k >= a.models.len() { fail .InvalidIndex }
+        models.push(a.models[k].clone())
+    }
+    ModelArray.of([which.len()], move models)?
+}
+
+/// Lays grids of one shape along a new first index.
+pub fn stack_arrays(arrays: [ModelArray]) -> ModelArray fails { Error } {
+    if arrays.is_empty() { fail .DimensionMismatch }
+    let shape: Vec<u64> = [arrays.len()]
+    for n in arrays[0].shape { shape.push(n) }
+    let models: Vec<Option<System>> = []
+    for a in arrays {
+        if a.shape != arrays[0].shape { fail .DimensionMismatch }
+        for m in a.models { models.push(m.clone()) }
+    }
+    ModelArray.of(shape, move models)?
+}
+
+/// Lays grids after one another along their first index, in which they may differ.
+pub fn concat_arrays(arrays: [ModelArray]) -> ModelArray fails { Error } {
+    if arrays.is_empty() { fail .DimensionMismatch }
+    let shape = arrays[0].shape.clone()
+    shape[0] = 0
+    let models: Vec<Option<System>> = []
+    for a in arrays {
+        if a.shape[1..a.shape.len()].to_vec() != shape[1..shape.len()].to_vec() { fail .DimensionMismatch }
+        shape[0] += a.shape[0]
+        for m in a.models { models.push(m.clone()) }
+    }
+    ModelArray.of(shape, move models)?
+}
+
+/// The response of every model, in the order of the grid, with nothing for an empty place.
+pub fn ModelArray.frequency_response(a: ModelArray, omega: [f64]) -> Vec<Option<FrequencyResponse>> fails { Error } {
+    let out: Vec<Option<FrequencyResponse>> = []
+    for m in a.models { out.push(if m is .Some(s) { .Some(s.frequency_response(omega)?) } else { .None }) }
+    out
+}
+
+/// The step response of every model, in the order of the grid, with nothing for an empty place.
+pub fn ModelArray.step(a: ModelArray, grid: Grid) -> Vec<Option<TimeResponse>> fails { Error } {
+    let out: Vec<Option<TimeResponse>> = []
+    for m in a.models { out.push(if m is .Some(s) { .Some(s.step(grid)?) } else { .None }) }
+    out
+}

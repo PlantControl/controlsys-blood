@@ -1,0 +1,32 @@
+namespace controlsys
+
+test "a grid of models gives the responses of its models" {
+    let (s, t) = (scalar(-1.0, 1.0, 1.0, 0.0, 0.0)?, scalar(-2.0, 1.0, 3.0, 1.0, 0.0)?)
+    let a = ModelArray.of([2, 2], [.Some(s.clone()), .None, .Some(t.clone()), .Some(s.clone())])?
+    assert a.model([1, 0])? == t
+    assert !a.has_model([0, 1])?
+    assert (try { let _ = a.model([0, 1])?; false } catch { e => e == Error.VoidModel })
+    let r = a.frequency_response([1.0, 2.0])?
+    assert r.len() == 4
+    assert r[1] is .None
+    assert r[2] == .Some(t.frequency_response([1.0, 2.0])?)
+    assert a.step(.Until { end: 1.0 })?[3] == .Some(s.step(.Until { end: 1.0 })?)
+    let both = stack_arrays([a.clone(), a.clone()])?
+    assert both.shape() == [2, 2, 2]
+    assert both.model([1, 1, 0])? == t
+    let row = a.select([2, 1])?
+    let long = concat_arrays([row.clone(), row.clone(), a.select([0])?])?
+    assert long.shape() == [5]
+    assert long.model([2])? == t
+}
+
+test "grids of models that differ in their signals are refused" {
+    let (s, t) = (scalar(-1.0, 1.0, 1.0, 0.0, 0.0)?, scalar(-1.0, 1.0, 1.0, 0.0, 0.1)?)
+    assert (try { let _ = ModelArray.of([2], [.Some(s.clone()), .Some(t)])?; false } catch { e => e == Error.DomainMismatch })
+    assert (try { let _ = ModelArray.of([2], [.Some(s.clone()), .Some(System.gain(Matrix.zeros(1, 2), 0.0)?)])?; false } catch { e => e == Error.DimensionMismatch })
+    assert (try { let _ = ModelArray.of([1], [.None])?; false } catch { e => e == Error.VoidModel })
+    assert (try { let _ = ModelArray.of([3], [.Some(s.clone())])?; false } catch { e => e == Error.DimensionMismatch })
+    let a = ModelArray.of([1], [.Some(s)])?
+    assert (try { let _ = a.model([1])?; false } catch { e => e == Error.InvalidIndex })
+    assert (try { let _ = a.model([0, 0])?; false } catch { e => e == Error.DimensionMismatch })
+}

@@ -44,6 +44,8 @@ pub enum Error {
     NotInvertible,
     /// A frequency that is negative, NaN or infinite, or beyond what the sample time allows.
     InvalidFrequency,
+    /// Frequency responses at different frequencies, where they must be the same.
+    GridMismatch,
     /// A pole that has to move and that no input moves.
     Uncontrollable,
     /// A pole asked for more often than the inputs can give it.
@@ -55,6 +57,12 @@ pub enum Error {
     NegativeDelay,
     /// A delay that is not a whole number of samples.
     FractionalDelay,
+    /// A descriptor model whose equations do not settle its states, because `s E - A` is singular for every `s`.
+    SingularPencil,
+    /// A place in a model array without a model.
+    VoidModel,
+    /// Two physical ports of different kinds or sizes, or joined in a way that leaves a node with one port.
+    InvalidJoint,
     /// A model with delays where the operation allows none.
     DelayUnsupported,
     /// A polynomial that is zero where it must not be, as a denominator or where roots are asked for.

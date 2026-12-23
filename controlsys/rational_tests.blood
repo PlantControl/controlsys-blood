@@ -115,3 +115,12 @@ test "a fraction far from the origin overflows only if its value does" {
     let f = TransferFunction.single([2.0, 0.0, 0.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0, 1.0], 0.0)?
     assert (f.response_at(at(1e200, 0.0))?[0].re - 2.0).abs() <= 1e-15
 }
+
+test "integrators in a row are found whatever states hold them" {
+    // Rounding moves three poles at 0 about 1e-5 apart once the states are mixed.
+    let t = matrix(3, 3, [0.8, 0.6, 0.0, -0.6, 0.8, 0.3, 0.1, 0.2, 1.0])
+    let s = System.of(matrix(3, 3, [0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]), matrix(3, 1, [0.0, 0.0, 1.0]), matrix(1, 3, [5.0, 0.0, 0.0]), matrix(1, 1, [0.0]), 0.0)?
+    let f = s.change_states(t)?.transfer_function()?.channel(0, 0)
+    assert off(Matrix { rows: 1, cols: 4, data: f.den.coefficients() }, [1.0, 0.0, 0.0, 0.0]) <= 1e-14
+    assert off(Matrix { rows: 1, cols: 1, data: f.num.coefficients() }, [5.0]) <= 1e-13
+}

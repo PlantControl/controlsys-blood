@@ -1,0 +1,243 @@
+/// Models known only by their response at a list of frequencies.
+namespace controlsys
+
+/// How near two frequencies are, relative to their size when above 1, to count as the same.
+priv const SAME_FREQUENCY: f64 = 1e-12
+/// How near the curve must come to -1, relative to its size when above 1, to count as passing through it.
+priv const ON_CURVE: f64 = 1e-10
+
+/// A measured response. `values` holds one matrix by rows after another, in the order of `omega`, which must rise.
+pub fn FrequencyResponse.of(omega: [f64], outputs: u64, inputs: u64, values: [dblas.Complex], dt: f64) -> FrequencyResponse fails { Error } {
+    if !dt.is_finite() || dt < 0.0 { fail .InvalidSampleTime }
+    if omega.is_empty() || outputs == 0 || inputs == 0 || values.len() != omega.len() * outputs * inputs { fail .DimensionMismatch }
+    for v in values { if !v.re.is_finite() || !v.im.is_finite() { fail .NotFinite } }
+    let out = FrequencyResponse { dt, omega: omega.to_vec(), outputs, inputs, values: values.to_vec() }
+    out.check_order()?
+    out
+}
+
+/// The questions that follow a curve from one frequency to the next need them in order.
+priv fn FrequencyResponse.check_order(r: FrequencyResponse) fails { Error } {
+    let last: f64 = -1.0
+    for w in r.omega {
+        if !w.is_finite() || w <= last || w < 0.0 { fail .InvalidFrequency }
+        last = w
+    }
+    if r.dt > 0.0 && last > std.f64.PI / r.dt * (1.0 + ON_CURVE) { fail .InvalidFrequency }
+}
+
+pub fn FrequencyResponse.inputs(r: FrequencyResponse) -> u64 { r.inputs }
+pub fn FrequencyResponse.outputs(r: FrequencyResponse) -> u64 { r.outputs }
+pub fn FrequencyResponse.sample_time(r: FrequencyResponse) -> f64 { r.dt }
+
+/// The responses at the frequencies with these numbers, in the order given.
+pub fn FrequencyResponse.select_frequencies(r: FrequencyResponse, which: [u64]) -> FrequencyResponse fails { Error } {
+    let size = r.outputs * r.inputs
+    let values: Vec<dblas.Complex> = []
+    for k in which {
+        if k >= r.omega.len() { fail .InvalidIndex }
+        for v in r.values[k * size..(k + 1) * size] { values.push(v) }
+    }
+    FrequencyResponse { dt: r.dt, omega: [r.omega[k] for k in which], outputs: r.outputs, inputs: r.inputs, values }
+}
+
+/// The part from `low` to `high`, both included.
+pub fn FrequencyResponse.within(r: FrequencyResponse, low: f64, high: f64) -> FrequencyResponse fails { Error } {
+    let which: Vec<u64> = []
+    for k in 0..r.omega.len() { if r.omega[k] >= low && r.omega[k] <= high { which.push(k) } }
+    if which.is_empty() { fail .InvalidFrequency }
+    r.select_frequencies(which)?
+}
+
+/// Chosen inputs and outputs, by number.
+pub fn FrequencyResponse.select_channels(r: FrequencyResponse, inputs: [u64], outputs: [u64]) -> FrequencyResponse fails { Error } {
+    for j in inputs { if j >= r.inputs { fail .InvalidIndex } }
+    for i in outputs { if i >= r.outputs { fail .InvalidIndex } }
+    let values: Vec<dblas.Complex> = []
+    for k in 0..r.omega.len() { for i in outputs { for j in inputs { values.push(r.at(k, i, j)) } } }
+    FrequencyResponse { dt: r.dt, omega: r.omega.clone(), outputs: outputs.len(), inputs: inputs.len(), values }
+}
+
+/// Appends the higher frequencies of `next`. Go controlsys `FRDConcat`.
+pub fn FrequencyResponse.join(r: FrequencyResponse, next: FrequencyResponse) -> FrequencyResponse fails { Error } {
+    if r.dt != next.dt { fail .DomainMismatch }
+    if r.outputs != next.outputs || r.inputs != next.inputs { fail .DimensionMismatch }
+    let (omega, values) = (r.omega.clone(), r.values.clone())
+    for w in next.omega { omega.push(w) }
+    for v in next.values { values.push(v) }
+    FrequencyResponse.of(omega, r.outputs, r.inputs, values, r.dt)?
+}
+
+/// Every entry changed by `change`, which is given its frequency too.
+pub fn FrequencyResponse.map(r: FrequencyResponse, change: (f64, dblas.Complex) -> dblas.Complex) -> FrequencyResponse fails { Error } {
+    let values: Vec<dblas.Complex> = []
+    let size = r.outputs * r.inputs
+    for k in 0..r.omega.len() { for v in r.values[k * size..(k + 1) * size] { values.push(change(r.omega[k], v)) } }
+    FrequencyResponse.of(r.omega, r.outputs, r.inputs, values, r.dt)?
+}
+
+/// The largest singular value among the listed frequencies, and where it is.
+pub fn FrequencyResponse.peak_gain(r: FrequencyResponse) -> Peak fails { Error } {
+    let sigma = r.singular_values()?
+    let best = Peak { gain: 0.0, frequency: if r.omega.is_empty() { 0.0 } else { r.omega[0] } }
+    for k in 0..sigma.rows { if sigma.cols > 0 && sigma.at(k, 0) > best.gain { best = Peak { gain: sigma.at(k, 0), frequency: r.omega[k] } } }
+    best
+}
+
+priv fn check_grids(a: FrequencyResponse, b: FrequencyResponse) fails { Error } {
+    if a.dt != b.dt { fail .DomainMismatch }
+    if a.omega.len() != b.omega.len() { fail .GridMismatch }
+    for k in 0..a.omega.len() {
+        if !((a.omega[k] - b.omega[k]).abs() <= SAME_FREQUENCY * std.num.max(1.0, a.omega[k].abs())) { fail .GridMismatch }
+    }
+}
+
+/// `first` feeds `second`. Go controlsys `FRDSeries`.
+pub fn series_responses(first: FrequencyResponse, second: FrequencyResponse) -> FrequencyResponse fails { Error } {
+    check_grids(first, second)?
+    if first.outputs != second.inputs { fail .DimensionMismatch }
+    let values: Vec<dblas.Complex> = []
+    for k in 0..first.omega.len() { for v in product_at(second, first, k) { values.push(v) } }
+    finite_response(first, second.outputs, first.inputs, move values)?
+}
+
+/// The sum of two responses. Go controlsys `FRDParallel`.
+pub fn parallel_responses(a: FrequencyResponse, b: FrequencyResponse) -> FrequencyResponse fails { Error } {
+    check_grids(a, b)?
+    if a.outputs != b.outputs || a.inputs != b.inputs { fail .DimensionMismatch }
+    finite_response(a, a.outputs, a.inputs, [a.values[k].add(b.values[k]) for k in 0..a.values.len()])?
+}
+
+/// Closes a loop with `controller` from the outputs of `plant` to its inputs. Go controlsys `FRDFeedback`.
+pub fn feedback_responses(plant: FrequencyResponse, controller: FrequencyResponse, sign: Sign) -> FrequencyResponse fails { Error } {
+    check_grids(plant, controller)?
+    let (p, m) = (plant.outputs, plant.inputs)
+    if controller.inputs != p || controller.outputs != m { fail .DimensionMismatch }
+    let factor = if sign is .Negative { 1.0f64 } else { -1.0 }
+    let values: Vec<dblas.Complex> = []
+    for k in 0..plant.omega.len() {
+        // (I + G K) Y = G. Its transpose with the smaller of the two products is as good, and cannot drown I.
+        let wide = p <= m
+        let n = if wide { p } else { m }
+        let loop_gain = if wide { product_at(plant, controller, k) } else { product_at(controller, plant, k) }
+        let lhs = [loop_gain[if wide { i } else { (i % n) * n + i / n }].scale(factor) for i in 0..n * n]
+        for i in 0..n { lhs[i * n + i] = lhs[i * n + i].add(dblas.Complex.one()) }
+        let count = if wide { m } else { p }
+        let x = [if wide { plant.at(k, i / m, i % m) } else { plant.at(k, i % p, i / p) } for i in 0..p * m]
+        let step = try { settle(n, count, lhs, mut x)? } catch { Error.AtPole => fail Error.AlgebraicLoop, e => fail e }
+        let (moved, size) = (0.0f64, 0.0f64)
+        for i in 0..p * m {
+            moved += step[i].abs()
+            size += x[i].abs()
+        }
+        if !(relative(moved, size) <= ACCURACY) { fail .AlgebraicLoop }
+        for i in 0..p { for j in 0..m { values.push(x[if wide { i * m + j } else { j * p + i }]) } }
+    }
+    finite_response(plant, p, m, move values)?
+}
+
+/// `a * b` at frequency number `k`.
+priv fn product_at(a: FrequencyResponse, b: FrequencyResponse, k: u64) -> Vec<dblas.Complex> {
+    let out = Vec.filled(a.outputs * b.inputs, dblas.Complex.zero())
+    for i in 0..a.outputs {
+        for r in 0..a.inputs { for j in 0..b.inputs { out[i * b.inputs + j] = out[i * b.inputs + j].add(a.at(k, i, r).mul(b.at(k, r, j))) } }
+    }
+    out
+}
+
+/// Values worked out at the frequencies of `like`.
+priv fn finite_response(like: FrequencyResponse, outputs: u64, inputs: u64, move values: Vec<dblas.Complex>) -> FrequencyResponse fails { Error } {
+    for v in values { if !v.abs1().is_finite() { fail .Overflow } }
+    FrequencyResponse { dt: like.dt, omega: like.omega.clone(), outputs, inputs, values }
+}
+
+/// The margins of a loop by rising frequency, as in `Margins`, but without a verdict on its stability.
+@derive(std.Eq, std.Show)
+pub struct Crossovers { pub gain: Vec<Crossover>, pub phase: Vec<Crossover> }
+
+pub fn Crossovers.nearest_gain(c: Crossovers) -> Option<Crossover> { least(c.gain) }
+pub fn Crossovers.nearest_phase(c: Crossovers) -> Option<Crossover> { least(c.phase) }
+
+/// Reads the margins between the listed frequencies, taking gain in decibels and phase as straight lines over the
+/// logarithm of the frequency. The frequencies must be close enough to follow the phase. Go controlsys `FRDMargin`.
+pub fn FrequencyResponse.crossovers(r: FrequencyResponse) -> Crossovers fails { Error } {
+    r.check_order()?
+    if r.inputs != 1 || r.outputs != 1 { fail .NotSingleLoop }
+    if r.omega.len() < 2 { fail .GridMismatch }
+    let (db, phase) = (r.gain_db(0, 0), r.phase_deg(0, 0))
+    let (gain, margins): (Vec<Crossover>, Vec<Crossover>) = ([], [])
+    for k in 0..r.omega.len() - 1 {
+        if !db[k].is_finite() || !db[k + 1].is_finite() { continue }
+        let last = k + 2 == r.omega.len()
+        // Every odd multiple of 180 degrees is one, as is -540.
+        let (low, high) = (std.num.min(phase[k], phase[k + 1]), std.num.max(phase[k], phase[k + 1]))
+        let level = ((low + 180.0) / 360.0).ceil() * 360.0 - 180.0
+        while level <= high {
+            if crosses(phase[k], phase[k + 1], level, last) is .Some(t) {
+                gain.push(Crossover { margin: -(db[k] + t * (db[k + 1] - db[k])), frequency: r.between(k, t) })
+            }
+            level += 360.0
+        }
+        if crosses(db[k], db[k + 1], 0.0, last) is .Some(t) {
+            let angle = phase[k] + t * (phase[k + 1] - phase[k]) + 180.0
+            margins.push(Crossover { margin: angle - 360.0 * (angle / 360.0 - 0.5).ceil(), frequency: r.between(k, t) })
+        }
+    }
+    Crossovers { gain, phase: margins }
+}
+
+/// How far from `a` to `b` the level lies. Its start belongs to a stretch, its end only to the last one.
+priv fn crosses(a: f64, b: f64, level: f64, last: bool) -> Option<f64> {
+    if a == level { return if b == level { .None } else { .Some(0.0) } }
+    if b == level { return if last { .Some(1.0) } else { .None } }
+    if (a < level) == (b < level) { .None } else { .Some((level - a) / (b - a)) }
+}
+
+/// The frequency a part `t` of the way from number `k` to the next.
+priv fn FrequencyResponse.between(r: FrequencyResponse, k: u64, t: f64) -> f64 {
+    let (a, b) = (r.omega[k], r.omega[k + 1])
+    if t == 0.0 || a == 0.0 { return a + t * (b - a) }
+    a * std.f64.pow(b / a, t)
+}
+
+/// How often the Nyquist curve goes clockwise around -1. For a loop whose open form is stable, that is how many
+/// unstable poles negative feedback gives it; otherwise the unstable poles of the open form add to it. The curve is
+/// closed around as many integrators as its slope at the lowest frequency shows. Fails with `AtPole` if it passes
+/// through -1, where the closed loop has a pole on the stability boundary. Go controlsys `(*FRD).Nyquist`.
+pub fn FrequencyResponse.encirclements(r: FrequencyResponse) -> i64 fails { Error } {
+    r.check_order()?
+    if r.inputs != 1 || r.outputs != 1 { fail .NotSingleLoop }
+    let curve = [v.conj() for v in r.values]
+    curve.reverse()
+    for v in arc(r) { curve.push(v) }
+    for v in r.values { curve.push(v) }
+    let turns: f64 = 0.0
+    for k in 0..curve.len() {
+        let (a, b) = (curve[k].add(dblas.Complex.one()), curve[(k + 1) % curve.len()].add(dblas.Complex.one()))
+        let d = b.sub(a)
+        let length = d.re * d.re + d.im * d.im
+        let along = if length > 0.0 { std.num.min(std.num.max(-(a.re * d.re + a.im * d.im) / length, 0.0), 1.0) } else { 0.0 }
+        let size = std.num.max(1.0, std.num.max(a.abs(), b.abs()))
+        if a.add(d.scale(along)).abs() <= ON_CURVE * size { fail .AtPole }
+        turns += std.f64.atan2(a.re * b.im - a.im * b.re, a.re * b.re + a.im * b.im)
+    }
+    (-turns / (2.0 * std.f64.PI)).round().to_i64()
+}
+
+/// Where the curve goes as the frequency passes 0 around `n` integrators: `n` half turns clockwise.
+priv fn arc(r: FrequencyResponse) -> Vec<dblas.Complex> {
+    if r.omega.len() < 2 || r.omega[0] == 0.0 || r.values[0].abs() == 0.0 || r.values[1].abs() == 0.0 { return [] }
+    let slope = std.f64.ln(r.values[1].abs() / r.values[0].abs()) / std.f64.ln(r.omega[1] / r.omega[0])
+    let n = (-slope).round()
+    if n < 1.0 { return [] }
+    let start = std.f64.atan2(r.values[0].im, r.values[0].re)
+    let whole = 2.0 * std.f64.PI
+    let turn = 2.0 * start + whole * ((-n * std.f64.PI - 2.0 * start) / whole).round()
+    let count = std.num.max((turn.abs() * 50.0 / std.f64.PI).ceil(), 2.0).to_u64()
+    let out: Vec<dblas.Complex> = []
+    for i in 1..count {
+        let (sin, cos) = std.f64.sin_cos(-start + turn * i.to_f64() / count.to_f64())
+        out.push(dblas.Complex { re: r.values[0].abs() * cos, im: r.values[0].abs() * sin })
+    }
+    out
+}

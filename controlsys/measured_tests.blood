@@ -1,0 +1,76 @@
+namespace controlsys
+
+test "margins and encirclements of sampled loops match Go controlsys" {
+    for t in sampled_fixtures() {
+        let r = TransferFunction.single(t.num, t.den, 0.0)?.frequency_response(t.omega)?
+        let c = r.crossovers()?
+        if c.nearest_gain() is .Some(g) {
+            assert (g.margin - t.gain).abs() <= 1e-10
+            assert (g.frequency / t.gain_at - 1.0).abs() <= 1e-10
+        } else { assert t.gain == -1.0 }
+        if c.nearest_phase() is .Some(g) {
+            assert (g.margin - t.phase).abs() <= 1e-10
+            assert (g.frequency / t.phase_at - 1.0).abs() <= 1e-10
+        } else { assert t.phase == -1.0 }
+        assert r.encirclements()? == t.turns
+    }
+}
+
+test "encirclements count the unstable poles that feedback adds" {
+    let omega = [std.f64.pow(10.0, -3.0 + 0.05 * k.to_f64()) for k in 0..121u64]
+    for gain in [1.0f64, 5.0, 7.0, 30.0] {
+        // 1 / (s (s + 1) (s + 2)) loses its stability at a gain of 6, by one pair of poles.
+        let s = TransferFunction.single([gain], [1.0, 3.0, 2.0, 0.0], 0.0)?.system()?
+        assert s.frequency_response(omega)?.encirclements()? == (if gain > 6.0 { 2i64 } else { 0i64 })
+        // 1 / (s - 1) gets stable above a gain of 1.
+        let t = scalar(1.0, 1.0, gain + 1.0, 0.0, 0.0)?
+        assert t.frequency_response(omega)?.encirclements()? == -1i64
+    }
+}
+
+test "connecting sampled models equals sampling the connected model" {
+    let omega = [0.0f64, 0.1, 1.0, 7.0]
+    for dt in [0.0f64, 0.1] {
+        let (g, k) = (wide_model(dt)?, System.of(noise(2, 2, 5.0).scale(0.2), noise(2, 2, 6.0), noise(3, 2, 7.0), noise(3, 2, 8.0), dt)?)
+        let (rg, rk) = (g.frequency_response(omega)?, k.frequency_response(omega)?)
+        assert off(flat(series_responses(rg, rk)?.values), flat(series(g, k)?.frequency_response(omega)?.values).data) <= 1e-13
+        assert off(flat(parallel_responses(rg, rg)?.values), flat(parallel(g, g)?.frequency_response(omega)?.values).data) <= 1e-13
+        for sign in [Sign.Negative, Sign.Positive] {
+            assert off(flat(feedback_responses(rg, rk, sign)?.values), flat(feedback(g, k, sign)?.frequency_response(omega)?.values).data) <= 1e-12
+            // The other way round there are more outputs than inputs.
+            assert off(flat(feedback_responses(rk, rg, sign)?.values), flat(feedback(k, g, sign)?.frequency_response(omega)?.values).data) <= 1e-12
+        }
+    }
+}
+
+test "sampled models are cut, joined and changed" {
+    let r = wide_model(0.0)?.frequency_response([0.1, 1.0, 2.0, 5.0])?
+    assert r.within(0.5, 3.0)?.frequencies() == [1.0, 2.0]
+    assert r.within(0.1, 1.0)?.join(r.within(2.0, 5.0)?)? == r
+    assert r.select_channels([2], [1])?.at(3, 0, 0) == r.at(3, 1, 2)
+    let double = r.map({ (_w: f64, v: dblas.Complex) -> dblas.Complex => v.scale(2.0) })?
+    assert double.at(1, 1, 1) == r.at(1, 1, 1).scale(2.0)
+    let peak = r.peak_gain()?
+    assert peak.gain == r.singular_values()?.at([k for k in 0..4u64 if r.omega[k] == peak.frequency][0], 0)
+}
+
+test "malformed measurements are refused" {
+    let one = at(1.0, 0.0)
+    assert (try { let _ = FrequencyResponse.of([1.0, 1.0], 1, 1, [one, one], 0.0)?; false } catch { e => e == Error.InvalidFrequency })
+    assert (try { let _ = FrequencyResponse.of([-1.0], 1, 1, [one], 0.0)?; false } catch { e => e == Error.InvalidFrequency })
+    assert (try { let _ = FrequencyResponse.of([4.0], 1, 1, [one], 1.0)?; false } catch { e => e == Error.InvalidFrequency })
+    assert (try { let _ = FrequencyResponse.of([1.0], 1, 2, [one], 0.0)?; false } catch { e => e == Error.DimensionMismatch })
+    let (a, b) = (FrequencyResponse.of([1.0], 1, 1, [one], 0.0)?, FrequencyResponse.of([2.0], 1, 1, [one], 0.0)?)
+    assert (try { let _ = series_responses(a, b)?; false } catch { e => e == Error.GridMismatch })
+    assert (try { let _ = feedback_responses(a, a, .Positive)?; false } catch { e => e == Error.AlgebraicLoop })
+    // The curve runs through -1.
+    let through = FrequencyResponse.of([1.0, 2.0], 1, 1, [at(-1.0, -1.0), at(-1.0, 1.0)], 0.0)?
+    assert (try { let _ = through.encirclements()?; false } catch { e => e == Error.AtPole })
+}
+
+test "feedback on a sampled model holds at a loop gain that swamps 1" {
+    // Two outputs added up and fed back to one input: each output is g / (1 + 2 g).
+    let g = FrequencyResponse.of([1.0], 2, 1, [at(1e17, 0.0), at(1e17, 0.0)], 0.0)?
+    let k = FrequencyResponse.of([1.0], 1, 2, [at(1.0, 0.0), at(1.0, 0.0)], 0.0)?
+    assert off(flat(feedback_responses(g, k, .Negative)?.values), [0.5, 0.0, 0.5, 0.0]) <= 1e-15
+}

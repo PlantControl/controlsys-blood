@@ -1,0 +1,103 @@
+namespace controlsys
+
+/// `s` with equations added that hide or show powers of `s`, all mixed so that nothing is left to see by eye.
+priv fn tangled(s: System, e: Matrix, b: Matrix, c: Matrix) -> Descriptor fails { Error } {
+    let k = e.rows
+    let n = s.states() + k
+    let (p, q) = (noise(n, n, 0.7).add(2.0, Matrix.identity(n)), noise(n, n, 1.9).add(2.0, Matrix.identity(n)))
+    Descriptor.of(
+        p.mul(diagonal(Matrix.identity(s.states()), e)).mul(q), p.mul(diagonal(s.a, Matrix.identity(k))).mul(q),
+        p.mul(stacked(s.b, b)), beside(s.c, c).mul(q), s.d.clone(), s.dt,
+    )?
+}
+
+/// `E` for a chain in which each unknown is the rate of the one before.
+priv fn rate_chain(k: u64) -> Matrix {
+    let e = Matrix.zeros(k, k)
+    for i in 1..k { e.data[i * k + i - 1] = 1.0 }
+    e
+}
+
+priv fn explicit(dt: f64) -> System fails { Error } {
+    let a = noise(4, 4, 0.2).scale(0.3).add(if dt == 0.0 { -1.0 } else { 0.2 }, Matrix.identity(4))
+    System.of(a, noise(4, 2, 1.0), noise(2, 4, 2.0), noise(2, 2, 3.0), dt)?
+}
+
+test "a singular E with a bounded response gives the explicit model with the same response" {
+    let omega = [0.0f64, 0.1, 1.0, 10.0, 31.0]
+    for dt in [0.0f64, 0.1] {
+        let s = explicit(dt)?
+        // The rates of the last three unknowns reach no output, so the chain adds only its first, -u.
+        let g = tangled(s, rate_chain(3), noise(3, 2, 4.0), Matrix.zeros(2, 3))?
+        assert g.is_proper()?
+        let t = g.system()?
+        assert t.states() == 4
+        assert differ(t, s, omega)? <= 1e-10
+        assert off(flat(g.frequency_response(omega)?.values), flat(s.frequency_response(omega)?.values).data) <= 1e-10
+        assert worst_match(g.poles()?, s.poles()?, 1.0) <= 1e-10
+    }
+}
+
+test "algebraic equations add to D" {
+    let s = explicit(0.0)?
+    let (b, c) = (noise(2, 2, 4.0), noise(2, 2, 5.0))
+    let g = tangled(s, Matrix.zeros(2, 2), b, c)?
+    assert off(g.system()?.d, s.d.add(-1.0, c.mul(b)).data) <= 1e-12
+}
+
+test "what grows with the frequency is found, term by term" {
+    // (s^3 + 2) / (s + 1) = s^2 - s + 1 + 1 / (s + 1)
+    let f = TransferFunction.single([1.0, 0.0, 0.0, 2.0], [1.0, 1.0], 0.0)?
+    let g = f.descriptor()?
+    assert !g.is_proper()?
+    assert (try { let _ = g.system()?; false } catch { e => e == Error.Improper })
+    let parts = g.split()?
+    assert parts.rest.len() == 2
+    assert (parts.rest[0].at(0, 0) + 1.0).abs() <= 1e-14
+    assert (parts.rest[1].at(0, 0) - 1.0).abs() <= 1e-14
+    assert (parts.proper.d.at(0, 0) - 1.0).abs() <= 1e-14
+    let back = g.transfer_function()?.channel(0, 0)
+    assert off(Matrix { rows: 1, cols: 4, data: back.num.coefficients() }, [1.0, 0.0, 0.0, 2.0]) <= 1e-13
+
+    let s = explicit(0.0)?
+    let mixed = tangled(s, rate_chain(3), noise(3, 2, 4.0), noise(2, 3, 5.0))?.split()?
+    assert mixed.rest.len() == 2
+    // x0 = -b0 and x2 = -(b2 + s b1 + s^2 b0) for the rows of b.
+    let (b, c) = (noise(3, 2, 4.0), noise(2, 3, 5.0))
+    assert off(mixed.rest[1], part(c, 0, 2, 2, 1).mul(part(b, 0, 0, 1, 2)).scale(-1.0).data) <= 1e-11
+}
+
+test "an E that can be inverted keeps the states and their names" {
+    let s = System.of(matrix(2, 2, [0.0, 1.0, -4.0, -1.0]), matrix(2, 1, [0.0, 1.0]), matrix(1, 2, [1.0, 0.0]), matrix(1, 1, [0.0]), 0.0)?
+    s.set_state_names(["x", "v"])?
+    let g = s.descriptor()?
+    assert g.system()? == s
+    let heavy = Descriptor.of(matrix(2, 2, [1.0, 0.0, 0.0, 2.0]), s.a.clone(), s.b.clone(), s.c.clone(), s.d.clone(), 0.0)?
+    assert heavy.system()?.a.data == [0.0, 1.0, -2.0, -0.5]
+}
+
+test "a model times its inverse is 1, proper or not" {
+    let s = explicit(0.0)?
+    let one: Vec<f64> = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    let flatter = System.of(s.a.clone(), s.b.clone(), s.c.clone(), matrix(2, 2, [1.0, 2.0, 2.0, 4.0]), 0.0)?
+    for t in [s.clone(), flatter] {
+        let back = t.inverse()?
+        for w in [0.1f64, 1.0, 9.0] {
+            let product = series_responses(t.frequency_response([w])?, back.frequency_response([w])?)?
+            assert off(flat(product.values), one) <= 1e-12
+        }
+    }
+    assert s.inverse()?.is_proper()?
+    let lag = scalar(-1.0, 1.0, 1.0, 0.0, 0.0)?.inverse()?
+    assert !lag.is_proper()?
+    let f = lag.transfer_function()?.channel(0, 0)
+    assert off(Matrix { rows: 1, cols: 2, data: f.num.scale(1.0 / f.den.coefficients()[0]).coefficients() }, [1.0, 1.0]) <= 1e-14
+}
+
+test "descriptor models that settle nothing are refused" {
+    let g = Descriptor.of(Matrix.zeros(1, 1), Matrix.zeros(1, 1), Matrix.identity(1), Matrix.identity(1), Matrix.zeros(1, 1), 0.0)?
+    assert (try { let _ = g.split()?; false } catch { e => e == Error.SingularPencil })
+    assert (try { let _ = System.gain(Matrix.zeros(1, 1), 0.0)?.inverse()?.split()?; false } catch { e => e == Error.SingularPencil })
+    assert (try { let _ = Descriptor.of(Matrix.zeros(2, 2), Matrix.zeros(1, 1), Matrix.identity(1), Matrix.identity(1), Matrix.zeros(1, 1), 0.0)?; false } catch { e => e == Error.DimensionMismatch })
+    assert (try { let _ = System.gain(Matrix.zeros(1, 2), 0.0)?.inverse()?; false } catch { e => e == Error.DimensionMismatch })
+}
