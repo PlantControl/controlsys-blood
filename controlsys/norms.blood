@@ -1,0 +1,173 @@
+/// Sizes of a model: its response to noise, and its largest gain.
+namespace controlsys
+
+/// How far below the largest gain the gain that is returned may be, relative to it.
+priv const PEAK_TOLERANCE: f64 = 1e-10
+priv const PEAK_ROUNDS: u64 = 50
+
+/// `c * x * c^T`, failing if rounding could have changed it by more than `ACCURACY` of its size.
+priv fn spread_out(c: Matrix, x: Matrix) -> Matrix fails { Error } {
+    let out = c.mul(x).mul(c.transpose())
+    if !out.is_finite() { fail .Overflow }
+    let terms = abs(c).mul(abs(x)).mul(abs(c).transpose())
+    let doubt = x.rows.to_f64() * EPS * frobenius(terms) / frobenius(out)
+    if !(doubt <= ACCURACY) { fail .Inaccurate { estimate: doubt } }
+    symmetric_part(out)
+}
+
+priv fn frobenius(m: Matrix) -> f64 { dlapack.dlange(.Frobenius, m.rows, m.cols, m.data, ld(m)) }
+
+/// The root mean square size of the output for white noise of unit intensity at every input. Infinite for
+/// an unstable model, and for a continuous one with direct feedthrough. Delays outside the model make no
+/// difference; those inside are refused. Go controlsys `Norm(sys, 2)`.
+pub fn System.h2_norm(s: System) -> f64 fails { Error } {
+    if !s.is_stable()? { return std.f64.INFINITY }
+    let direct = frobenius(s.d)
+    if s.is_continuous() && direct > 0.0 { return std.f64.INFINITY }
+    let h = s.connected_states()?
+    if h.states() == 0 { return direct }
+    // Either Gramian gives the answer. When one loses it to cancellation, the other may not.
+    let square = try { spread_out(h.c, h.gramian(.Controllability)?)? } catch {
+        Error.Inaccurate { .. } => spread_out(h.b.transpose(), h.gramian(.Observability)?)?,
+        e => fail e,
+    }
+    let trace: f64 = 0.0
+    for i in 0..square.rows { trace += square.at(i, i) }
+    std.f64.hypot(std.f64.sqrt(trace), direct)
+}
+
+/// The covariance of the outputs, once settled, for white noise at the inputs of covariance `w` (intensity,
+/// for a continuous model). For a continuous model, entries that the noise reaches directly are infinite.
+/// Delays outside the model must be the same on every path; those inside are refused. Go controlsys `Covar`.
+pub fn System.covariance(s: System, w: Matrix) -> Matrix fails { Error } {
+    if w.rows != s.inputs() || w.cols != s.inputs() { fail .DimensionMismatch }
+    if !w.is_finite() { fail .NotFinite }
+    if w != w.transpose() { fail .NotSymmetric }
+    if !s.is_stable()? { fail .Unstable }
+    let delay = s.total_delay()?.data
+    for t in delay { if t != delay[0] { fail .DelayUnsupported } }
+    let direct = symmetric_part(s.d.mul(w).mul(s.d.transpose()))
+    if !direct.is_finite() { fail .Overflow }
+    let h = s.connected_states()?
+    let out = Matrix.zeros(s.outputs(), s.outputs())
+    if h.states() > 0 {
+        let q = symmetric_part(h.b.mul(w).mul(h.b.transpose()))
+        if !q.is_finite() { fail .Overflow }
+        if norm1(q) > 0.0 { out = spread_out(h.c, if s.is_continuous() { lyap(h.a, q)? } else { dlyap(h.a, q)? })? }
+    }
+    if !s.is_continuous() { return out.add(1.0, direct) }
+    for i in 0..direct.data.len() { if direct.data[i] != 0.0 { out.data[i] = direct.data[i] * std.f64.INFINITY } }
+    out
+}
+
+/// The largest gain of a model over all frequencies and directions of its input.
+@derive(Copy, std.Eq, std.Show)
+pub struct Peak {
+    pub gain: f64,
+    /// Where it occurs. Infinite if a continuous model only comes near it as the frequency grows.
+    pub frequency: f64,
+}
+
+/// The largest gain of a stable model, to a relative 1e-10. Both numbers are infinite for an unstable one.
+/// Delays that act on whole inputs and outputs make no difference; others are refused. Go controlsys `HinfNorm`.
+pub fn System.hinf_norm(s: System) -> Peak fails { Error } {
+    if !s.is_stable()? { return Peak { gain: std.f64.INFINITY, frequency: std.f64.INFINITY } }
+    s.peak_gain()?
+}
+
+/// `hinf_norm` without regard to stability, but infinite for a pole on the stability boundary. Go
+/// controlsys `Norm(sys, Inf)`.
+pub fn System.peak_gain(s: System) -> Peak fails { Error } {
+    if s.has_internal_delay() || path_groups(s.delays.path).len() > 1 { fail .DelayUnsupported }
+    if s.inputs() == 0 || s.outputs() == 0 { return Peak { gain: 0.0, frequency: 0.0 } }
+    let h = delayed(s.clone(), no_delays(s.outputs(), s.inputs()))
+    let poles = h.poles()?
+    for p in poles {
+        let from_edge = if h.is_continuous() { p.re } else { p.abs() - 1.0 }
+        if from_edge.abs() <= STABILITY_MARGIN * std.num.max(1.0, p.abs()) {
+            return Peak { gain: std.f64.INFINITY, frequency: axis_frequency(h, p) }
+        }
+    }
+    h = h.connected_states()?
+    let first = Peak { gain: largest_singular(h.d)?, frequency: if h.is_continuous() { std.f64.INFINITY } else { 0.0 } }
+    if h.states() == 0 { return Peak { gain: first.gain, frequency: 0.0 } }
+
+    let near: Vec<f64> = [0.0]
+    for p in poles {
+        near.push(axis_frequency(h, p))
+        if h.is_continuous() { near.push(p.abs()) }
+    }
+    let best = highest(h, near, first)?
+    if best.gain == 0.0 { return Peak { gain: 0.0, frequency: 0.0 } }
+    let even = in_even_states(h)
+    for _ in 0..PEAK_ROUNDS {
+        // Where the gain passes a level just above the best so far, and halfway between those points. None
+        // is left out for lying off the axis: near a peak, rounding alone moves them.
+        let level = best.gain * (1.0 + PEAK_TOLERANCE)
+        let at = [axis_frequency(h, z) for z in crossings(even, h.is_continuous(), level)?]
+        at.sort_by(|a: f64, b: f64| -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+        for i in 1..at.len() { at.push(0.5 * (at[i - 1] + at[i])) }
+        let next = highest(h, at, best)?
+        if next.gain <= level { return next }
+        best = next
+    }
+    fail .NotConverged
+}
+
+/// The frequency nearest a point `s` or `z`, without its sign.
+priv fn axis_frequency(h: System, p: dblas.Complex) -> f64 {
+    if h.is_continuous() { p.im.abs() } else { std.f64.atan2(p.im, p.re).abs() / h.dt }
+}
+
+priv fn largest_singular(m: Matrix) -> f64 fails { Error } {
+    let (_, values) = left_vectors(m)?
+    if values.is_empty() { 0.0 } else { values[0] }
+}
+
+priv fn highest(h: System, omega: [f64], start: Peak) -> Peak fails { Error } {
+    let values = h.frequency_response(omega)?.singular_values()?
+    let best = start
+    for k in 0..omega.len() { if values.at(k, 0) > best.gain { best = Peak { gain: values.at(k, 0), frequency: omega[k] } } }
+    best
+}
+
+/// The points of the plane, on the stability boundary among others, where `level` is a singular value of
+/// the response. They are the eigenvalues of a pencil that holds the model and its adjoint, which keeps
+/// its accuracy when `level` is near a singular value of `D`.
+priv fn crossings(s: Block, continuous: bool, level: f64) -> Vec<dblas.Complex> fails { Error } {
+    let (n, m, p) = (s.a.rows, s.d.cols, s.d.rows)
+    let (enter, leave) = (norm1(s.b), norm1(s.c) / level)
+    let by = toward(std.f64.sqrt(enter) * std.f64.sqrt(leave), enter)
+    let (b, c, d) = (s.b.scale(by), s.c.scale(1.0 / level).scale(1.0 / by), s.d.scale(1.0 / level))
+    let k = 2 * n + m + p
+    let (left, right) = (Matrix.zeros(k, k), Matrix.zeros(k, k))
+    put(mut left, 0, 0, s.a)
+    put(mut left, 0, 2 * n, b)
+    put(mut right, 0, 0, Matrix.identity(n))
+    if continuous {
+        put(mut left, n, n, s.a.transpose().scale(-1.0))
+        put(mut left, n, 2 * n + m, c.transpose().scale(-1.0))
+        put(mut right, n, n, Matrix.identity(n))
+    } else {
+        put(mut left, n, n, Matrix.identity(n))
+        put(mut right, n, n, s.a.transpose())
+        put(mut right, n, 2 * n + m, c.transpose())
+    }
+    put(mut left, 2 * n, 0, c)
+    put(mut left, 2 * n, 2 * n, d)
+    put(mut left, 2 * n, 2 * n + m, Matrix.identity(p).scale(-1.0))
+    put(mut left, 2 * n + p, n, b.transpose())
+    put(mut left, 2 * n + p, 2 * n, Matrix.identity(m).scale(-1.0))
+    put(mut left, 2 * n + p, 2 * n + m, d.transpose())
+    if !left.is_finite() { fail .Overflow }
+    let (re, im, beta) = (Vec.filled(k, 0.0f64), Vec.filled(k, 0.0f64), Vec.filled(k, 0.0f64))
+    let none: [f64; 0] = []
+    let unused: [f64; 0] = []
+    if !dlapack.dggev(.Omit, .Omit, k, left.data, k, right.data, k, mut re, mut im, mut beta, mut none, 1, mut unused, 1) { fail .NotConverged }
+    let out: Vec<dblas.Complex> = []
+    for i in 0..k {
+        let z = dblas.Complex { re: re[i] / beta[i], im: im[i] / beta[i] }
+        if beta[i] != 0.0 && z.abs1().is_finite() { out.push(z) }
+    }
+    out
+}

@@ -1,0 +1,88 @@
+namespace controlsys
+
+test "norms and covariances match Go controlsys" {
+    for t in norms_fixtures() {
+        let s = System.of(matrix(4, 4, t.a), matrix(4, 2, t.b), matrix(3, 4, t.c), matrix(3, 2, t.d), t.dt)?
+        let peak = s.hinf_norm()?
+        assert (peak.gain / t.gain - 1.0).abs() <= 2e-10
+        assert peak.frequency == t.frequency || (peak.frequency - t.frequency).abs() <= 1e-4 * std.num.max(1.0, t.frequency)
+        let proper = if t.dt > 0.0 { s.clone() } else { System.of(matrix(4, 4, t.a), matrix(4, 2, t.b), matrix(3, 4, t.c), Matrix.zeros(3, 2), 0.0)? }
+        assert (proper.h2_norm()? / t.h2 - 1.0).abs() <= 1e-12
+        assert off(proper.covariance(matrix(2, 2, t.noise))?, t.covariance) <= 1e-12
+    }
+}
+
+/// `gain / (s^2 + 2 z s + 1)`.
+priv fn resonance(z: f64, gain: f64) -> System fails { Error } {
+    System.of(matrix(2, 2, [0.0, 1.0, -1.0, -2.0 * z]), matrix(2, 1, [0.0, gain]), matrix(1, 2, [1.0, 0.0]), Matrix.zeros(1, 1), 0.0)?
+}
+
+test "a narrow peak is found between any grid points" {
+    for z in [1e-1f64, 1e-4, 1e-7] {
+        for gain in [1.0f64, 1e200, 1e-200] {
+            let peak = resonance(z, gain)?.hinf_norm()?
+            assert (peak.gain / gain * (2.0 * z * std.f64.sqrt(1.0 - z * z)) - 1.0).abs() <= 1e-9
+            assert (peak.frequency - std.f64.sqrt(1.0 - 2.0 * z * z)).abs() <= 1e-5 * std.num.max(z, 1e-5)
+        }
+    }
+    // A slightly lower peak a decade away must not win.
+    let both = parallel(resonance(1e-4, 1.0)?, resonance(1e-4, 1.01)?.change_time(10.0)?)?
+    let peak = both.hinf_norm()?
+    assert (peak.frequency - 10.0).abs() <= 1e-3
+}
+
+/// The same model with its frequencies multiplied by `k`.
+priv fn System.change_time(s: System, k: f64) -> System fails { Error } { System.of(s.a.scale(k), s.b.scale(k), s.c.clone(), s.d.clone(), 0.0)? }
+
+test "peaks at the ends of the range" {
+    // (s + 1) / (s + 2) only nears its largest gain, and 1 / (s + 2) has it at DC.
+    let rising = scalar(-2.0, 1.0, -1.0, 1.0, 0.0)?.hinf_norm()?
+    assert (rising.gain - 1.0).abs() <= 1e-15 && rising.frequency == std.f64.INFINITY
+    let falling = scalar(-2.0, 1.0, 1.0, 0.0, 0.0)?.hinf_norm()?
+    assert (falling.gain - 0.5).abs() <= 1e-15 && falling.frequency == 0.0
+    // 1 / (z + 0.5) at half the sampling frequency.
+    let edge = scalar(-0.5, 1.0, 1.0, 0.0, 0.1)?.hinf_norm()?
+    assert (edge.gain - 2.0).abs() <= 1e-14 && (edge.frequency - 10.0 * std.f64.PI).abs() <= 1e-6
+    assert System.gain(matrix(1, 2, [3.0, 4.0]), 0.0)?.hinf_norm()?.gain == 5.0
+    assert scalar(-2.0, 0.0, 1.0, 0.0, 0.0)?.hinf_norm()? == Peak { gain: 0.0, frequency: 0.0 }
+}
+
+test "models without a finite norm" {
+    let inf = std.f64.INFINITY
+    let unstable = scalar(1.0, 1.0, 3.0, 0.0, 0.0)?
+    assert unstable.hinf_norm()? == Peak { gain: inf, frequency: inf } && unstable.h2_norm()? == inf
+    assert (unstable.peak_gain()?.gain - 3.0).abs() <= 1e-14
+    let swing = resonance(0.0, 1.0)?.peak_gain()?
+    assert swing.gain == inf && (swing.frequency - 1.0).abs() <= 1e-15
+    assert scalar(-1.0, 1.0, 1.0, 0.5, 0.0)?.h2_norm()? == inf
+    assert (try { let _ = unstable.covariance(Matrix.identity(1))?; false } catch { e => e == Error.Unstable })
+}
+
+test "noise through known models" {
+    // A lag 1 / (s + a) has variance w / 2a, and 1 / (z - a) has w / (1 - a^2).
+    let s = scalar(-2.0, 1.0, 1.0, 0.0, 0.0)?
+    s.set_input_delay([3.0])?
+    assert (s.h2_norm()? - 0.5).abs() <= 1e-15
+    assert (s.covariance(matrix(1, 1, [8.0]))?.at(0, 0) - 2.0).abs() <= 1e-14
+    let z = scalar(0.6, 1.0, 1.0, 2.0, 1.0)?
+    assert (z.h2_norm()? - std.f64.sqrt(1.0 / 0.64 + 4.0)).abs() <= 1e-14
+    assert (z.covariance(matrix(1, 1, [2.0]))?.at(0, 0) - 2.0 * (1.0 / 0.64 + 4.0)).abs() <= 1e-13
+    // Only the outputs that noise reaches directly are infinite.
+    let part_direct = System.of(matrix(1, 1, [-2.0]), matrix(1, 1, [1.0]), matrix(2, 1, [1.0, 1.0]), matrix(2, 1, [0.0, 1.0]), 0.0)?
+    let p = part_direct.covariance(Matrix.identity(1))?
+    assert (p.at(0, 0) - 0.25).abs() <= 1e-15 && p.at(1, 1) == std.f64.INFINITY && (p.at(0, 1) - 0.25).abs() <= 1e-15
+    assert (try { let _ = z.covariance(matrix(1, 1, [std.f64.NAN]))?; false } catch { e => e == Error.NotFinite })
+    assert (try { let _ = part_direct.covariance(Matrix.identity(2))?; false } catch { e => e == Error.DimensionMismatch })
+}
+
+test "delays that change a norm are refused, and others make no difference" {
+    // [1 1; 1 -1] has gain sqrt(2), but with one path delayed it reaches 2.
+    let s = System.gain(matrix(2, 2, [1.0, 1.0, 1.0, -1.0]), 0.0)?
+    s.set_input_delay([1.0, 0.0])?
+    assert (s.hinf_norm()?.gain - std.f64.sqrt(2.0)).abs() <= 1e-15
+    s.set_path_delay(matrix(2, 2, [1.0, 2.0, 0.0, 1.0]))?
+    assert (s.hinf_norm()?.gain - std.f64.sqrt(2.0)).abs() <= 1e-15
+    s.set_path_delay(matrix(2, 2, [0.0, 0.0, 0.0, 1.0]))?
+    assert (try { let _ = s.hinf_norm()?; false } catch { e => e == Error.DelayUnsupported })
+    assert (try { let _ = s.covariance(Matrix.identity(2))?; false } catch { e => e == Error.DelayUnsupported })
+}

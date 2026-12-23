@@ -48,10 +48,10 @@ priv fn size_of(s: Block) -> f64 {
     dlapack.dlange(.Frobenius, all.rows, all.cols, all.data, ld(all))
 }
 
-/// Scales states, inputs and outputs by powers of two so that rank decisions do not depend on units.
-priv fn evened(h: System) -> Block {
+/// The model with its states scaled by powers of two, so that rows and columns of `A` are alike in size.
+priv fn in_even_states(h: System) -> Block {
     let (n, m, p) = (h.states(), h.inputs(), h.outputs())
-    let (a, b, c, d) = (h.a.clone(), h.b.clone(), h.c.clone(), h.d.clone())
+    let (a, b, c) = (h.a.clone(), h.b.clone(), h.c.clone())
     if n > 0 {
         let scale = Vec.filled(n, 0.0f64)
         dlapack.dgebal(.Scale, n, mut a.data, n, mut scale)
@@ -60,6 +60,13 @@ priv fn evened(h: System) -> Block {
             for j in 0..p { c.data[j * n + i] *= scale[i] }
         }
     }
+    Block { a, b, c, d: h.d.clone() }
+}
+
+/// Scales states, inputs and outputs by powers of two so that rank decisions do not depend on units.
+priv fn evened(h: System) -> Block {
+    let (n, m, p) = (h.states(), h.inputs(), h.outputs())
+    let Block { a, b, c, d } = in_even_states(h)
     let size = norm1(a)
     let target = if size > 0.0 { size } else { 1.0 }
     for j in 0..m {
