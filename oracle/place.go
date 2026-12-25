@@ -11,7 +11,7 @@ import (
 // placeFixtures records gains that place poles: the unique ones of single inputs, and Go's choice for several.
 func placeFixtures() *file {
 	f := &file{
-		path: "../controlsys/place_fixtures_tests.blood", namespace: "controlsys", typ: "Placed", source: "controlsys v2.5.2-0.20261217",
+		path: "../controlsys/place_fixtures_tests.blood", namespace: "controlsys", typ: "Placed", source: "controlsys v2.6.0",
 		fields: []string{"n: u64", "m: u64", "a: Vec<f64>", "b: Vec<f64>", "poles: Vec<f64>", "gain: Vec<f64>"},
 	}
 	rnd := rand.New(rand.NewPCG(171, 172))

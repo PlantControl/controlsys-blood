@@ -23,7 +23,7 @@ func levels(rnd *rand.Rand, n int) []float64 {
 
 func estimatedFixtures() *file {
 	f := &file{
-		path: "../controlsys/spectral_fixtures_tests.blood", namespace: "controlsys", typ: "Spectral", source: "controlsys v2.5.2-0.20261217",
+		path: "../controlsys/spectral_fixtures_tests.blood", namespace: "controlsys", typ: "Spectral", source: "controlsys v2.6.0",
 		fields: []string{"segment: u64", "overlap: u64", "u: Vec<f64>", "y: Vec<f64>", "omega: Vec<f64>", "h1: Vec<f64>", "h2: Vec<f64>", "ratio: Vec<f64>", "coherence: Vec<f64>"},
 	}
 	rnd := rand.New(rand.NewPCG(311, 312))
@@ -57,7 +57,7 @@ func estimatedFixtures() *file {
 // processFixtures records noisy responses of process models and how near Go controlsys comes with 4 starts.
 func processFixtures() *file {
 	f := &file{
-		path: "../controlsys/noisy_fixtures_tests.blood", namespace: "controlsys", typ: "Noisy", source: "controlsys v2.5.2-0.20261217",
+		path: "../controlsys/noisy_fixtures_tests.blood", namespace: "controlsys", typ: "Noisy", source: "controlsys v2.6.0",
 		fields: []string{"poles: u64", "pair: bool", "zero: bool", "integrator: bool", "delay: bool", "state: bool", "u: Vec<f64>", "y: Vec<f64>", "training: f64", "held_out: f64", "mean_alone: f64", "with_model: Vec<f64>"},
 	}
 	rnd := rand.New(rand.NewPCG(321, 322))
@@ -94,7 +94,7 @@ func processFixtures() *file {
 // scannedFixtures records noisy responses of discrete models and Go controlsys' fits of orders 1 to 3.
 func scannedFixtures() *file {
 	f := &file{
-		path: "../controlsys/scanned_fixtures_tests.blood", namespace: "controlsys", typ: "Scanned", source: "controlsys v2.5.2-0.20261217",
+		path: "../controlsys/scanned_fixtures_tests.blood", namespace: "controlsys", typ: "Scanned", source: "controlsys v2.6.0",
 		fields: []string{"delay: u64", "feedthrough: bool", "at_rest: bool", "u: Vec<f64>", "y: Vec<f64>", "training: Vec<f64>", "held_out: Vec<f64>", "selected: u64"},
 	}
 	rnd := rand.New(rand.NewPCG(331, 332))

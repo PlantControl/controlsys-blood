@@ -10,7 +10,7 @@ import (
 // zerosFixtures records transmission zeros, normal ranks and the damping of poles.
 func zerosFixtures() *file {
 	f := &file{
-		path: "../controlsys/zeros_fixtures_tests.blood", namespace: "controlsys", typ: "ZeroSet", source: "controlsys v2.5.2-0.20261217",
+		path: "../controlsys/zeros_fixtures_tests.blood", namespace: "controlsys", typ: "ZeroSet", source: "controlsys v2.6.0",
 		fields: []string{
 			"m: u64", "p: u64", "dt: f64", "a: Vec<f64>", "b: Vec<f64>", "c: Vec<f64>", "d: Vec<f64>",
 			"zeros: Vec<f64>", "rank: u64", "poles: Vec<f64>", "damping: Vec<f64>", "grid: Vec<f64>",

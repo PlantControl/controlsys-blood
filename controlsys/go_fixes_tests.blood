@@ -1,0 +1,58 @@
+/// Faults that Go controlsys had up to v2.6.0.
+namespace controlsys
+
+test "a stiff Riccati equation is solved to full accuracy" {
+    // The solution is from Newton's method with 260 bits.
+    let want: Vec<f64> = [
+        0.4503352438034965, 0.0006041790871188495, 2.228559090455165e-05, 0.0006041790871188495, 0.00237665099921515,
+        8.734638396439797e-05, 2.228559090455165e-05, 8.734638396439797e-05, 8.554875078599574e-05,
+    ]
+    let a = matrix(3, 3, [-1.0, 1.0, 0.0, 0.0, -100.0, 1000.0, 0.0, 0.0, -1e4])
+    let s = System.of(a, matrix(3, 1, [0.0, 0.0, 1e4]), Matrix.identity(3), Matrix.zeros(3, 1), 0.0)?
+    let got = s.lqr(matrix(3, 3, [1.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 3.0]), matrix_of(0.5))?
+    for i in 0..9 { assert (got.x.data[i] - want[i]).abs() <= 1e-13 }
+}
+
+test "delays that differ between paths count in the largest gain" {
+    let s = System.gain(matrix(2, 2, [1.0, 1.0, 1.0, -1.0]), 0.0)?
+    s.set_path_delay(matrix(2, 2, [0.0, 0.0, 0.0, 1.0]))?
+    assert (s.hinf_norm()?.gain - 2.0).abs() <= 1e-8 && (s.peak_gain()?.gain - 2.0).abs() <= 1e-8
+}
+
+test "a gain goal does not take an unstable loop" {
+    let plant = scalar(1.0, 1.0, 1.0, 0.0, 0.0)?
+    let k = Tunable.gain("K", matrix_of(0.5))?
+    k.set_bounds("K(1,1)", 0.1, 0.9)?
+    let goal = Goal { name: "gain", aim: .LimitGain { most: 20.0 } }
+    let closed = ControlLoop { plant: plant.clone(), controller: k.system()? }
+    assert closed.value_of(goal)?.value == std.f64.INFINITY
+    assert (try { let _ = systune(plant, k, [], [goal.clone()])?; false } catch { e => e == Error.Unattainable })
+}
+
+test "filters and controllers for long sample times are not zero" {
+    let s = scalar(-1.0, 1.0, 1.0, 0.0, 0.0)?
+    let slow = s.kalman_sampled(1000.0, matrix_of(1.0), matrix_of(1.0))?
+    // Between samples the state forgets everything, so its variance is that of the noise alone.
+    assert (slow.x.at(0, 0) - 0.5).abs() <= 1e-9
+    let held = s.lqrd(1000.0, matrix_of(1.0), matrix_of(1.0))?
+    assert held.x.at(0, 0) > 0.0 && held.x.is_finite()
+}
+
+test "a zero too fast for the sample time is not matched to a gain of zero" {
+    let f = TransferFunction.of(1, 1, [Fraction { num: poly([1.0, -1e4])?, den: poly([1.0, 3.0, 2.0])? }], 0.0)?
+    assert (try { let _ = f.system()?.c2d(1.0, .Matched)?; false } catch { e => e == Error.Singular })
+}
+
+test "equal Hankel values are not split into a singular block" {
+    // Two like lags in separate channels.
+    let s = System.of(Matrix.identity(2).scale(-1.0), Matrix.identity(2), Matrix.identity(2), Matrix.zeros(2, 2), 0.0)?
+    for how in [Removal.MatchDc, Removal.Truncate] {
+        let r = s.balanced_reduction(1, how)?
+        assert r.states() == 1 && r.is_stable()? && r.d.is_finite()
+    }
+}
+
+test "a costless mode on the stability boundary has no solution" {
+    let s = System.of(matrix(2, 2, [0.0, 0.0, 0.0, -1.0]), matrix(2, 1, [1.0, 1.0]), Matrix.identity(2), Matrix.zeros(2, 1), 0.0)?
+    assert (try { let _ = s.lqr(matrix(2, 2, [0.0, 0.0, 0.0, 1.0]), matrix_of(1.0))?; false } catch { e => e == Error.NoStabilizingSolution })
+}

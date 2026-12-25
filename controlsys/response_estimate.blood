@@ -69,8 +69,7 @@ pub struct ResponseEstimate {
 
 /// The frequency response from records of the inputs and outputs, a row for each sample and a column for each signal,
 /// averaged over segments of `segment` samples that share `overlap` of them. By default a segment is 256 samples, or all if
-/// there are fewer, and half are shared. Go controlsys `FreqRespEst`, and MATLAB `tfestimate`. With more than one
-/// input Go controlsys divides by the inputs' spectrum transposed, which is wrong unless it is real.
+/// there are fewer, and half are shared. Go controlsys `FreqRespEst`, and MATLAB `tfestimate`.
 pub fn estimate_response(
     input: Matrix,
     output: Matrix,

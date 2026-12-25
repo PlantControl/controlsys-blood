@@ -5,7 +5,7 @@ import "plantcontrol.org/v2/controlsys/v2"
 // thiranFixtures records frequency responses of Thiran filters.
 func thiranFixtures() *file {
 	f := &file{
-		path: "../controlsys/thiran_fixtures_tests.blood", namespace: "controlsys", typ: "Thiran", source: "controlsys v2.5.2-0.20261217",
+		path: "../controlsys/thiran_fixtures_tests.blood", namespace: "controlsys", typ: "Thiran", source: "controlsys v2.6.0",
 		fields: []string{"tau: f64", "dt: f64", "omega: Vec<f64>", "response: Vec<f64>"},
 	}
 	omega := []float64{0, 0.3, 1, 2, 4}

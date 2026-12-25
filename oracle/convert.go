@@ -9,7 +9,7 @@ import (
 // convertFixtures records models converted between continuous and discrete time, each as A, B, C and D in turn.
 func convertFixtures() *file {
 	f := &file{
-		path: "../controlsys/convert_fixtures_tests.blood", namespace: "controlsys", typ: "Converted", source: "controlsys v2.5.2-0.20261217",
+		path: "../controlsys/convert_fixtures_tests.blood", namespace: "controlsys", typ: "Converted", source: "controlsys v2.6.0",
 		fields: []string{
 			"dt: f64", "a: Vec<f64>", "b: Vec<f64>", "c: Vec<f64>", "d: Vec<f64>", "ramp: Vec<f64>", "ramp_states: Vec<f64>",
 			"impulse: Vec<f64>", "warped: Vec<f64>", "warped_states: Vec<f64>", "resampled: Vec<f64>",

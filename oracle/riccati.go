@@ -25,7 +25,7 @@ func weight(rnd *rand.Rand, n int) *mat.Dense {
 // riccatiFixtures records regulators with cross weights: 0 is Lqr, 1 Dlqr, 2 Lqi and 3 Lqrd.
 func riccatiFixtures() *file {
 	f := &file{
-		path: "../controlsys/riccati_fixtures_tests.blood", namespace: "controlsys", typ: "Regulated", source: "controlsys v2.5.2-0.20261217",
+		path: "../controlsys/riccati_fixtures_tests.blood", namespace: "controlsys", typ: "Regulated", source: "controlsys v2.6.0",
 		fields: []string{
 			"kind: u64", "n: u64", "m: u64", "p: u64", "dt: f64", "a: Vec<f64>", "b: Vec<f64>", "c: Vec<f64>", "d: Vec<f64>",
 			"q: Vec<f64>", "r: Vec<f64>", "s: Vec<f64>", "x: Vec<f64>", "gain: Vec<f64>",

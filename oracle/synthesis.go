@@ -12,7 +12,7 @@ import (
 // synthesisFixtures records H2 and H-infinity designs.
 func synthesisFixtures() *file {
 	f := &file{
-		path: "../controlsys/synthesis_fixtures_tests.blood", namespace: "controlsys", typ: "Designed", source: "controlsys v2.5.2-0.20261217",
+		path: "../controlsys/synthesis_fixtures_tests.blood", namespace: "controlsys", typ: "Designed", source: "controlsys v2.6.0",
 		fields: []string{"a: Vec<f64>", "b: Vec<f64>", "c: Vec<f64>", "d: Vec<f64>", "dt: f64", "omega: Vec<f64>", "h2: f64", "h2_controller: Vec<f64>", "bound: f64"},
 	}
 	rnd := rand.New(rand.NewPCG(241, 242))
@@ -54,7 +54,7 @@ func synthesisFixtures() *file {
 // weightFixtures records weights and mixed-sensitivity designs with them.
 func weightFixtures() *file {
 	f := &file{
-		path: "../controlsys/weight_fixtures_tests.blood", namespace: "controlsys", typ: "Weighed", source: "controlsys v2.5.2-0.20261217",
+		path: "../controlsys/weight_fixtures_tests.blood", namespace: "controlsys", typ: "Weighed", source: "controlsys v2.6.0",
 		fields: []string{"low: f64", "frequency: f64", "gain: f64", "high: f64", "dt: f64", "order: u64", "omega: Vec<f64>", "response: Vec<f64>", "mixed: f64", "direct: f64"},
 	}
 	for c, w := range [][]float64{{100, 1, 1, 0.5, 0, 1}, {0.01, 20, 0.9, 10, 0, 1}, {100, 1, 1, 0, 0, 2}, {0, 3, 2, 5, 0, 3}, {-50, 2, 1, 0.5, 0, 1}, {40, 1, 1, 0.3, 0.2, 2}, {30, 2, 1, 0.4, 0.1, 1}} {

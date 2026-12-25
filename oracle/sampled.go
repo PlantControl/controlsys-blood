@@ -10,7 +10,7 @@ import (
 // sampledFixtures records the responses of models sampled with delays that end between samples.
 func sampledFixtures() *file {
 	f := &file{
-		path: "../controlsys/fractional_fixtures_tests.blood", namespace: "controlsys", typ: "Fractional", source: "controlsys v2.5.2-0.20261217",
+		path: "../controlsys/fractional_fixtures_tests.blood", namespace: "controlsys", typ: "Fractional", source: "controlsys v2.6.0",
 		fields: []string{
 			"dt: f64", "a: Vec<f64>", "b: Vec<f64>", "c: Vec<f64>", "d: Vec<f64>", "input: Vec<f64>", "output: Vec<f64>", "path: Vec<f64>",
 			"looped: bool", "omega: Vec<f64>", "held: Vec<f64>", "ramped: Vec<f64>", "filtered: Vec<f64>",

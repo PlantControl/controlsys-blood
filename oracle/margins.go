@@ -9,7 +9,7 @@ import (
 // marginsFixtures records margins and bandwidths of loops with several crossovers.
 func marginsFixtures() *file {
 	f := &file{
-		path: "../controlsys/margins_fixtures_tests.blood", namespace: "controlsys", typ: "Loop", source: "controlsys v2.5.2-0.20261217",
+		path: "../controlsys/margins_fixtures_tests.blood", namespace: "controlsys", typ: "Loop", source: "controlsys v2.6.0",
 		fields: []string{
 			"dt: f64", "a: Vec<f64>", "b: Vec<f64>", "c: Vec<f64>", "d: Vec<f64>", "gain: Vec<f64>", "gain_at: Vec<f64>",
 			"phase: Vec<f64>", "phase_at: Vec<f64>", "bandwidth: f64", "stable: Vec<f64>", "disk: Vec<f64>", "skewed: Vec<f64>",

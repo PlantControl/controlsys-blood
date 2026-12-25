@@ -12,7 +12,7 @@ import (
 // delayFixtures records the delays Go controlsys gives connected and discretized models.
 func delayFixtures() *file {
 	f := &file{
-		path: "../controlsys/delay_fixtures_tests.blood", namespace: "controlsys", typ: "Delayed", source: "controlsys v2.5.2-0.20261217",
+		path: "../controlsys/delay_fixtures_tests.blood", namespace: "controlsys", typ: "Delayed", source: "controlsys v2.6.0",
 		fields: []string{
 			"n: u64", "input: Vec<f64>", "output: Vec<f64>", "path: Vec<f64>", "input2: Vec<f64>", "output2: Vec<f64>", "path2: Vec<f64>",
 			"series_total: Vec<f64>", "series_inside: bool",

@@ -13,7 +13,7 @@ import (
 // the Blood test, and the gains and scores a grid search over k in [0.2, 2] finds for one channel.
 func aimedFixtures() *file {
 	f := &file{
-		path: "../controlsys/aimed_fixtures_tests.blood", namespace: "controlsys", typ: "Aimed", source: "controlsys v2.5.2-0.20261217",
+		path: "../controlsys/aimed_fixtures_tests.blood", namespace: "controlsys", typ: "Aimed", source: "controlsys v2.6.0",
 		fields: []string{"n: u64", "m: u64", "a: Vec<f64>", "b: Vec<f64>", "c: Vec<f64>", "dt: f64", "k: f64", "values: Vec<f64>", "best: f64", "soft: f64", "hard: f64"},
 	}
 	rnd := rand.New(rand.NewPCG(301, 302))

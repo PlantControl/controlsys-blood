@@ -11,7 +11,7 @@ import (
 // simulateFixtures records time responses of models with delays outside them.
 func simulateFixtures() *file {
 	f := &file{
-		path: "../controlsys/simulate_fixtures_tests.blood", namespace: "controlsys", typ: "Simulated", source: "controlsys v2.5.2-0.20261217",
+		path: "../controlsys/simulate_fixtures_tests.blood", namespace: "controlsys", typ: "Simulated", source: "controlsys v2.6.0",
 		fields: []string{
 			"dt: f64", "a: Vec<f64>", "b: Vec<f64>", "c: Vec<f64>", "d: Vec<f64>", "input: Vec<f64>", "output: Vec<f64>", "tau: Vec<f64>",
 			"x0: Vec<f64>", "u: Vec<f64>", "every: f64", "forced: Vec<f64>",

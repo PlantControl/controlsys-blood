@@ -32,7 +32,7 @@ priv fn check_loop(s: System) fails { Error } {
 /// Finds every crossover, however close together, because they come from the model itself and not from a
 /// grid of frequencies. Frequency 0 is never one, and a gain or phase that stays at its limit has none.
 /// With delays in continuous time there may be gain margins without end: those are left out from where none can be
-/// nearer zero than the ones given. Go controlsys `AllMargin`.
+/// nearer zero than the ones given, or where the gain is above 100 dB. Go controlsys `AllMargin`.
 pub fn System.all_margins(s: System) -> Margins fails { Error } {
     check_loop(s)?
     if s.has_delay() && !s.is_continuous() { return s.absorb_delay([.All])?.all_margins()? }

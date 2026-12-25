@@ -11,7 +11,7 @@ import (
 // implicitFixtures records Riccati results with an E: 0 is Care or Dare, 1 Lqi and 2 Kalman, each in both time domains.
 func implicitFixtures() *file {
 	f := &file{
-		path: "../controlsys/implicit_fixtures_tests.blood", namespace: "controlsys", typ: "Implicit", source: "controlsys v2.5.2-0.20261217",
+		path: "../controlsys/implicit_fixtures_tests.blood", namespace: "controlsys", typ: "Implicit", source: "controlsys v2.6.0",
 		fields: []string{
 			"kind: u64", "n: u64", "m: u64", "p: u64", "dt: f64", "e: Vec<f64>", "a: Vec<f64>", "b: Vec<f64>", "c: Vec<f64>", "d: Vec<f64>",
 			"q: Vec<f64>", "r: Vec<f64>", "s: Vec<f64>", "x: Vec<f64>", "gain: Vec<f64>",

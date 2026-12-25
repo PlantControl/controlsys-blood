@@ -11,7 +11,7 @@ import (
 // responseFixtures records frequency responses of delayed models and of their connections.
 func responseFixtures() *file {
 	f := &file{
-		path: "../controlsys/response_fixtures_tests.blood", namespace: "controlsys", typ: "Response", source: "controlsys v2.5.2-0.20261217",
+		path: "../controlsys/response_fixtures_tests.blood", namespace: "controlsys", typ: "Response", source: "controlsys v2.6.0",
 		fields: []string{
 			"dt: f64",
 			"a: Vec<f64>", "b: Vec<f64>", "c: Vec<f64>", "d: Vec<f64>", "input: Vec<f64>", "output: Vec<f64>", "path: Vec<f64>",

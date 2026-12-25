@@ -81,8 +81,7 @@ priv fn sensitivity_of(open: System) -> System fails { Error } {
     feedback(System.gain(Matrix.identity(open.outputs()), open.dt)?, open, .Negative)?
 }
 
-/// The value of a goal for a loop. It is infinite if the loop is unstable, whatever the goal, where Go controlsys gives
-/// gains over its frequencies that mean nothing. Go controlsys `TuningGoal.Evaluate`.
+/// The value of a goal for a loop. It is infinite if the loop is unstable, whatever the goal. Go controlsys `TuningGoal.Evaluate`.
 pub fn ControlLoop.value_of(l: ControlLoop, goal: Goal) -> GoalValue fails { Error } {
     goal.check()?
     let open = l.open_at(goal.place)?

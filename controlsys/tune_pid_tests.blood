@@ -26,8 +26,12 @@ test "designs at a given crossover match Go controlsys" {
     }
 }
 
-test "designs at a crossover of their own are sound wherever Go controlsys finds one" {
-    for t in tuning_fixtures() {
+/// Every sixth fixture from `first` on, so that the parts run side by side.
+priv fn check_own_crossovers(first: u64) fails { Error } {
+    let all = tuning_fixtures()
+    for n in 0..all.len() {
+        if n % 6 != first { continue }
+        let t = all[n]
         let plant = tuning_plant(t)?
         let margin: Option<f64> = if t.margin == 60.0 { .None } else { .Some(t.margin) }
         let got: Option<Pid> = try { .Some(plant.pidtune(t.kind, .None, margin)?) } catch {
@@ -43,6 +47,13 @@ test "designs at a crossover of their own are sound wherever Go controlsys finds
         }
     }
 }
+
+test "designs at a crossover of their own are sound wherever Go controlsys finds one, part 1" { check_own_crossovers(0)? }
+test "designs at a crossover of their own are sound wherever Go controlsys finds one, part 2" { check_own_crossovers(1)? }
+test "designs at a crossover of their own are sound wherever Go controlsys finds one, part 3" { check_own_crossovers(2)? }
+test "designs at a crossover of their own are sound wherever Go controlsys finds one, part 4" { check_own_crossovers(3)? }
+test "designs at a crossover of their own are sound wherever Go controlsys finds one, part 5" { check_own_crossovers(4)? }
+test "designs at a crossover of their own are sound wherever Go controlsys finds one, part 6" { check_own_crossovers(5)? }
 
 test "searched designs meet the crossover and the margin, and do no worse than those of Go controlsys" {
     for t in tuning_fixtures() {
@@ -121,4 +132,59 @@ test "PD and PID controllers without a filter are tuned for plants with delays i
         let best = plant.tune_pid(kind, .Some(2.0), .Some(60.0))?
         assert best.margins.stable && best.controller.d > 0.0
     }
+}
+
+test "the default crossover of an integrating plant does not depend on its gain" {
+    let plants: Vec<(Vec<f64>, f64, f64)> = [
+        ([1.0, 1.0, 0.0], 0.0, 0.5), ([10.0, 11.0, 1.0, 0.0], 0.0, 0.05), ([1.0, -1.9, 0.9], 0.1, 5.0 * -std.f64.ln(0.9)),
+    ]
+    for (den, dt, want) in plants {
+        for kind in [PidKind.PI, PidKind.PIDF] {
+            let first: Vec<f64> = []
+            for gain in [1.0f64, 1e-6, -1e4] {
+                let plant = TransferFunction.of(1, 1, [Fraction { num: poly([gain])?, den: poly(den)? }], dt)?.system()?
+                assert (default_crossover(subject(plant)?, 60.0)? / want - 1.0).abs() <= 1e-6
+                let k = plant.pidtune(kind)?
+                let t = plant.tune_pid(kind)?.controller
+                first.push(k.p * gain)
+                first.push(t.p * gain)
+                assert (k.p * gain / first[0] - 1.0).abs() <= 1e-5 && (t.p * gain / first[1] - 1.0).abs() <= 0.02
+            }
+        }
+    }
+    // Without another pole or zero, the plant's own crossover is the only scale.
+    assert (default_crossover(subject(scalar(0.0, 3.0, 1.0, 0.0, 0.0)?)?, 60.0)? - 3.0).abs() <= 1e-9
+}
+
+test "rounding does not make a slow pole of an integrator" {
+    // The integrator of this plant comes out 8e-10 off z = 1.
+    let f = Fraction { num: poly([29.847268102132716])?, den: poly([1.0, -3.543097668504062, 4.667824341346893, -2.7054903248965316, 0.5807636520537])? }
+    let plant = TransferFunction.of(1, 1, [f], 0.1)?.system()?
+    let want = -5.0 * std.f64.ln(0.9612309)
+    assert (default_crossover(subject(plant)?, 60.0)? / want - 1.0).abs() <= 1e-3
+    for kind in [PidKind.PI, PidKind.PD, PidKind.PIDF] { assert tuned_loop(plant.pidtune(kind)?, plant)?.stable }
+}
+
+test "a default design is near MATLAB's example" {
+    // pidtune(1/(s+1)^3, 'PI') gives 1.14 and 0.454 at 0.5205 rad/s.
+    let f = Fraction { num: poly([1.0])?, den: poly([1.0, 3.0, 3.0, 1.0])? }
+    let k = TransferFunction.of(1, 1, [f], 0.0)?.system()?.pidtune(.PI)?
+    assert (k.p / 1.14 - 1.0).abs() <= 0.05 && (k.i / 0.454 - 1.0).abs() <= 0.05
+}
+
+test "integral action on a plant that blocks steady signals is refused" {
+    let f = Fraction { num: poly([1.0, 0.0])?, den: poly([1.0, 3.0, 2.0])? }
+    let plant = TransferFunction.of(1, 1, [f], 0.0)?.system()?
+    for kind in [PidKind.I, PidKind.PI, PidKind.PIDF] {
+        assert (try { let _ = plant.pidtune(kind)?; false } catch { e => e == Error.Unattainable })
+        assert (try { let _ = plant.tune_pid(kind)?; false } catch { e => e == Error.Unattainable })
+    }
+}
+
+test "a controller with a single gain finds the crossover that gives the margin" {
+    let plant = scalar(1.0, 1.0, 1.0, 0.0, 0.0)?
+    plant.set_input_delay([0.1])?
+    let m = tuned_loop(plant.pidtune(.P, .None, .Some(45.0))?, plant)?
+    assert m.stable
+    for c in m.phase { assert c.margin.abs() >= 43.5 }
 }

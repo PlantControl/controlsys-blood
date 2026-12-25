@@ -22,7 +22,7 @@ func covariance(rnd *rand.Rand, n int) *mat.Dense {
 // estimateFixtures records filters and LQG controllers. task is 0 for a regulator, 1 to track with [r; y] and 2 with r - y.
 func estimateFixtures() *file {
 	f := &file{
-		path: "../controlsys/estimate_fixtures_tests.blood", namespace: "controlsys", typ: "Filtered", source: "controlsys v2.5.2-0.20261217",
+		path: "../controlsys/estimate_fixtures_tests.blood", namespace: "controlsys", typ: "Filtered", source: "controlsys v2.6.0",
 		fields: []string{
 			"a: Vec<f64>", "b: Vec<f64>", "c: Vec<f64>", "d: Vec<f64>", "dt: f64", "qn: Vec<f64>", "rn: Vec<f64>", "nn: Vec<f64>", "gain: Vec<f64>", "x: Vec<f64>",
 			"sampled: Vec<f64>", "cost: Vec<f64>", "noise: Vec<f64>", "weight: Vec<f64>", "task: u64", "now: bool", "ca: Vec<f64>", "cb: Vec<f64>", "cc: Vec<f64>", "cd: Vec<f64>",

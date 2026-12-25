@@ -9,7 +9,7 @@ import (
 // stepInfoFixtures records step metrics, by output and then input.
 func stepInfoFixtures() *file {
 	f := &file{
-		path: "../controlsys/step_info_fixtures_tests.blood", namespace: "controlsys", typ: "Stepped", source: "controlsys v2.5.2-0.20261217",
+		path: "../controlsys/step_info_fixtures_tests.blood", namespace: "controlsys", typ: "Stepped", source: "controlsys v2.6.0",
 		fields: []string{"dt: f64", "a: Vec<f64>", "b: Vec<f64>", "c: Vec<f64>", "d: Vec<f64>", "end: f64", "info: Vec<f64>"},
 	}
 	rnd := rand.New(rand.NewPCG(151, 152))

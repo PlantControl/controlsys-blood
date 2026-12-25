@@ -12,7 +12,7 @@ import (
 // loopedFixtures records stability, peak gain, margins and covariance of models with delays.
 func loopedFixtures() *file {
 	f := &file{
-		path: "../controlsys/looped_fixtures_tests.blood", namespace: "controlsys", typ: "Late", source: "controlsys v2.5.2-0.20261217",
+		path: "../controlsys/looped_fixtures_tests.blood", namespace: "controlsys", typ: "Late", source: "controlsys v2.6.0",
 		fields: []string{
 			"dt: f64", "a: Vec<f64>", "b: Vec<f64>", "c: Vec<f64>", "input: Vec<f64>", "output: Vec<f64>", "path: Vec<f64>", "gain: f64",
 			"stable: bool", "peak: f64", "gain_margin: f64", "gain_at: f64", "phase_margin: f64", "phase_at: f64", "covariance: Vec<f64>",

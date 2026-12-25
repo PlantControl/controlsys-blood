@@ -10,7 +10,7 @@ import (
 // fittedFixtures records models converted by matching poles and zeros and by least-squares fits.
 func fittedFixtures() *file {
 	f := &file{
-		path: "../controlsys/fitted_fixtures_tests.blood", namespace: "controlsys", typ: "Single", source: "controlsys v2.5.2-0.20261217",
+		path: "../controlsys/fitted_fixtures_tests.blood", namespace: "controlsys", typ: "Single", source: "controlsys v2.6.0",
 		fields: []string{"n: u64", "a: Vec<f64>", "b: Vec<f64>", "c: Vec<f64>", "d: f64", "dt: f64", "omega: Vec<f64>", "matched: Vec<f64>", "order: u64", "rms: f64", "worst: f64"},
 	}
 	rnd := rand.New(rand.NewPCG(191, 192))

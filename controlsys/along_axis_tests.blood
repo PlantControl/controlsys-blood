@@ -126,3 +126,15 @@ test "noise that arrives directly meets the states it moved" {
         assert (p.at(0, 1) - shared).abs() <= 1e-15 && (p.at(1, 1) - 0.5).abs() <= 1e-15 && p.at(0, 0) == std.f64.INFINITY
     }
 }
+
+test "margins of a delayed loop with two integrators are found at once" {
+    // The phase of this loop nears -180 degrees as the frequency falls, but does not reach it.
+    let plant = System.of(matrix(2, 2, [0.0, 1.0, 0.0, -1.0]), matrix(2, 1, [0.0, 1.0]), matrix(1, 2, [1.0, 0.0]), matrix_of(0.0), 0.0)?
+    plant.set_input_delay([2.0])?
+    let m = pid_loop(Pid { p: 0.20370588267839235, i: 0.0020387580750747657, d: 0.0 }, plant)?.all_margins()?
+    assert m.stable && m.phase.len() == 1 && (m.phase[0].frequency - 0.2).abs() <= 1e-9
+    assert (m.phase[0].margin - 52.9).abs() <= 0.1
+    for c in m.gain { assert c.margin > 0.0 }
+    let with_d = pid_loop(Pid { p: 0.20340565087365514, i: 0.008136226034946207, d: 0.2785956090902827 }, plant)?.all_margins()?
+    assert with_d.stable && with_d.phase.len() == 1 && (with_d.phase[0].margin - 60.0).abs() <= 1e-6
+}

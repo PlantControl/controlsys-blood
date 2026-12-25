@@ -7,6 +7,8 @@ priv const COMMON_UNIT: f64 = 1e-9
 priv const COMMON_MULTIPLE: f64 = 1000.0
 /// How many points any one search may take.
 priv const AXIS_POINTS: u64 = 400000
+/// The gain above which a loop with delays is not searched for gain margins: 100 dB.
+priv const LOUD: f64 = 1e5
 /// What the gain beyond the last point may add to a peak that is only approached there.
 priv const TAIL_TOLERANCE: f64 = 1e-4
 priv const PEAK_WITH_DELAYS: f64 = 1e-9
@@ -444,9 +446,11 @@ priv fn crossings_between(l: Looped, limit: Limit, from: f64, to: f64) -> Vec<f6
         points += 1
         if points > AXIS_POINTS { fail .NotConverged }
         let (c, r) = (0.5 * (a + b), 0.5 * (b - a))
-        let tiny = r <= 1e-11 * c || b <= 1e-14 * to
+        let tiny = r <= 1e-11 * c || b <= 1e-12 * to
         if local(l, c)? is .Some(v) {
             if v.rest(r) is .Some(rest) {
+                // Towards several poles at 0 the phase nears its limit without end, at gains too large to matter.
+                if limit is .Phase && v.value[0].abs() - v.slope[0].abs() * r - rest.at(0, 0) > LOUD { continue }
                 let (f, slope, doubt) = near_limit(limit, v, r, rest.at(0, 0))
                 // A little more than the bound, or a crossing right at an end would be lost from both sides.
                 if f.abs() > (slope.abs() * r + doubt) * (1.0 + 1e-9) { continue }
@@ -513,7 +517,7 @@ priv fn gains_beyond(l: Looped, w: f64) -> (f64, f64) fails { Error } {
 }
 
 /// The gain and phase crossovers of a continuous loop with delays. There may be no end of phase crossovers: they are
-/// given up to where none beyond can have a gain margin nearer zero, or gains stay below -60 dB.
+/// given up to where none beyond can have a gain margin nearer zero, or gains stay below -60 dB, and where the gain is below 100 dB.
 priv fn margins_with_delays(s: System) -> (Vec<Crossover>, Vec<Crossover>) fails { Error } {
     let bare = s.minimal_delays()?
     bare.delays = no_delays(1, 1)

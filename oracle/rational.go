@@ -10,7 +10,7 @@ import (
 // rationalFixtures records models with one input and output as transfer functions with a monic denominator.
 func rationalFixtures() *file {
 	f := &file{
-		path: "../controlsys/rational_fixtures_tests.blood", namespace: "controlsys", typ: "Rational", source: "controlsys v2.5.2-0.20261217",
+		path: "../controlsys/rational_fixtures_tests.blood", namespace: "controlsys", typ: "Rational", source: "controlsys v2.6.0",
 		fields: []string{"n: u64", "dt: f64", "a: Vec<f64>", "b: Vec<f64>", "c: Vec<f64>", "d: Vec<f64>", "num: Vec<f64>", "den: Vec<f64>", "gain: f64"},
 	}
 	rnd := rand.New(rand.NewPCG(191, 192))

@@ -10,7 +10,7 @@ import (
 // measuredFixtures records what Go reads from sampled loops: num/den, their margins nearest zero and their encirclements of -1.
 func measuredFixtures() *file {
 	f := &file{
-		path: "../controlsys/measured_fixtures_tests.blood", namespace: "controlsys", typ: "Sampled", source: "controlsys v2.5.2-0.20261217",
+		path: "../controlsys/measured_fixtures_tests.blood", namespace: "controlsys", typ: "Sampled", source: "controlsys v2.6.0",
 		fields: []string{"num: Vec<f64>", "den: Vec<f64>", "omega: Vec<f64>", "gain: f64", "gain_at: f64", "phase: f64", "phase_at: f64", "turns: i64"},
 	}
 	for _, c := range [][2][]float64{

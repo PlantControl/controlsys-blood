@@ -1,6 +1,6 @@
 # Porting rules
 
-**Source.** Port from `plantcontrol.org/v1/gonum` v0.20.27, the version controlsys requires, in
+**Source.** Port from `plantcontrol.org/v1/gonum` v0.20.28, the version controlsys requires, in
 `lapack/gonum` and `blas/gonum`. Record a deliberate difference in the routine's doc comment.
 
 **Layout.** Row-major: element `(i, j)` is `a[i * lda + j]`. Padding past the last column is never

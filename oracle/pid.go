@@ -10,7 +10,7 @@ import (
 // pidFixtures records Pidtune and TunePID designs. Gains are p, i, d, filter; empty where Go controlsys has no design.
 func pidFixtures() *file {
 	f := &file{
-		path: "../controlsys/pid_fixtures_tests.blood", namespace: "controlsys", typ: "Tuning", source: "controlsys v2.5.2-0.20261217",
+		path: "../controlsys/pid_fixtures_tests.blood", namespace: "controlsys", typ: "Tuning", source: "controlsys v2.6.0",
 		fields: []string{
 			"num: Vec<f64>", "den: Vec<f64>", "dt: f64", "delay: f64", "kind: PidKind", "crossover: f64", "margin: f64", "placed: Vec<f64>", "found: Vec<f64>", "best: Vec<f64>",
 		},
@@ -29,6 +29,19 @@ func pidFixtures() *file {
 		{[]float64{-2}, []float64{10, 1}, 0, 1.5, 0.3, 60},
 		{[]float64{1}, []float64{1, -1}, 0, 0, 3, 60},
 		{[]float64{1}, []float64{1, 1, 0}, 0, 0, 0.7, 50},
+		// Unstable, alone and with a lag, a delay, an integrator, a negative gain or a sample time.
+		{[]float64{2}, []float64{1, 1, -2}, 0, 0, 4, 45},
+		{[]float64{1}, []float64{1, -1}, 0, 0.1, 3, 45},
+		{[]float64{-1}, []float64{1, -0.5}, 0, 0, 2, 60},
+		{[]float64{1, 2}, []float64{1, -1, 0}, 0, 0, 5, 45},
+		{[]float64{1}, []float64{1, -0.4, 4}, 0, 0, 6, 45},
+		{[]float64{1}, []float64{1, 0, -1}, 0, 0, 4, 45},
+		{[]float64{0.1}, []float64{1, -1.1}, 0.1, 0, 4, 45},
+		{[]float64{0.1}, []float64{1, -1.1}, 0.1, 1, 3, 40},
+		// Integrators with a gain far from 1, and with a delay.
+		{[]float64{1e-6}, []float64{10, 11, 1, 0}, 0, 0, 0.05, 60},
+		{[]float64{-1e4}, []float64{1, -1.9, 0.9}, 0.1, 0, 0.5, 60},
+		{[]float64{1}, []float64{1, 1, 0}, 0, 2, 0.2, 60},
 	}
 	kinds := []string{"P", "I", "PI", "PD", "PDF", "PID", "PIDF"}
 	for _, p := range plants {

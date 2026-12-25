@@ -9,7 +9,7 @@ import (
 // reduceFixtures records Hankel singular values, reduced responses and staircase steps.
 func reduceFixtures() *file {
 	f := &file{
-		path: "../controlsys/reduce_fixtures_tests.blood", namespace: "controlsys", typ: "Reduction", source: "controlsys v2.5.2-0.20261217",
+		path: "../controlsys/reduce_fixtures_tests.blood", namespace: "controlsys", typ: "Reduction", source: "controlsys v2.6.0",
 		fields: []string{
 			"dt: f64", "a: Vec<f64>", "b: Vec<f64>", "c: Vec<f64>", "d: Vec<f64>", "steps: Vec<f64>", "back_steps: Vec<f64>",
 			"hankel: Vec<f64>", "omega: Vec<f64>", "matched: Vec<f64>", "truncated: Vec<f64>", "modred: Vec<f64>",

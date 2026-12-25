@@ -10,7 +10,7 @@ import (
 // modalFixtures records models split by their poles, truncated, scaled and in canonical states.
 func modalFixtures() *file {
 	f := &file{
-		path: "../controlsys/modal_fixtures_tests.blood", namespace: "controlsys", typ: "Modal", source: "controlsys v2.5.2-0.20261217",
+		path: "../controlsys/modal_fixtures_tests.blood", namespace: "controlsys", typ: "Modal", source: "controlsys v2.6.0",
 		fields: []string{
 			"n: u64", "a: Vec<f64>", "b: Vec<f64>", "c: Vec<f64>", "d: Vec<f64>", "dt: f64", "cutoff: f64", "omega: Vec<f64>", "stable: u64", "stable_part: Vec<f64>",
 			"slow: u64", "slow_part: Vec<f64>", "kept: u64", "truncated: Vec<f64>", "modal_a: Vec<f64>", "companion_a: Vec<f64>", "companion_c: Vec<f64>", "even: Vec<f64>", "prescaled: Vec<f64>",

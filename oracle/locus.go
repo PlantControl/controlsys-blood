@@ -10,7 +10,7 @@ import (
 // locusFixtures records the Nyquist counts and curve, and the root locus, of single loops.
 func locusFixtures() *file {
 	f := &file{
-		path: "../controlsys/locus_fixtures_tests.blood", namespace: "controlsys", typ: "Curve", source: "controlsys v2.5.2-0.20261217",
+		path: "../controlsys/locus_fixtures_tests.blood", namespace: "controlsys", typ: "Curve", source: "controlsys v2.6.0",
 		fields: []string{
 			"n: u64", "a: Vec<f64>", "b: Vec<f64>", "c: Vec<f64>", "d: f64", "dt: f64", "delay: f64", "omega: Vec<f64>",
 			"curve: Vec<f64>", "encirclements: i64", "open: u64", "closed: u64", "gains: Vec<f64>", "poles: Vec<f64>",

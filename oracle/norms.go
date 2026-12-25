@@ -10,7 +10,7 @@ import (
 // normsFixtures records H2 and H-infinity norms and output covariances.
 func normsFixtures() *file {
 	f := &file{
-		path: "../controlsys/norms_fixtures_tests.blood", namespace: "controlsys", typ: "Norms", source: "controlsys v2.5.2-0.20261217",
+		path: "../controlsys/norms_fixtures_tests.blood", namespace: "controlsys", typ: "Norms", source: "controlsys v2.6.0",
 		fields: []string{
 			"dt: f64", "a: Vec<f64>", "b: Vec<f64>", "c: Vec<f64>", "d: Vec<f64>", "noise: Vec<f64>",
 			"h2: f64", "gain: f64", "frequency: f64", "covariance: Vec<f64>",
