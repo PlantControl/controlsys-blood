@@ -162,3 +162,16 @@ test "test signals repeat with their period" {
         assert (got - want).abs() <= 1e-15
     }
 }
+
+test "a stable loop with a delay settles over hundreds of delays" {
+    // Go controlsys v2.6.0 let rounding grow to 1e10 here.
+    let plant = System.of(matrix(2, 2, [0.0, 1.0, 0.0, -0.2]), matrix(2, 1, [0.0, 0.02]), matrix(1, 2, [1.0, 0.0]), matrix_of(0.0), 0.0)?
+    plant.set_input_delay([2.0])?
+    let open = pid_loop(Pid { p: 0.6746410916523836, i: 0.003618546717852743, d: 0.0 }, plant)?
+    let loop_ = feedback(open, System.gain(Matrix.identity(1), 0.0)?, .Negative)?
+    let n = 512u64
+    let y = loop_.simulate(Matrix { rows: n, cols: 1, data: Vec.filled(n, 1.0f64) }, 1197.0886247893247 / 511.0, Vec.filled(loop_.states(), 0.0f64))?
+    let peak: f64 = 0.0
+    for v in y.data { peak = std.num.max(peak, v.abs()) }
+    assert (peak - 1.1109).abs() <= 1e-3 && (y.data[n - 1] - 1.00009).abs() <= 1e-4
+}
