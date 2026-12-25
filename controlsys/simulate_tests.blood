@@ -163,15 +163,50 @@ test "test signals repeat with their period" {
     }
 }
 
-test "a stable loop with a delay settles over hundreds of delays" {
+test "stable loops with a delay settle over hundreds of delays" {
     // Go controlsys v2.6.0 let rounding grow to 1e10 here.
-    let plant = System.of(matrix(2, 2, [0.0, 1.0, 0.0, -0.2]), matrix(2, 1, [0.0, 0.02]), matrix(1, 2, [1.0, 0.0]), matrix_of(0.0), 0.0)?
-    plant.set_input_delay([2.0])?
-    let open = pid_loop(Pid { p: 0.6746410916523836, i: 0.003618546717852743, d: 0.0 }, plant)?
-    let loop_ = feedback(open, System.gain(Matrix.identity(1), 0.0)?, .Negative)?
-    let n = 512u64
-    let y = loop_.simulate(Matrix { rows: n, cols: 1, data: Vec.filled(n, 1.0f64) }, 1197.0886247893247 / 511.0, Vec.filled(loop_.states(), 0.0f64))?
-    let peak: f64 = 0.0
-    for v in y.data { peak = std.num.max(peak, v.abs()) }
-    assert (peak - 1.1109).abs() <= 1e-3 && (y.data[n - 1] - 1.00009).abs() <= 1e-4
+    // Plants in controllable form: the last row of A, then C.
+    let loops: Vec<(Vec<f64>, Vec<f64>, f64, f64, f64, f64)> = [
+        ([0.0, -0.2], [0.02, 0.0], 2.0, 0.6746410916523836, 0.003618546717852743, 1197.0886247893247),
+        ([-0.1], [0.065], 5.0, 1.2, 0.12, 1500.0),
+        ([-1.0, -3.0, -3.0], [1.0, 0.0, 0.0], 0.7, 1.0, 0.4, 700.0),
+        ([-1.0, -0.6], [1.0, 0.0], 0.5, 0.2, 0.2, 700.0),
+    ]
+    for (last, c, tau, p, i, horizon) in loops {
+        let n = last.len()
+        let a = Matrix.zeros(n, n)
+        let b = Matrix.zeros(n, 1)
+        for k in 0..n {
+            a.data[(n - 1) * n + k] = last[k]
+            if k + 1 < n { a.data[k * n + k + 1] = 1.0 }
+        }
+        b.data[n - 1] = 1.0
+        let plant = System.of(a, b, matrix(1, n, c), matrix_of(0.0), 0.0)?
+        plant.set_input_delay([tau])?
+        let open = pid_loop(Pid { p, i, d: 0.0 }, plant)?
+        let loop_ = feedback(open, System.gain(Matrix.identity(1), 0.0)?, .Negative)?
+        let rest = Vec.filled(loop_.states(), 0.0f64)
+        for count in [101u64, 512, 601, 1001] {
+            let dt = horizon / (count - 1).to_f64()
+            let y = loop_.simulate(Matrix { rows: count, cols: 1, data: Vec.filled(count, 1.0f64) }, dt, rest)?
+            assert (y.data[count - 1] - 1.0).abs() <= 1e-3
+            // Two samples reach the same times without the steps between.
+            for k in [1u64, count / 50, count / 10, count - 1] {
+                let direct = loop_.simulate(matrix(2, 1, [1.0, 1.0]), k.to_f64() * dt, rest)?
+                assert (y.data[k] - direct.data[1]).abs() <= 1e-7
+            }
+            // A square wave is a sum of shifted steps.
+            let half = count / 3
+            let wave = loop_.simulate(Matrix { rows: count, cols: 1, data: [if k / half % 2 == 0 { 1.0f64 } else { -1.0 } for k in 0..count] }, dt, rest)?
+            for k in [count / 10, count / 2, count - 1] {
+                let want = y.data[k]
+                let sign: f64 = -2.0
+                for j in 1..k / half + 1 {
+                    want += sign * y.data[k - j * half]
+                    sign = -sign
+                }
+                assert (wave.data[k] - want).abs() <= 1e-7
+            }
+        }
+    }
 }
