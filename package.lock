@@ -17,7 +17,6 @@ Lock {
       commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
       hash: "blake3:7f1213f55720b3b0205d1ee4b18657644a33faf885cdbeb1ea8a20c04e422ead"
       path: "pkg/verify"
-      test_only: true
     }
   ]
 }

@@ -1,0 +1,500 @@
+/// Proofs by exhaustion that each routine does what its definition says, for every shape and option in a stated range.
+///
+/// Inputs are whole numbers, so sums are exact and must match bit for bit. Padding and the parts a routine must not read
+/// hold NaN, so reading or writing them shows.
+namespace dblas
+
+priv fn side_of(d: u64) -> Side { if d == 0 { .Left } else { .Right } }
+priv fn uplo_of(d: u64) -> Uplo { if d == 0 { .Upper } else { .Lower } }
+priv fn trans_of(d: u64) -> blas.Transpose { if d == 0 { .NoTrans } else { .Trans } }
+priv fn diag_of(d: u64) -> Diag { if d == 0 { .NonUnit } else { .Unit } }
+
+/// Element `(i, j)` of `op(a)`.
+priv fn element(trans: blas.Transpose, a: [f64], lda: u64, i: u64, j: u64) -> f64 {
+    if trans is .NoTrans { a[i * lda + j] } else { a[j * lda + i] }
+}
+
+/// `fits` and `fits_matrix` against a count of the places touched.
+@derive(Copy)
+priv struct Fitting {}
+
+impl proving.Law for Fitting {
+    fn cases(_l: Self) -> u64 { 6 * 6 * 6 * 40 }
+    fn holds(_l: Self, at: u64) -> bool {
+        let d = proving.Digits.of(at)
+        let (m, n, ld, len) = (d.next(6), d.next(6), d.next(6), d.next(40))
+        let apart = ld >= 1 && ld >= n
+        let inside = true
+        for i in 0..m { for j in 0..n { if i * ld + j >= len { inside = false } } }
+        // The same digits as a vector: `m` elements from `n` with stride `ld`.
+        let along = ld > 0
+        for i in 0..m { if n + i * ld >= len { along = false } }
+        fits_matrix(m, n, ld, len) == (apart && inside) && fits(m, n, ld, len) == along
+    }
+    fn describe(_l: Self, at: u64) -> str {
+        let d = proving.Digits.of(at)
+        "m, n, ld, len = ${d.next(6)}, ${d.next(6)}, ${d.next(6)}, ${d.next(40)}"
+    }
+}
+
+test "proof: the size checks accept exactly the buffers that hold every element" { proving.every_case("fits", Fitting {}).assert_proved() }
+
+/// `op(a) * op(b)` where `a` and `b` have a single 1. Products are linear in each matrix, so these cases settle a shape for all
+/// matrices, apart from rounding.
+@derive(Copy)
+priv struct UnitProducts { m: u64, n: u64, k: u64 }
+
+impl proving.Law for UnitProducts {
+    fn cases(l: Self) -> u64 { 4 * l.m * l.k * l.k * l.n }
+    fn holds(l: Self, at: u64) -> bool {
+        let d = proving.Digits.of(at)
+        let (ta, tb) = (trans_of(d.next(2)), trans_of(d.next(2)))
+        let (i, p, q, j) = (d.next(l.m), d.next(l.k), d.next(l.k), d.next(l.n))
+        let (lda, ldb, ldc) = ((if ta is .NoTrans { l.k } else { l.m }) + 1, (if tb is .NoTrans { l.n } else { l.k }) + 2, l.n + 1)
+        let a = Vec.filled((if ta is .NoTrans { l.m } else { l.k }) * lda, 0.0f64)
+        let b = Vec.filled((if tb is .NoTrans { l.k } else { l.n }) * ldb, 0.0f64)
+        a[if ta is .NoTrans { i * lda + p } else { p * lda + i }] = 1.0
+        b[if tb is .NoTrans { q * ldb + j } else { j * ldb + q }] = 1.0
+        let c = Vec.filled(l.m * ldc, 5.0f64)
+        dgemm(ta, tb, l.m, l.n, l.k, 3.0, a, lda, b, ldb, 2.0, mut c, ldc)
+        for r in 0..l.m {
+            for s in 0..ldc {
+                let want = if s == l.n { 5.0f64 } else if p == q && r == i && s == j { 13.0 } else { 10.0 }
+                if c[r * ldc + s] != want { return false }
+            }
+        }
+        true
+    }
+    fn describe(l: Self, at: u64) -> str {
+        let d = proving.Digits.of(at)
+        "${l.m}x${l.n}, k = ${l.k}: transposes ${d.next(2)}${d.next(2)}, a(${d.next(l.m)}, ${d.next(l.k)}) b(${d.next(l.k)}, ${d.next(l.n)})"
+    }
+}
+
+test "proof: small products are right for all matrices up to 5 x 9 x 3" {
+    for m in 1..=5u64 { for n in 1..=9u64 { for k in 1..=3u64 { proving.every_case("dgemm", UnitProducts { m, n, k }).assert_proved() } } }
+}
+
+test "proof: packed products are right for all matrices at shapes around the tile" {
+    for (m, n, k) in [(11u64, 15u64, 7u64), (12, 16, 6), (13, 17, 5), (7, 9, 16), (6, 8, 21)] { proving.every_case("dgemm packed", UnitProducts { m, n, k }).assert_proved() }
+}
+
+priv const HIDDEN: f64 = 0.0 / 0.0
+priv fn factor_of(d: u64) -> f64 { [0.0f64, 1.0, -2.0][d] }
+
+/// Whether two buffers hold the same numbers, with NaN in the same places.
+priv fn alike(xs: [f64], ys: [f64]) -> bool {
+    for i in 0..xs.len() { if xs[i] != ys[i] && !(xs[i].is_nan() && ys[i].is_nan()) { return false } }
+    xs.len() == ys.len()
+}
+
+/// An `m x n` matrix of small whole numbers, none of them zero, with NaN between its rows.
+priv fn dense(m: u64, n: u64, ld: u64, salt: u64) -> Vec<f64> {
+    [if at % ld < n { ((at / ld * 5 + at % ld * 3 + salt) % 7).to_f64() - 3.5 } else { HIDDEN } for at in 0..m * ld].map { v => v * 2.0 }
+}
+
+/// Keeps one triangle and hides the rest, and the diagonal too if it is taken to be 1.
+priv fn only(uplo: Uplo, diag: Diag, n: u64, ld: u64, move a: Vec<f64>) -> Vec<f64> {
+    for i in 0..n {
+        for j in 0..n { if (if uplo == .Upper { j < i } else { j > i }) { a[i * ld + j] = HIDDEN } }
+        a[i * ld + i] = if diag == .Unit { HIDDEN } else { [1.0f64, -2.0, 4.0][i % 3] }
+    }
+    a
+}
+
+/// Element `(i, j)` of `op(a)` for a triangle.
+priv fn triangular(uplo: Uplo, trans: blas.Transpose, diag: Diag, a: [f64], ld: u64, i: u64, j: u64) -> f64 {
+    let (r, c) = if trans is .NoTrans { (i, j) } else { (j, i) }
+    if r == c { return if diag == .Unit { 1.0 } else { a[r * ld + c] } }
+    if (uplo == .Upper) == (c > r) { a[r * ld + c] } else { 0.0 }
+}
+
+/// Element `(i, j)` of a symmetric matrix of which one triangle is stored.
+priv fn mirrored(uplo: Uplo, a: [f64], ld: u64, i: u64, j: u64) -> f64 {
+    let (low, high) = (std.num.min(i, j), std.num.max(i, j))
+    if uplo == .Upper { a[low * ld + high] } else { a[high * ld + low] }
+}
+
+/// The options of one triangular call.
+@derive(Copy, Show)
+priv struct Triangle { side: Side, uplo: Uplo, turned: bool, diag: Diag, m: u64, n: u64, pad: u64, alpha: f64 }
+
+priv fn Triangle.of(at: u64) -> Triangle {
+    let d = proving.Digits.of(at)
+    Triangle {
+        side: side_of(d.next(2)), uplo: uplo_of(d.next(2)), turned: d.next(2) == 1, diag: diag_of(d.next(2)),
+        m: d.next(8), n: d.next(8), pad: d.next(2), alpha: factor_of(d.next(3)),
+    }
+}
+
+/// `dtrmm` by its definition, and `dtrsm` as its inverse; `dtrmv` and `dtrsv` on each column.
+@derive(Copy)
+priv struct Triangles {}
+
+impl proving.Law for Triangles {
+    fn cases(_l: Self) -> u64 { 16 * 8 * 8 * 2 * 3 }
+    fn holds(_l: Self, at: u64) -> bool {
+        let t = Triangle.of(at)
+        let trans: blas.Transpose = if t.turned { .Trans } else { .NoTrans }
+        let size = if t.side == .Left { t.m } else { t.n }
+        let (lda, ldb) = (std.num.max(size, 1) + t.pad, std.num.max(t.n, 1) + t.pad)
+        let a = only(t.uplo, t.diag, size, lda, dense(size, size, lda, 1))
+        let x = dense(t.m, t.n, ldb, 2)
+        let product = x.clone()
+        for i in 0..t.m {
+            for j in 0..t.n {
+                let sum: f64 = 0.0
+                for k in 0..size {
+                    sum += if t.side == .Left { triangular(t.uplo, trans, t.diag, a, lda, i, k) * x[k * ldb + j] } else {
+                        x[i * ldb + k] * triangular(t.uplo, trans, t.diag, a, lda, k, j)
+                    }
+                }
+                product[i * ldb + j] = sum
+            }
+        }
+        let scaled = product.clone()
+        for v in mut scaled { v *= t.alpha }
+        let got = x.clone()
+        dtrmm(t.side, t.uplo, trans, t.diag, t.m, t.n, t.alpha, a, lda, mut got, ldb)
+        if !alike(got, scaled) { return false }
+
+        let want = x.clone()
+        for v in mut want { v *= t.alpha }
+        let solved = product.clone()
+        dtrsm(t.side, t.uplo, trans, t.diag, t.m, t.n, t.alpha, a, lda, mut solved, ldb)
+        if !alike(solved, want) { return false }
+
+        if t.side == .Left && t.n > 0 && t.m > 0 {
+            let (times, back) = (x.clone(), product.clone())
+            for j in 0..t.n {
+                dtrmv(t.uplo, trans, t.diag, t.m, a, lda, mut times[j..times.len()], ldb)
+                dtrsv(t.uplo, trans, t.diag, t.m, a, lda, mut back[j..back.len()], ldb)
+            }
+            if !alike(times, product) || !alike(back, x) { return false }
+        }
+        true
+    }
+    fn describe(_l: Self, at: u64) -> str { "${Triangle.of(at)}" }
+}
+
+test "proof: triangular products and solves are right for every option up to 7 x 7" { proving.every_case("triangles", Triangles {}).assert_proved() }
+
+@derive(Copy, Show)
+priv struct Update { uplo: Uplo, turned: bool, n: u64, k: u64, pad: u64, alpha: f64, beta: f64, incx: u64, incy: u64 }
+
+priv fn Update.of(at: u64) -> Update {
+    let d = proving.Digits.of(at)
+    Update {
+        uplo: uplo_of(d.next(2)), turned: d.next(2) == 1, n: d.next(7), k: d.next(6), pad: d.next(2), alpha: factor_of(d.next(3)),
+        beta: factor_of(d.next(3)), incx: d.next(2) + 1, incy: d.next(2) + 1,
+    }
+}
+
+/// `count` numbers with NaN in the gaps between them.
+priv fn spread(count: u64, inc: u64, salt: u64) -> Vec<f64> { dense(count, 1, inc, salt) }
+
+/// `dsyrk`, `dsyr2k`, `dsymv`, `dsyr2`, `dgemv` and `dger` by their definitions.
+@derive(Copy)
+priv struct Updates {}
+
+impl proving.Law for Updates {
+    fn cases(_l: Self) -> u64 { 4 * 7 * 6 * 2 * 9 * 4 }
+    fn holds(_l: Self, at: u64) -> bool {
+        let u = Update.of(at)
+        let trans: blas.Transpose = if u.turned { .Trans } else { .NoTrans }
+        let (rows, cols) = if u.turned { (u.k, u.n) } else { (u.n, u.k) }
+        let (ld, ldc) = (std.num.max(cols, 1) + u.pad, std.num.max(u.n, 1) + u.pad)
+        let (a, b) = (dense(rows, cols, ld, 1), dense(rows, cols, ld, 4))
+        let c = only(u.uplo, .NonUnit, u.n, ldc, dense(u.n, u.n, ldc, 2))
+        let (one, two) = (c.clone(), c.clone())
+        for i in 0..u.n {
+            for j in 0..u.n {
+                let (s, t) = (0.0f64, 0.0f64)
+                for k in 0..u.k {
+                    s += element(trans, a, ld, i, k) * element(trans, a, ld, j, k)
+                    t += element(trans, a, ld, i, k) * element(trans, b, ld, j, k) + element(trans, b, ld, i, k) * element(trans, a, ld, j, k)
+                }
+                one[i * ldc + j] = u.alpha * s + u.beta * c[i * ldc + j]
+                two[i * ldc + j] = u.alpha * t + u.beta * c[i * ldc + j]
+            }
+        }
+        let (got1, got2) = (c.clone(), c.clone())
+        dsyrk(u.uplo, trans, u.n, u.k, u.alpha, a, ld, u.beta, mut got1, ldc)
+        dsyr2k(u.uplo, trans, u.n, u.k, u.alpha, a, ld, b, ld, u.beta, mut got2, ldc)
+        if !alike(got1, one) || !alike(got2, two) { return false }
+
+        let (x, y) = (spread(u.n, u.incx, 3), spread(u.n, u.incy, 5))
+        let (want, sum) = (y.clone(), c.clone())
+        for i in 0..u.n {
+            let s: f64 = 0.0
+            for j in 0..u.n {
+                s += mirrored(u.uplo, c, ldc, i, j) * x[j * u.incx]
+                sum[i * ldc + j] += u.alpha * (x[i * u.incx] * y[j * u.incy] + y[i * u.incy] * x[j * u.incx])
+            }
+            want[i * u.incy] = u.alpha * s + u.beta * y[i * u.incy]
+        }
+        let (got, turned) = (y.clone(), c.clone())
+        dsymv(u.uplo, u.n, u.alpha, c, ldc, x, u.incx, u.beta, mut got, u.incy)
+        dsyr2(u.uplo, u.n, u.alpha, x, u.incx, y, u.incy, mut turned, ldc)
+        if !alike(got, want) || !alike(turned, sum) { return false }
+
+        let (x, y) = (spread(u.k, u.incx, 3), spread(u.n, u.incy, 5))
+        let (want, outer) = (y.clone(), a.clone())
+        for i in 0..u.n {
+            let s: f64 = 0.0
+            for k in 0..u.k { s += element(trans, a, ld, i, k) * x[k * u.incx] }
+            want[i * u.incy] = u.alpha * s + u.beta * y[i * u.incy]
+        }
+        let got = y.clone()
+        dgemv(trans, rows, cols, u.alpha, a, ld, x, u.incx, u.beta, mut got, u.incy)
+        if !alike(got, want) { return false }
+        let (left, right) = (spread(rows, u.incx, 3), spread(cols, u.incy, 5))
+        for i in 0..rows { for j in 0..cols { outer[i * ld + j] += u.alpha * left[i * u.incx] * right[j * u.incy] } }
+        let got = a.clone()
+        dger(rows, cols, u.alpha, left, u.incx, right, u.incy, mut got, ld)
+        alike(got, outer)
+    }
+    fn describe(_l: Self, at: u64) -> str { "${Update.of(at)}" }
+}
+
+test "proof: symmetric updates and matrix-vector products are right for every option up to 6 x 6" { proving.every_case("updates", Updates {}).assert_proved() }
+
+@derive(Copy, Show)
+priv struct Strided { n: u64, incx: u64, incy: u64, from: u64, scale: f64 }
+
+priv fn Strided.of(at: u64) -> Strided {
+    let d = proving.Digits.of(at)
+    Strided { n: d.next(20), incx: d.next(3) + 1, incy: d.next(3) + 1, from: d.next(3), scale: factor_of(d.next(3)) }
+}
+
+/// The vector routines by their definitions, at every length around the SIMD width.
+@derive(Copy)
+priv struct Vectors {}
+
+impl proving.Law for Vectors {
+    fn cases(_l: Self) -> u64 { 20 * 27 * 3 }
+    fn holds(_l: Self, at: u64) -> bool {
+        let v = Strided.of(at)
+        let (n, size) = (v.n, 20 * v.incx)
+        let second = v.from + size
+        // `x` and `y` share one buffer.
+        let all = Vec.filled(second + 20 * v.incy, HIDDEN)
+        let (x, y) = (spread(n, v.incx, 1), spread(n, v.incy, 4))
+        for i in 0..n {
+            all[v.from + i * v.incx] = x[i * v.incx]
+            all[second + i * v.incy] = y[i * v.incy]
+        }
+        let (sum, swapped, turned) = (all.clone(), all.clone(), all.clone())
+        let (scaled, dot, total, largest, first): (Vec<f64>, f64, f64, f64, u64) = (x.clone(), 0.0, 0.0, -1.0, 0)
+        for i in 0..n {
+            let (p, q) = (x[i * v.incx], y[i * v.incy])
+            sum[second + i * v.incy] = q + v.scale * p
+            swapped[v.from + i * v.incx] = q
+            swapped[second + i * v.incy] = p
+            turned[v.from + i * v.incx] = 3.0 * p + v.scale * q
+            turned[second + i * v.incy] = 3.0 * q - v.scale * p
+            scaled[i * v.incx] = v.scale * p
+            dot += p * q
+            total += p.abs()
+            if p.abs() > largest {
+                largest = p.abs()
+                first = i
+            }
+        }
+        let (a, b, c, s, copy) = (all.clone(), all.clone(), all.clone(), x.clone(), y.clone())
+        daxpy_in(n, v.scale, mut a, v.from, v.incx, second, v.incy)
+        dswap_in(n, mut b, v.from, v.incx, second, v.incy)
+        drot_in(n, mut c, v.from, v.incx, second, v.incy, 3.0, v.scale)
+        dscal(n, v.scale, mut s, v.incx)
+        if !alike(a, sum) || !alike(b, swapped) || !alike(c, turned) || !alike(s, scaled) { return false }
+        if ddot(n, x, v.incx, y, v.incy) != dot || dasum(n, x, v.incx) != total { return false }
+        if n > 0 && idamax(n, x, v.incx) != first { return false }
+        dcopy(n, x, v.incx, mut copy, v.incy)
+        for i in 0..n { if copy[i * v.incy] != x[i * v.incx] { return false } }
+        true
+    }
+    fn describe(_l: Self, at: u64) -> str { "${Strided.of(at)}" }
+}
+
+test "proof: vector routines are right at every length up to 19, stride up to 3 and offset" { proving.every_case("vectors", Vectors {}).assert_proved() }
+
+priv fn form_of(d: u64) -> Form { [Form.NoTrans, .Trans, .ConjTrans][d] }
+
+/// The complex number `d` of the 25 whole ones of size up to 2.
+priv fn gaussian(d: u64) -> Complex { Complex { re: (d % 5).to_f64() - 2.0, im: (d / 5).to_f64() - 2.0 } }
+
+@derive(Copy, Show)
+priv struct Mixed { form_a: Form, form_b: Form, lower: bool, unit: bool, m: u64, n: u64, k: u64, alpha: u64, beta: u64 }
+
+priv fn Mixed.of(at: u64) -> Mixed {
+    let d = proving.Digits.of(at)
+    Mixed {
+        form_a: form_of(d.next(3)), form_b: form_of(d.next(3)), lower: d.next(2) == 1, unit: d.next(2) == 1, m: d.next(6), n: d.next(7),
+        k: d.next(5), alpha: d.next(3) * 6, beta: d.next(3) * 6,
+    }
+}
+
+/// `zgemm` by its definition, and `ztrsm` undoing a product.
+@derive(Copy)
+priv struct ComplexProducts {}
+
+impl proving.Law for ComplexProducts {
+    fn cases(_l: Self) -> u64 { 9 * 4 * 6 * 7 * 5 * 9 }
+    fn holds(_l: Self, at: u64) -> bool {
+        let x = Mixed.of(at)
+        let (alpha, beta) = (gaussian(x.alpha), gaussian(x.beta))
+        let hidden = Complex { re: HIDDEN, im: HIDDEN }
+        let (lda, ldb, ldc) = ((if x.form_a == .NoTrans { x.k } else { x.m }) + 1, (if x.form_b == .NoTrans { x.n } else { x.k }) + 1, x.n + 1)
+        let a = [if i % lda + 1 == lda { hidden } else { gaussian(i * 7 % 25) } for i in 0..(if x.form_a == .NoTrans { x.m } else { x.k }) * lda]
+        let b = [if i % ldb + 1 == ldb { hidden } else { gaussian(i * 9 % 25) } for i in 0..(if x.form_b == .NoTrans { x.k } else { x.n }) * ldb]
+        // `c` must not be read when `beta` is zero.
+        let c = [if beta == Complex.zero() { hidden } else { gaussian(i * 4 % 25) } for i in 0..x.m * ldc]
+        let want = c.clone()
+        for i in 0..x.m {
+            for j in 0..x.n {
+                let sum = if beta == Complex.zero() { beta } else { beta.mul(c[i * ldc + j]) }
+                for k in 0..x.k { sum = sum.add(alpha.mul(entry(x.form_a, a, lda, i, k).mul(entry(x.form_b, b, ldb, k, j)))) }
+                want[i * ldc + j] = sum
+            }
+        }
+        zgemm(x.form_a, x.form_b, x.m, x.n, x.k, alpha, a, lda, b, ldb, beta, mut c, ldc)
+        for i in 0..c.len() { if c[i] != want[i] && !(c[i].re.is_nan() && want[i].re.is_nan()) { return false } }
+
+        let (uplo, diag): (Uplo, Diag) = (if x.lower { .Lower } else { .Upper }, if x.unit { .Unit } else { .NonUnit })
+        let (t, full) = (Vec.filled(x.m * x.m, hidden), Vec.filled(x.m * x.m, Complex.zero()))
+        for i in 0..x.m {
+            for j in 0..x.m {
+                if i == j {
+                    let on = [Complex { re: 0.0, im: 1.0 }, Complex { re: -1.0, im: 0.0 }, Complex { re: 2.0, im: 0.0 }][i % 3]
+                    if x.unit { full[i * x.m + j] = Complex.one() } else {
+                        t[i * x.m + j] = on
+                        full[i * x.m + j] = on
+                    }
+                } else if x.lower == (j < i) {
+                    t[i * x.m + j] = gaussian((i * 5 + j * 3) % 25)
+                    full[i * x.m + j] = gaussian((i * 5 + j * 3) % 25)
+                }
+            }
+        }
+        let rhs = Vec.filled(x.m * ldc, hidden)
+        for i in 0..x.m {
+            for j in 0..x.n {
+                rhs[i * ldc + j] = Complex.zero()
+                for k in 0..x.m { rhs[i * ldc + j] = rhs[i * ldc + j].add(entry(x.form_a, full, x.m, i, k).mul(gaussian((k * 7 + j) % 25))) }
+            }
+        }
+        ztrsm(uplo, x.form_a, diag, x.m, x.n, t, std.num.max(x.m, 1), mut rhs, ldc)
+        for i in 0..x.m { for j in 0..x.n { if rhs[i * ldc + j] != gaussian((i * 7 + j) % 25) { return false } } }
+        true
+    }
+    fn describe(_l: Self, at: u64) -> str { "${Mixed.of(at)}" }
+}
+
+test "proof: complex products and solves are right for every form up to 5 x 6 x 4" { proving.every_case("complex products", ComplexProducts {}).assert_proved() }
+
+/// The field laws, on every triple of whole complex numbers of size up to 2.
+@derive(Copy)
+priv struct Field {}
+
+impl proving.Law for Field {
+    fn cases(_l: Self) -> u64 { 25 * 25 * 25 }
+    fn holds(_l: Self, at: u64) -> bool {
+        let d = proving.Digits.of(at)
+        let (x, y, z) = (gaussian(d.next(25)), gaussian(d.next(25)), gaussian(d.next(25)))
+        let same = x.mul(y) == y.mul(x) && x.mul(y).mul(z) == x.mul(y.mul(z)) && x.mul(y.add(z)) == x.mul(y).add(x.mul(z))
+            && x.sub(y) == x.add(y.neg()) && x.mul(y).conj() == x.conj().mul(y.conj()) && x.mul(x.conj()).re == x.re * x.re + x.im * x.im
+        let undone = y == Complex.zero() || x.mul(y).div(y).sub(x).abs1() <= 4e-15
+        same && undone && x.abs1() >= x.abs() && (x.abs() * x.abs() - x.mul(x.conj()).re).abs() <= 1e-14
+    }
+    fn describe(_l: Self, at: u64) -> str {
+        let d = proving.Digits.of(at)
+        "${gaussian(d.next(25))}, ${gaussian(d.next(25))}, ${gaussian(d.next(25))}"
+    }
+}
+
+test "proof: complex numbers obey the field laws" { proving.every_case("field", Field {}).assert_proved() }
+
+/// Division and norms of numbers near every edge of the range: finite and right wherever the answer is in range.
+@derive(Copy)
+priv struct Extremes {}
+
+priv fn edge(d: u64) -> f64 { [0.0f64, 1.0, -1.5, 1e-300, -1e-160, 1e160, -1e300, 1.7e308][d] }
+
+/// `v * 2^-e` for an `e` that makes the largest part near 1.
+priv fn near_one(x: Complex) -> (Complex, f64) {
+    let (out, up) = (x, 0.0f64)
+    while out.abs1() >= 2.0 || !out.abs1().is_finite() {
+        out = out.scale(0.5)
+        up += 1.0
+    }
+    while out.abs1() < 0.5 {
+        out = out.scale(2.0)
+        up -= 1.0
+    }
+    (out, up)
+}
+
+/// `x * 2^by`.
+priv fn shifted(x: f64, by: f64) -> f64 {
+    let (out, left) = (x, by)
+    while left > 0.0 {
+        out *= 2.0
+        left -= 1.0
+    }
+    while left < 0.0 {
+        out *= 0.5
+        left += 1.0
+    }
+    out
+}
+
+impl proving.Law for Extremes {
+    fn cases(_l: Self) -> u64 { 8 * 8 * 8 * 8 }
+    fn holds(_l: Self, at: u64) -> bool {
+        let d = proving.Digits.of(at)
+        let (x, y) = (Complex { re: edge(d.next(8)), im: edge(d.next(8)) }, Complex { re: edge(d.next(8)), im: edge(d.next(8)) })
+        if x == Complex.zero() || y == Complex.zero() { return true }
+        let ((u, up), (v, down)) = (near_one(x), near_one(y))
+        let size = v.re * v.re + v.im * v.im
+        let want = Complex { re: (u.re * v.re + u.im * v.im) / size, im: (u.im * v.re - u.re * v.im) / size }
+        let (lift, got) = (up - down, x.div(y))
+        // Out of range, or among the denormal numbers, where only the size can be asked for.
+        if lift > 1020.0 { return true }
+        if lift < -1015.0 { return got.abs1() < 1e-300 }
+        let back = Complex { re: shifted(got.re, -lift), im: shifted(got.im, -lift) }
+        let quotient = back.sub(want).abs1() <= 1e-12 * want.abs1()
+        let norm = dnrm2(2, [x.re, x.im], 1)
+        let length = !(up < 1023.0) || (shifted(norm, -up) / (u.re * u.re + u.im * u.im).sqrt() - 1.0).abs() <= 1e-12
+        quotient && length
+    }
+    fn describe(_l: Self, at: u64) -> str {
+        let d = proving.Digits.of(at)
+        "(${edge(d.next(8))}, ${edge(d.next(8))}) / (${edge(d.next(8))}, ${edge(d.next(8))})"
+    }
+}
+
+test "proof: division and norms are accurate at every edge of the range" { proving.every_case("extremes", Extremes {}).assert_proved() }
+
+test "threaded products are the serial ones, bit for bit, at every remainder of the blocks" {
+    provide { std.tasks.PoolTasks } {
+        for m in 96..=108u64 {
+            for n in [97u64, 104] {
+                let (a, b) = (dense(m, 110, 111, 1), dense(110, n, n + 1, 2))
+                let (one, many) = (Vec.filled(m * (n + 1), 7.0f64), Vec.filled(m * (n + 1), 7.0f64))
+                dgemm(.NoTrans, .NoTrans, m, n, 110, 0.7, a, 111, b, n + 1, 0.3, mut one, n + 1)
+                dgemm_par(.NoTrans, .NoTrans, m, n, 110, 0.7, a, 111, b, n + 1, 0.3, mut many, n + 1)
+                assert alike(one, many)
+            }
+        }
+    }
+}
+
+test "copies fill exactly their own elements" {
+    for m in 0..=5u64 {
+        for n in 0..=5u64 {
+            let (a, b) = (dense(m, n, n + 1, 1), Vec.filled(m * (n + 2), 9.0f64))
+            dlacpy(m, n, a, n + 1, mut b, n + 2)
+            for i in 0..m { for j in 0..n + 2 { assert b[i * (n + 2) + j] == (if j < n { a[i * (n + 1) + j] } else { 9.0 }) } }
+        }
+    }
+}

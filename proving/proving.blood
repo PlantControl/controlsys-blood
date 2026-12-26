@@ -1,0 +1,54 @@
+/// Proofs by exhaustion: a law is run in every case of a finite set.
+namespace proving
+
+/// Something said to be true in each of `cases()` cases, numbered from 0.
+pub trait Law {
+    fn cases(l: Self) -> u64;
+    fn holds(l: Self, at: u64) -> bool from {};
+    /// The case in words, for a counterexample.
+    fn describe(l: Self, at: u64) -> str;
+}
+
+/// The machine whose states are the cases of a law, visited in order, so that the first case to fail is the one reported.
+@derive(Copy)
+priv struct Every<L> { law: L }
+
+@derive(Copy, Eq, Show)
+priv enum Next { Next }
+
+impl<L: Law> verify.Model<u64, Next> for Every<L> {
+    fn init(m: Self, mut out: Vec<u64>) { if m.law.cases() > 0 { out.push(0) } }
+    fn actions(m: Self, s: u64, mut out: Vec<Next>) { if s + 1 < m.law.cases() { out.push(.Next) } }
+    fn step(m: Self, s: u64, _a: Next) -> Option<u64> { if s + 1 < m.law.cases() { .Some(s + 1) } else { .None } }
+    fn check(m: Self, s: u64, mut broken: Vec<verify.FailureId>) {
+        if !m.law.holds(s) { broken.push(verify.FailureId.invariant("case ${s}: ${m.law.describe(s)}", .Custom("law"))) }
+    }
+}
+
+impl<L: Law> verify.Named<Next> for Every<L> {
+    fn action_name(_m: Self, _a: Next) -> str { "next" }
+}
+
+/// `Proved` only if the law held in every case, and there was at least one. Follow it with `.assert_proved()`.
+pub fn every_case<L: Law>(name: str, move law: L) -> verify.Proof<Next> {
+    verify.spec<Every<L>, u64, Next>(Every { law }).try_explore(.{ name: name.clone() }).verdict
+}
+
+
+/// Reads one digit after another from a case number, to turn it into a choice of each kind.
+@derive(Copy)
+pub struct Digits { priv rest: u64 }
+
+pub fn Digits.of(at: u64) -> Digits { Digits { rest: at } }
+
+/// A choice from `0..base`.
+pub fn Digits.next(mut d: Digits, base: u64) -> u64 requires base > 0 {
+    let out = d.rest % base
+    d.rest /= base
+    out
+}
+
+/// A choice from `low..=high`.
+pub fn Digits.between(mut d: Digits, low: i64, high: i64) -> i64 requires low <= high {
+    low + d.next((high - low + 1).to_u64()).to_i64()
+}

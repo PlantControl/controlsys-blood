@@ -6,4 +6,5 @@ Package {
         Dep { name: "blas", source: .Blood },
         Dep { name: "dblas" },
     ]
+    test_deps: [Dep { name: "proving" }]
 }

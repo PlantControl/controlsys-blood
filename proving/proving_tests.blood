@@ -1,0 +1,31 @@
+namespace proving
+
+@derive(Copy)
+priv struct Below { count: u64, limit: u64 }
+
+impl Law for Below {
+    fn cases(l: Self) -> u64 { l.count }
+    fn holds(l: Self, at: u64) -> bool { at < l.limit }
+    fn describe(_l: Self, at: u64) -> str { "n = ${at}" }
+}
+
+test "a law is proved only if every case was run and held" {
+    assert every_case("all", Below { count: 100, limit: 100 }) is verify.Proof.Proved { stats: .Graph { states: 100, .. } }
+    assert every_case("last", Below { count: 100, limit: 99 }) is verify.Proof.Violated { .. }
+    assert !(every_case("none", Below { count: 0, limit: 0 }) is verify.Proof.Proved { .. })
+}
+
+test "a failure names the first case" {
+    let v = every_case("first", Below { count: 100, limit: 37 })
+    assert v is verify.Proof.Violated { id, .. } && id.op == "case 37: n = 37"
+}
+
+test "digits run through every choice once" {
+    let seen = Vec.filled(24, false)
+    for at in 0..24u64 {
+        let d = Digits.of(at)
+        let (a, b, c) = (d.next(2), d.between(-1, 1), d.next(4))
+        seen[a * 12 + (b + 1).to_u64() * 4 + c] = true
+    }
+    assert seen == Vec.filled(24, true)
+}

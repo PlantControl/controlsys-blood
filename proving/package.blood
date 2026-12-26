@@ -1,0 +1,6 @@
+/// `proving`: laws that hold in every case of a finite set, checked by Blood's `verify` package. For tests only.
+Package {
+    name: "proving"
+    caps: []
+    deps: [Dep { name: "verify", source: .Blood }]
+}
