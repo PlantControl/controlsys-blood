@@ -143,8 +143,8 @@ pub fn System.connected_states(s: System) -> System fails { Error } {
 }
 
 /// Removes the states that no input reaches or no output shows, keeping the response. States go only if
-/// the response, sampled around the poles, stays within 1e-8; otherwise those that zeros do not cut off
-/// all stay. Delays are kept, and count as inputs and outputs when inside the model.
+/// the response, sampled around the poles, stays within 1e-8, or within rounding of the largest terms in it;
+/// otherwise those that zeros do not cut off all stay. Delays are kept, and count as inputs and outputs when inside the model.
 pub fn System.minimal_realization(s: System) -> System fails { Error } {
     let l = opened(s)?
     let h = connected(l.h)?
@@ -175,21 +175,40 @@ priv fn controllable_part(h: System) -> System fails { Error } {
     for k in f.steps { count += k }
     if count == n { return h.clone() }
     let keep = [i for i in n - count..n]
-    with_states(between(Matrix.identity(h.outputs()), f.system, undo)?, keep)?
+    without_noise(h, with_states(between(Matrix.identity(h.outputs()), f.system, undo)?, keep)?)
 }
 
-/// Compares responses at the frequencies of the poles of `h` and around them.
-priv fn same_response(h: System, less: System) -> bool fails { Error } {
-    let omega: [f64; 1] = [0.0]
-    let all = [w for w in omega]
-    for p in h.poles()? {
-        let w = if h.is_continuous() { p.abs() } else { std.f64.atan2(p.im, p.re).abs() / h.dt }
-        for by in [0.1f64, 0.9, 1.1, 10.0] { all.push(w * by) }
+/// Sets to zero what turning the states of `h` leaves of rounding, which would otherwise pass for a slow pole or a weak output.
+priv fn without_noise(h: System, turned: System) -> System {
+    let (out, n) = (turned.clone(), turned.states())
+    let least = 10.0 * h.states().to_f64() * EPS
+    let size = dlapack.dlange(.Frobenius, h.states(), h.states(), h.a.data, ld(h.a))
+    for i in 0..n * n { if out.a.data[i].abs() <= least * size { out.a.data[i] = 0.0 } }
+    for j in 0..h.inputs() {
+        let own = norm1(part(h.b, 0, j, h.states(), 1))
+        for i in 0..n { if out.b.at(i, j).abs() <= least * own { out.b.data[i * h.inputs() + j] = 0.0 } }
     }
-    all.push(1.0)
-    let compared: u64 = 0
+    for i in 0..h.outputs() {
+        let own = norm1(part(h.c, i, 0, 1, h.states()).transpose())
+        for j in 0..n { if out.c.at(i, j).abs() <= least * own { out.c.data[i * n + j] = 0.0 } }
+    }
+    out
+}
+
+/// Compares responses at the frequencies of the poles of `h` and around them. Where the response all but vanishes, rounding is
+/// told by the largest sum of the sizes of the terms that add up to it.
+priv fn same_response(h: System, less: System) -> bool fails { Error } {
+    let unit = if h.is_continuous() { 1.0 } else { h.dt }
+    let all: Vec<f64> = [0.0, 1.0 / unit]
+    for p in h.poles()? {
+        let w = if h.is_continuous() { p.abs() } else { std.f64.atan2(p.im, p.re).abs() / unit }
+        for by in [0.1f64, 0.9, 1.1, 10.0] { if h.is_continuous() || w * by * unit <= std.f64.PI { all.push(w * by) } }
+    }
+    let (n, m, p) = (h.states(), h.inputs(), h.outputs())
+    let inside = computed(h.a.clone(), h.b.clone(), Matrix.identity(n), Matrix.zeros(n, m), h.dt)?
+    let (gaps, sizes, top): (Vec<f64>, Vec<f64>, f64) = ([], [], 0.0)
     for w in all {
-        let (a, b) = try { (h.frequency_response([w])?.values, less.frequency_response([w])?.values) } catch {
+        let (a, b, x) = try { (h.frequency_response([w])?.values, less.frequency_response([w])?.values, inside.frequency_response([w])?.values) } catch {
             // A point on a pole, or too near one, says nothing.
             Error.AtPole => continue,
             Error.Inaccurate { .. } => continue,
@@ -200,10 +219,18 @@ priv fn same_response(h: System, less: System) -> bool fails { Error } {
             gap = std.num.max(gap, a[i].sub(b[i]).abs())
             size = std.num.max(size, a[i].abs())
         }
-        if gap > 1e-8 * size { return false }
-        compared += 1
+        gaps.push(gap)
+        sizes.push(size)
+        for i in 0..p {
+            for j in 0..m {
+                let terms_size = h.d.at(i, j).abs()
+                for k in 0..n { terms_size += h.c.at(i, k).abs() * x[k * m + j].abs() }
+                top = std.num.max(top, terms_size)
+            }
+        }
     }
-    compared > 0
+    for k in 0..gaps.len() { if !(gaps[k] <= std.num.max(1e-8 * sizes[k], 1e-13 * top)) { return false } }
+    !gaps.is_empty()
 }
 
 /// A model whose Gramians are equal and diagonal, with the Hankel singular values `hankel` on the

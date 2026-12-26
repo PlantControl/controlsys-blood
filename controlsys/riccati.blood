@@ -3,7 +3,8 @@ namespace controlsys
 
 /// A Riccati solution `x`, the gain of `u = -gain * x` that goes with it, the poles of `A - B * gain`, and the
 /// estimated relative error of `x` and `gain`, whichever is larger. The error is judged with
-/// states and inputs scaled to alike sizes, so that small entries of a badly scaled problem count too.
+/// states and inputs scaled to alike sizes, so that small entries of a badly scaled problem count too. A gain that is 0 but for
+/// rounding counts as right.
 pub struct Riccati { pub x: Matrix, pub gain: Matrix, pub poles: Vec<dblas.Complex>, pub error: f64 }
 
 /// The equation to solve. The cost of a state and input is `x^T Q x + 2 x^T S u + u^T R u`.
@@ -220,8 +221,8 @@ priv fn Regulator.solved(p: Regulator, t: [f64]) -> Riccati fails { Error } {
 }
 
 /// What the solution `x` gives: the gain with a bound on its rounding, the closed loop, the residual of the equation
-/// with a bound on its rounding, and how far a change of `x` can move the gain.
-priv struct Judged { gain: Matrix, gain_rounding: f64, closed: Matrix, residual: Matrix, rounding: f64, to_gain: f64 }
+/// with a bound on its rounding, how far a change of `x` can move the gain, and the size of the terms that add up to the gain.
+priv struct Judged { gain: Matrix, gain_rounding: f64, closed: Matrix, residual: Matrix, rounding: f64, to_gain: f64, gain_terms: f64 }
 
 /// Writes the residual with the closed loop. It is then least at the exact gain, so that errors in the gain
 /// count only by their square. All of it nearly cancels, so it is worked out in twice the precision.
@@ -266,6 +267,7 @@ priv fn Regulator.judge(p: Regulator, x: Matrix) -> Judged fails { Error } {
         gain, gain_rounding, closed: closed.hi.clone(), residual: residual.hi.clone(),
         rounding: steps * steps * p.blur * terms + norm1(whole) * gain_rounding * gain_rounding,
         to_gain: norm1(weight.solve(bt)) * (if discrete { norm1(closed.hi) } else { 1.0 }),
+        gain_terms: norm1(weight.solve(bt)) * total(x) * (if discrete { norm1(p.a) } else { 1.0 }) + total(weight.solve(p.s.transpose())),
     }
 }
 
@@ -325,7 +327,10 @@ priv fn refined(p: Regulator, x: Matrix) -> Riccati fails { Error } {
         let .Some(h) = reused else { fail .NoStabilizingSolution }
         let .Some(step) = unapply(h.l, then.residual, .NoTrans) else { fail .NoStabilizingSolution }
         let error = (1.0 + 2.0 * drift) * (2.0 * total(step) + h.growth * then.rounding)
-        let found = std.num.max(relative(error, total(next)), relative(then.to_gain * error + then.gain_rounding, total(then.gain)))
+        let gain_error = then.to_gain * error + then.gain_rounding
+        let noise = 100.0 * p.a.rows.to_f64() * EPS * then.gain_terms
+        let is_nothing = total(then.gain) <= noise && gain_error <= noise
+        let found = std.num.max(relative(error, total(next)), if is_nothing { 0.0 } else { relative(gain_error, total(then.gain)) })
         if step_number > 0 && !(found < estimate) { break }
         let enough = found < 4.0 * EPS || found > 0.5 * estimate
         best = next.clone()
@@ -338,7 +343,7 @@ priv fn refined(p: Regulator, x: Matrix) -> Riccati fails { Error } {
     let poles = eigenvalues(last.closed)?
     // Rounding splits a double eigenvalue on the boundary by about the square root of EPS.
     let size = if p.time is .Discrete { std.num.max(1.0, norm1(last.closed)) } else { norm1(p.a) + norm1(p.b) * norm1(p.q).sqrt() }
-    let doubt = if estimate <= ACCURACY { 0.0 } else { 10.0 * EPS.sqrt() * size }
+    let doubt = if estimate <= ACCURACY { (32.0 * p.a.rows.to_f64() * EPS + estimate) * size } else { 10.0 * EPS.sqrt() * size }
     if !(p.edge(poles) < -doubt) { fail .NoStabilizingSolution }
     if !(estimate <= ACCURACY) { fail .Inaccurate { estimate } }
     Riccati { x: best, gain: last.gain.clone(), poles, error: estimate }

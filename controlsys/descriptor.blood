@@ -138,7 +138,7 @@ priv fn Descriptor.split_open(g: Descriptor) -> Split fails { Error } {
 priv fn Descriptor.check(g: Descriptor, parts: Split) fails { Error } {
     let known = Roots { zeros: [], poles: parts.proper.poles()?, gain: 1.0 }
     let other = shaken(parts.proper)?
-    for at in landmarks(g.model.dt, known, norm1(other.a))? {
+    for at in landmarks(g.model.dt, known, norm1(other.0.a))? {
         let want = try { g.evaluate(at)? } catch {
             Error.AtPole => continue,
             Error.Inaccurate { .. } => continue,

@@ -222,7 +222,7 @@ pub fn System.transfer_function(s: System) -> TransferFunction fails { Error } {
             let k = i * f.inputs + j
             let one = bare.select_by_index([j], [i])?
             let other = shaken(one)?
-            for at in landmarks(s.dt, z.channels[k], norm1(other.a))? {
+            for at in landmarks(s.dt, z.channels[k], norm1(other.0.a))? {
                 let .Some((want, near)) = known_response(one, other, at)? else { continue }
                 let got = quotient(f.channels[k], dblas.Complex { re: at.from_dc.re + at.dc, im: at.from_dc.im })?
                 let gap = misfit(got, want[0], near[0])
@@ -252,18 +252,25 @@ priv fn landmarks(dt: f64, c: Roots, scale: f64) -> Vec<Point> fails { Error } {
     out
 }
 
-/// A model within rounding of this one, in evened states. The gap between their responses shows how much of the
-/// response the numbers in the model settle.
-priv fn shaken(s: System) -> System fails { Error } {
+/// Two models within rounding of this one, in evened states. The gap between their responses and its own shows how much
+/// of the response the numbers in the model settle. One alone may happen to change nothing.
+priv fn shaken(s: System) -> (System, System) fails { Error } { (shaken_by(s, 12.9898)?, shaken_by(s, 78.233)?) }
+
+priv fn shaken_by(s: System, turn: f64) -> System fails { Error } {
     let even = in_even_states(s)
     let size = 8.0 * EPS * norm1(even.a)
-    for i in 0..even.a.data.len() { even.a.data[i] += size * std.f64.sin(12.9898 * (i * i + 3 * i + 1).to_f64()) }
+    for i in 0..even.a.data.len() { even.a.data[i] += size * std.f64.sin(turn * (i * i + 3 * i + 1).to_f64()) }
     computed(even.a.clone(), even.b.clone(), even.c.clone(), even.d.clone(), s.dt)?
 }
 
-/// The responses without delays of a model and its shaken copy, by rows, or nothing where they cannot be told.
-priv fn known_response(s: System, other: System, at: Point) -> Option<(Vec<dblas.Complex>, Vec<dblas.Complex>)> fails { Error } {
-    try { .Some((respond(s, opened(s)?, at, .None)?, respond(other, opened(other)?, at, .None)?)) } catch {
+/// The response without delays of a model, by rows, and that of the shaken copy furthest from it, or nothing where they
+/// cannot be told.
+priv fn known_response(s: System, others: (System, System), at: Point) -> Option<(Vec<dblas.Complex>, Vec<dblas.Complex>)> fails { Error } {
+    try {
+        let (own, far, next) = (respond(s, opened(s)?, at, .None)?, respond(others.0, opened(others.0)?, at, .None)?, respond(others.1, opened(others.1)?, at, .None)?)
+        for i in 0..own.len() { if next[i].sub(own[i]).abs() > far[i].sub(own[i]).abs() { far[i] = next[i] } }
+        .Some((own, far))
+    } catch {
         Error.AtPole => .None,
         Error.Inaccurate { .. } => .None,
         e => fail e,
@@ -287,7 +294,7 @@ priv fn factored(s: System) -> Roots fails { Error } {
     if out.zeros.len() > out.poles.len() { fail .Inaccurate { estimate: 1.0 } }
     let (wants, nears, shapes): (Vec<dblas.Complex>, Vec<dblas.Complex>, Vec<dblas.Complex>) = ([], [], [])
     let other = shaken(s)?
-    for at in landmarks(s.dt, out, norm1(other.a))? {
+    for at in landmarks(s.dt, out, norm1(other.0.a))? {
         let .Some((want, near)) = known_response(s, other, at)? else { continue }
         let shape = out.shape(at)?
         if !(shape.abs1() > 0.0) || !shape.abs1().is_finite() { continue }

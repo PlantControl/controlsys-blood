@@ -1,0 +1,165 @@
+/// Proofs by exhaustion about models of whole numbers, whose impulse responses, traces and determinants are exact.
+namespace controlsys
+
+/// Models with `n` states, one input and one output. Every entry of `A` is a whole number of size up to `size`; those of `B`,
+/// `C` and `D` are -1, 0 or 1.
+@derive(Copy)
+priv struct Models { n: u64, size: i64, dt: f64 }
+
+priv fn powered(base: u64, by: u64) -> u64 {
+    let out: u64 = 1
+    for _ in 0..by { out *= base }
+    out
+}
+
+priv fn count_of(m: Models) -> u64 { powered((2 * m.size + 1).to_u64(), m.n * m.n) * powered(3, 2 * m.n + 1) }
+
+priv fn small(mut d: proving.Digits, rows: u64, cols: u64, size: i64) -> Matrix { matrix(rows, cols, [d.between(-size, size).to_f64() for _ in 0..rows * cols]) }
+
+priv fn model_of(m: Models, at: u64) -> System fails { Error } {
+    let d = proving.Digits.of(at)
+    let a = small(mut d, m.n, m.n, m.size)
+    let b = small(mut d, m.n, 1, 1)
+    let c = small(mut d, 1, m.n, 1)
+    System.of(move a, move b, move c, small(mut d, 1, 1, 1), m.dt)?
+}
+
+priv fn words_of(m: Models, at: u64) -> str {
+    let d = proving.Digits.of(at)
+    "a ${small(mut d, m.n, m.n, m.size).data}, b ${small(mut d, m.n, 1, 1).data}, c ${small(mut d, 1, m.n, 1).data}, d ${small(mut d, 1, 1, 1).data}"
+}
+
+/// `D, C B, C A B, ...`: the impulse response, which with twice as many terms as states settles the transfer function.
+priv fn terms(s: System, count: u64) -> Vec<f64> {
+    let (out, x): (Vec<f64>, Matrix) = ([s.d.at(0, 0)], s.b.clone())
+    for _ in 1..count {
+        out.push(s.c.mul(x).at(0, 0))
+        x = s.a.mul(x)
+    }
+    out
+}
+
+priv fn convolved(f: [f64], g: [f64]) -> Vec<f64> {
+    let out = Vec.filled(f.len(), 0.0f64)
+    for i in 0..f.len() { for j in 0..=i { out[i] += f[j] * g[i - j] } }
+    out
+}
+
+/// The response of `y = g * (u + sign * k * y)` to an impulse, term by term, or nothing if the first terms leave no answer.
+priv fn looped(g: [f64], k: [f64], sign: f64) -> Option<Vec<f64>> {
+    let (through, loop_terms) = (g.to_vec(), convolved(g, k))
+    let first = 1.0 - sign * loop_terms[0]
+    if first == 0.0 { return .None }
+    let y: Vec<f64> = []
+    for i in 0..g.len() {
+        let sum = through[i]
+        for j in 1..=i { sum += sign * loop_terms[j] * y[i - j] }
+        y.push(sum / first)
+    }
+    .Some(y)
+}
+
+priv fn equal(a: [f64], b: [f64], room: f64) -> bool {
+    for i in 0..a.len() { if !((a[i] - b[i]).abs() <= room * std.num.max(1.0, b[i].abs())) { return false } }
+    a.len() == b.len()
+}
+
+/// Series, parallel and feedback of every pair.
+@derive(Copy)
+priv struct Joins { first: Models, second: Models }
+
+priv fn join_holds(g: System, k: System) -> bool fails { Error } {
+    let count = 2 * (g.states() + k.states()) + 1
+    let (x, y) = (terms(g, count), terms(k, count))
+    if terms(series(g, k)?, count) != convolved(x, y) { return false }
+    if terms(parallel(g, k)?, count) != [x[i] + y[i] for i in 0..count] { return false }
+    for (sign, by) in [(Sign.Negative, -1.0f64), (Sign.Positive, 1.0)] {
+        let got = try feedback(g, k, sign)
+        match looped(x, y, by) {
+            .Some(want) => if got is .Ok(s) { if !equal(terms(s, count), want, 0.0) { return false } } else { return false },
+            .None => if !(got is .Err(Error.AlgebraicLoop)) { return false },
+        }
+    }
+    let both = append([g.clone(), k.clone()])?
+    both.states() == g.states() + k.states() && terms(both.select_by_index([0], [0])?, count) == x && terms(both.select_by_index([1], [1])?, count) == y
+        && terms(both.select_by_index([0], [1])?, count) == Vec.filled(count, 0.0f64)
+}
+
+impl proving.Law for Joins {
+    fn cases(l: Self) -> u64 { count_of(l.first) * count_of(l.second) }
+    fn describe(l: Self, at: u64) -> str { "${words_of(l.first, at % count_of(l.first))} with ${words_of(l.second, at / count_of(l.first))}" }
+    fn holds(l: Self, at: u64) -> bool {
+        let r = try join_case(l, at)
+        r.unwrap_or(false)
+    }
+}
+
+priv fn join_case(l: Joins, at: u64) -> bool fails { Error } { join_holds(model_of(l.first, at % count_of(l.first))?, model_of(l.second, at / count_of(l.first))?)? }
+
+test "proof: connections are exact for every pair of models with one state, and with none beside two" {
+    let (none, one, two) = (Models { n: 0, size: 1, dt: 0.0 }, Models { n: 1, size: 1, dt: 0.0 }, Models { n: 2, size: 1, dt: 0.0 })
+    proving.every_case("joins", Joins { first: one, second: one }).assert_proved()
+    proving.every_case("joins", Joins { first: none, second: two }).assert_proved()
+}
+
+test "proof: connections are exact with no states in the second model, and with larger poles" {
+    let (none, two) = (Models { n: 0, size: 1, dt: 0.0 }, Models { n: 2, size: 1, dt: 0.0 })
+    proving.every_case("joins", Joins { first: two, second: none }).assert_proved()
+    proving.every_case("joins", Joins { first: Models { n: 1, size: 1, dt: 1.0 }, second: Models { n: 1, size: 3, dt: 1.0 } }).assert_proved()
+}
+
+/// Loops and chains of discrete models with every small delay in every place, against the same sums with the terms moved along.
+@derive(Copy)
+priv struct LateJoins {}
+
+priv fn moved(g: [f64], by: u64) -> Vec<f64> { [if i < by { 0.0 } else { g[i - by] } for i in 0..g.len()] }
+
+priv fn late(g: System, input: u64, output: u64, path: u64) -> System fails { Error } {
+    let s = g.clone()
+    s.set_input_delay([input.to_f64()])?
+    s.set_output_delay([output.to_f64()])?
+    s.set_path_delay(matrix(1, 1, [path.to_f64()]))?
+    s
+}
+
+priv fn heard(s: System, count: u64) -> Vec<f64> fails { Error } {
+    let r = s.impulse(.Every { dt: 1.0, count })?
+    [r.at(k, 0, 0) for k in 0..count]
+}
+
+/// `x+ = a x + u`, `y = c x + d u`: up to scale, every model with one state that its input reaches.
+priv fn driven(mut d: proving.Digits) -> System fails { Error } {
+    let (a, c, through) = (d.between(-1, 1).to_f64(), d.between(-1, 1).to_f64(), d.between(-1, 1).to_f64())
+    scalar(a, 1.0, c, through, 1.0)?
+}
+
+priv fn delays_hold(at: u64) -> bool fails { Error } {
+    let d = proving.Digits.of(at)
+    let (g, k) = (driven(mut d)?, driven(mut d)?)
+    let (gi, go, gp, ki, ko) = (d.next(2), d.next(2), d.next(2), d.next(2), d.next(3))
+    let (p, c, count) = (late(g, gi, go, gp)?, late(k, ki, ko, 0)?, 9u64)
+    let (x, y) = (moved(terms(g, count), gi + go + gp), moved(terms(k, count), ki + ko))
+    if heard(p, count)? != x || heard(c, count)? != y { return false }
+    if heard(series(p, c)?, count)? != convolved(x, y) { return false }
+    if heard(parallel(p, c)?, count)? != [x[i] + y[i] for i in 0..count] { return false }
+    let got = try feedback(p, c, .Negative)
+    match looped(x, y, -1.0) {
+        .Some(want) => if got is .Ok(s) { heard(s, count)? == want } else { false },
+        .None => got is .Err(Error.AlgebraicLoop),
+    }
+}
+
+impl proving.Law for LateJoins {
+    fn cases(_l: Self) -> u64 { 27 * 27 * 48 }
+    fn describe(_l: Self, at: u64) -> str {
+        let d = proving.Digits.of(at)
+        let g = [d.between(-1, 1) for _ in 0..6u64]
+        "a, c, d ${g}, delays ${d.next(2)} ${d.next(2)} ${d.next(2)}, ${d.next(2)} ${d.next(3)}"
+    }
+    fn holds(_l: Self, at: u64) -> bool {
+        let r = try delays_hold(at)
+        r.unwrap_or(false)
+    }
+}
+
+test "proof: connections of delayed models are exact for every pair with one state and every small delay" { proving.every_case("delays", LateJoins {}).assert_proved() }
