@@ -59,7 +59,7 @@ pub fn dgees(
         for i in 1..n { if a[(i - 1) * lda + i] == 0.0 && a[i * lda + i - 1] != 0.0 { flip(vectors, i - 1, n, mut a, lda, mut vs, ldvs) } }
         read_eigenvalues(n, a, lda, mut wr, mut wi)
     }
-    if outcome == .Done && !leading(n, a, lda, wr, wi, select) { outcome = .NotOrdered }
+    if outcome == .Done && leading(n, a, lda, wr, wi, select) != .Some(count) { outcome = .NotOrdered }
     Ordered { selected: count, outcome }
 }
 
@@ -73,15 +73,15 @@ priv fn flip(vectors: Vectors, i: u64, n: u64, mut a: [f64], lda: u64, mut vs: [
     a[(i + 1) * lda + i] = 0.0
 }
 
-/// Whether every selected eigenvalue comes before every other one.
-priv fn leading(n: u64, t: [f64], ldt: u64, wr: [f64], wi: [f64], select: (f64, f64) -> bool) -> bool {
-    let (i, passed) = (0u64, false)
+/// How many eigenvalues are selected, if they come before every other one.
+priv fn leading(n: u64, t: [f64], ldt: u64, wr: [f64], wi: [f64], select: (f64, f64) -> bool) -> Option<u64> {
+    let (i, count, passed) = (0u64, 0u64, false)
     while i < n {
         let size = block_at(i, n, t, ldt).1
         let chosen = select(wr[i], wi[i]) || (size == 2 && select(wr[i + 1], wi[i + 1]))
-        if chosen && passed { return false }
-        if !chosen { passed = true }
+        if chosen && passed { return .None }
+        if chosen { count += size } else { passed = true }
         i += size
     }
-    true
+    .Some(count)
 }

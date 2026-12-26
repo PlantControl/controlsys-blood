@@ -212,7 +212,7 @@ pub fn dgges(
         dblas.dscal(n, hb, mut beta, 1)
         split_underflowed(mut p, mut alphar, mut alphai, mut beta)
     }
-    let outcome: SchurOutcome = if ok && leading_pencil(p, alphar, alphai, beta, select) { .Done } else { .NotOrdered }
+    let outcome: SchurOutcome = if ok && leading_pencil(p, alphar, alphai, beta, select) == .Some(count) { .Done } else { .NotOrdered }
     (p, Ordered { selected: count, outcome })
 }
 
@@ -236,15 +236,15 @@ priv fn split_underflowed(mut p: Pencil, mut alphar: [f64], mut alphai: [f64], m
     }
 }
 
-/// Whether every selected eigenvalue comes before every other one.
-priv fn leading_pencil(p: Pencil, alphar: [f64], alphai: [f64], beta: [f64], select: (f64, f64, f64) -> bool) -> bool {
-    let (i, passed) = (0u64, false)
+/// How many eigenvalues are selected, if they come before every other one.
+priv fn leading_pencil(p: Pencil, alphar: [f64], alphai: [f64], beta: [f64], select: (f64, f64, f64) -> bool) -> Option<u64> {
+    let (i, count, passed) = (0u64, 0u64, false)
     while i < p.n {
         let size = block_at(i, p.n, p.a, p.n).1
         let chosen = select(alphar[i], alphai[i], beta[i]) || (size == 2 && select(alphar[i + 1], alphai[i + 1], beta[i + 1]))
-        if chosen && passed { return false }
-        if !chosen { passed = true }
+        if chosen && passed { return .None }
+        if chosen { count += size } else { passed = true }
         i += size
     }
-    true
+    .Some(count)
 }

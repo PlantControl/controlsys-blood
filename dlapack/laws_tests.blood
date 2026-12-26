@@ -1,0 +1,484 @@
+/// Proofs by exhaustion that the factorizations hold for every small whole-number matrix. That takes in the singular,
+/// defective and repeated cases that random matrices never reach. Whole numbers also give exact answers to compare with:
+/// determinants, ranks and traces.
+namespace dlapack
+
+priv const SMALL: f64 = 1e-13
+
+/// How far off the condition estimates may be at these sizes. LAPACK's method gives no bound in general.
+priv const CONDITION_SLACK: f64 = 10.0
+
+/// `op(a) * op(b)` by definition, with rows `k` or `n` long.
+priv fn product(m: u64, k: u64, n: u64, a: [f64], b: [f64]) -> Vec<f64> {
+    let out = Vec.filled(m * n, 0.0f64)
+    for i in 0..m { for j in 0..n { for p in 0..k { out[i * n + j] += a[i * k + p] * b[p * n + j] } } }
+    out
+}
+
+priv fn flipped(m: u64, n: u64, a: [f64]) -> Vec<f64> {
+    let out = Vec.filled(m * n, 0.0f64)
+    for i in 0..m { for j in 0..n { out[j * m + i] = a[i * n + j] } }
+    out
+}
+
+/// The largest difference, or infinity if a NaN is about.
+priv fn apart(a: [f64], b: [f64]) -> f64 {
+    let worst: f64 = 0.0
+    for i in 0..a.len() {
+        let d = (a[i] - b[i]).abs()
+        if !(d < std.f64.INFINITY) { return std.f64.INFINITY }
+        worst = std.num.max(worst, d)
+    }
+    if a.len() == b.len() { worst } else { std.f64.INFINITY }
+}
+
+/// Whether the `n` columns of the `m x n` matrix `q` are orthonormal.
+priv fn orthonormal(m: u64, n: u64, q: [f64]) -> bool { apart(product(n, m, n, flipped(m, n, q), q), identity(n)) <= SMALL }
+
+/// The determinant of a whole matrix up to 4 x 4, exactly.
+priv fn determinant(n: u64, a: [f64]) -> f64 {
+    if n == 0 { return 1.0 }
+    let (sum, sign) = (0.0f64, 1.0f64)
+    for j in 0..n {
+        let minor: Vec<f64> = []
+        for i in 1..n { for c in 0..n { if c != j { minor.push(a[i * n + c]) } } }
+        sum += sign * a[j] * determinant(n - 1, minor)
+        sign = -sign
+    }
+    sum
+}
+
+/// The rank of a whole matrix, by elimination without division.
+priv fn whole_rank(m: u64, n: u64, a: [f64]) -> u64 {
+    let (left, rank) = (a.to_vec(), 0u64)
+    for j in 0..n {
+        let pivot: Option<u64> = .None
+        for i in rank..m { if pivot == .None && left[i * n + j] != 0.0 { pivot = .Some(i) } }
+        let .Some(p) = pivot else { continue }
+        for c in 0..n { swap(mut left, p * n + c, rank * n + c) }
+        for i in rank + 1..m {
+            let (by, on) = (left[i * n + j], left[rank * n + j])
+            for c in 0..n { left[i * n + c] = left[i * n + c] * on - left[rank * n + c] * by }
+        }
+        rank += 1
+    }
+    rank
+}
+
+/// Every `m x n` matrix of whole numbers in `low..=high`.
+@derive(Copy)
+priv struct Whole { m: u64, n: u64, low: i64, high: i64 }
+
+priv fn Whole.count(w: Whole) -> u64 {
+    let out: u64 = 1
+    for _ in 0..w.m * w.n { out *= (w.high - w.low + 1).to_u64() }
+    out
+}
+
+priv fn Whole.matrix(w: Whole, at: u64) -> Vec<f64> {
+    let d = proving.Digits.of(at)
+    [d.between(w.low, w.high).to_f64() for _ in 0..w.m * w.n]
+}
+
+@derive(Copy)
+priv struct Factors { of: Whole }
+
+/// LU, QR, QR with pivoting and SVD of any shape; solve, inverse and condition of a square one.
+impl proving.Law for Factors {
+    fn cases(l: Self) -> u64 { l.of.count() }
+    fn describe(l: Self, at: u64) -> str { "${l.of.m}x${l.of.n} ${l.of.matrix(at)}" }
+    fn holds(l: Self, at: u64) -> bool {
+        let (m, n, a) = (l.of.m, l.of.n, l.of.matrix(at))
+        let k = smaller(m, n)
+        let (lu, pivots) = (a.clone(), Vec.filled(k, 0u64))
+        let whole = dgetrf(m, n, mut lu, n, mut pivots)
+        let (low, up, moved) = (Vec.filled(m * k, 0.0f64), Vec.filled(k * n, 0.0f64), a.clone())
+        for i in 0..m {
+            for j in 0..n { if j >= i { up[i * n + j] = lu[i * n + j] } else if j < k { low[i * k + j] = lu[i * n + j] } }
+            if i < k { low[i * k + i] = 1.0 }
+        }
+        for v in low { if v.abs() > 1.0 { return false } }
+        dlaswp(n, mut moved, n, 0, k, pivots, .Forward)
+        if apart(product(m, k, n, low, up), moved) > SMALL { return false }
+
+        let rank = whole_rank(m, n, a)
+        if m == n {
+            // Rounding can hide a zero pivot of a singular matrix, but then the condition gives it away.
+            if rank == n && !whole { return false }
+            if rank < n && whole && !(dgecon(.One, n, lu, n, dlange(.One, n, n, a, n)) <= 1e-15) { return false }
+            if rank == n && !solves_exactly(n, a, lu, pivots) { return false }
+        }
+        qr_holds(m, n, a, rank) && svd_holds(m, n, a, rank)
+    }
+}
+
+priv fn solves_exactly(n: u64, a: [f64], lu: [f64], pivots: [u64]) -> bool {
+    let x = [(i % 5).to_f64() - 2.0 for i in 0..n * 2]
+    let (b, c) = (product(n, n, 2, a, x), product(n, n, 2, flipped(n, n, a), x))
+    dgetrs(.NoTrans, n, 2, lu, n, pivots, mut b, 2)
+    dgetrs(.Trans, n, 2, lu, n, pivots, mut c, 2)
+    let inverse = lu.to_vec()
+    if !dgetri(n, mut inverse, n, pivots) || apart(b, x) > SMALL || apart(c, x) > SMALL { return false }
+    if apart(product(n, n, n, a, inverse), identity(n)) > SMALL { return false }
+    for norm in [Norm.One, Norm.Inf] {
+        // The estimate never makes a matrix look worse than it is. It can make one look several times better.
+        let size = dlange(norm, n, n, a, n)
+        let (guess, exact) = (dgecon(norm, n, lu, n, size), 1.0 / size / dlange(norm, n, n, inverse, n))
+        if !(guess >= exact * (1.0 - SMALL)) || guess > CONDITION_SLACK * exact { return false }
+    }
+    true
+}
+
+priv fn qr_holds(m: u64, n: u64, a: [f64], rank: u64) -> bool {
+    let k = smaller(m, n)
+    for pivoted in [false, true] {
+        let (f, tau, order) = (a.to_vec(), Vec.filled(k, 0.0f64), [j for j in 0..n])
+        if pivoted { dgeqp3(m, n, mut f, n, mut order, mut tau) } else { dgeqrf(m, n, mut f, n, mut tau) }
+        let (q, r, moved) = (identity(m), Vec.filled(m * n, 0.0f64), Vec.filled(m * n, 0.0f64))
+        dormqr(.Left, .NoTrans, m, m, k, f, n, tau, mut q, m)
+        for i in 0..m {
+            for j in 0..n {
+                if j >= i { r[i * n + j] = f[i * n + j] }
+                moved[i * n + j] = a[i * n + order[j]]
+            }
+        }
+        if !orthonormal(m, m, q) || apart(product(m, m, n, q, r), moved) > SMALL { return false }
+        if pivoted {
+            for i in 0..k {
+                if i > 0 && r[i * n + i].abs() > r[(i - 1) * n + i - 1].abs() * (1.0 + SMALL) { return false }
+                if (r[i * n + i].abs() > 1e-10) != (i < rank) { return false }
+            }
+        }
+        if m >= n {
+            let thin = f.clone()
+            dorgqr(m, n, k, mut thin, n, tau)
+            for i in 0..m { for j in 0..n { if (thin[i * n + j] - q[i * m + j]).abs() > SMALL { return false } } }
+        }
+    }
+    true
+}
+
+priv fn svd_holds(m: u64, n: u64, a: [f64], rank: u64) -> bool {
+    let k = smaller(m, n)
+    let (s, u, vt, alone) = (Vec.filled(k, 0.0f64), Vec.filled(m * m, 0.0f64), Vec.filled(n * n, 0.0f64), Vec.filled(k, 0.0f64))
+    if !dgesvd(.Full, .Full, m, n, a, n, mut s, mut u, m, mut vt, n) { return false }
+    let (no_u, no_vt): (Vec<f64>, Vec<f64>) = ([], [])
+    if !dgesvd(.Omit, .Omit, m, n, a, n, mut alone, mut no_u, 1, mut no_vt, 1) || apart(s, alone) > SMALL { return false }
+    let middle = Vec.filled(m * n, 0.0f64)
+    for i in 0..k {
+        middle[i * n + i] = s[i]
+        if !(s[i] >= 0.0) || (i > 0 && s[i] > s[i - 1]) || (s[i] > 1e-10) != (i < rank) { return false }
+    }
+    orthonormal(m, m, u) && orthonormal(n, n, vt) && apart(product(m, n, n, product(m, m, n, u, middle), vt), a) <= SMALL
+}
+
+test "proof: LU, QR and singular values hold for every matrix of -1, 0 and 1 up to 3 x 3" {
+    for m in 1..=3u64 { for n in 1..=3u64 { proving.every_case("factors", Factors { of: Whole { m, n, low: -1, high: 1 } }).assert_proved() } }
+}
+
+test "proof: LU, QR and singular values hold for every 4 x 3 and 3 x 4 matrix of 0 and 1, and 2 x 2 of size up to 4" {
+    for (m, n, low, high) in [(4u64, 3u64, 0i64, 1i64), (3, 4, 0, 1), (2, 2, -4, 4)] { proving.every_case("factors", Factors { of: Whole { m, n, low, high } }).assert_proved() }
+}
+
+@derive(Copy)
+priv struct Spectra { of: Whole }
+
+/// The first three power sums of the eigenvalues are traces of whole matrices, which even defective ones must meet closely.
+priv fn sums_match(n: u64, a: [f64], wr: [f64], wi: [f64]) -> bool {
+    let power = a.to_vec()
+    let (re, im) = (wr.to_vec(), wi.to_vec())
+    let (norm, size) = (dlange(.One, n, n, a, n) + 1.0, 1.0f64)
+    for _ in 0..n {
+        size *= norm
+        let (trace, sum, rest) = (0.0f64, 0.0f64, 0.0f64)
+        for i in 0..n {
+            trace += power[i * n + i]
+            sum += re[i]
+            rest += im[i]
+            let (x, y) = (re[i] * wr[i] - im[i] * wi[i], re[i] * wi[i] + im[i] * wr[i])
+            re[i] = x
+            im[i] = y
+        }
+        if (trace - sum).abs() > SMALL * size || rest.abs() > SMALL * size { return false }
+        power = product(n, n, n, power, a)
+    }
+    true
+}
+
+/// `a * x = lambda * x` for each column of `x`, in the layout of `dtrevc3`, each of length 1.
+priv fn are_vectors(n: u64, a: [f64], wr: [f64], wi: [f64], x: [f64]) -> bool {
+    let ax = product(n, n, n, a, x)
+    let j: u64 = 0
+    while j < n {
+        let pair = wi[j] != 0.0
+        let size: f64 = 0.0
+        for i in 0..n {
+            let (re, im) = (x[i * n + j], if pair { x[i * n + j + 1] } else { 0.0 })
+            size += re * re + im * im
+            if !((ax[i * n + j] - (wr[j] * re - wi[j] * im)).abs() <= SMALL) { return false }
+            if pair && !((ax[i * n + j + 1] - (wr[j] * im + wi[j] * re)).abs() <= SMALL) { return false }
+        }
+        if !((size - 1.0).abs() <= SMALL) { return false }
+        j += if pair { 2 } else { 1 }
+    }
+    true
+}
+
+priv fn left_first(n: u64, mut t: [f64], mut wr: [f64], mut wi: [f64], mut z: [f64]) -> Ordered {
+    dgees(.Compute, n, mut t, n, mut wr, mut wi, mut z, n, { (x: f64, _y: f64) -> bool => x < -0.1 })
+}
+
+/// Eigenvalues, both sets of eigenvectors, and Schur forms with eigenvalues picked out.
+impl proving.Law for Spectra {
+    fn cases(l: Self) -> u64 { l.of.count() }
+    fn describe(l: Self, at: u64) -> str { "${l.of.matrix(at)}" }
+    fn holds(l: Self, at: u64) -> bool {
+        let (n, a) = (l.of.n, l.of.matrix(at))
+        let (wr, wi, left, right) = (Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64), Vec.filled(n * n, 0.0f64), Vec.filled(n * n, 0.0f64))
+        let work = a.clone()
+        if dgeev(.Compute, .Compute, n, mut work, n, mut wr, mut wi, mut left, n, mut right, n) != 0 { return false }
+        if !sums_match(n, a, wr, wi) || !are_vectors(n, a, wr, wi, right) { return false }
+        // `u^H * A = lambda * u^H` says that `A^T * u = conj(lambda) * u`.
+        let back = [-v for v in wi]
+        if !are_vectors(n, flipped(n, n, a), wr, back, left) { return false }
+
+        let (t, z) = (a.clone(), Vec.filled(n * n, 0.0f64))
+        let r = left_first(n, mut t, mut wr, mut wi, mut z)
+        if r.outcome != .Done || !is_schur(n, t, wr, wi) || !orthonormal(n, n, z) { return false }
+        if apart(product(n, n, n, product(n, n, n, z, t), flipped(n, n, z)), a) > SMALL { return false }
+        for i in 0..n { if (wr[i] < -0.1) != (i < r.selected) { return false } }
+        if r.selected > 0 && r.selected < n {
+            let c = dtrsen_condition(r.selected, n, t, n)
+            if !(c.s > 0.0) || c.s > 1.0 + SMALL || !(c.sep >= 0.0) { return false }
+        }
+        sums_match(n, a, wr, wi)
+    }
+}
+
+test "proof: eigenvalues, vectors and ordered Schur forms hold for every matrix of -1, 0 and 1 up to 3 x 3" {
+    for n in 1..=3u64 { proving.every_case("spectra", Spectra { of: Whole { m: n, n, low: -1, high: 1 } }).assert_proved() }
+}
+
+test "proof: eigenvalues, vectors and ordered Schur forms hold for every 4 x 4 matrix of 0 and 1, and 2 x 2 of size up to 4" {
+    proving.every_case("spectra", Spectra { of: Whole { m: 4, n: 4, low: 0, high: 1 } }).assert_proved()
+    proving.every_case("spectra", Spectra { of: Whole { m: 2, n: 2, low: -4, high: 4 } }).assert_proved()
+}
+
+/// Symmetric matrices, by the numbers in one triangle.
+@derive(Copy)
+priv struct Symmetrics { n: u64, size: i64, lift: f64 }
+
+priv fn Symmetrics.matrix(l: Symmetrics, at: u64) -> Vec<f64> {
+    let (d, a) = (proving.Digits.of(at), Vec.filled(l.n * l.n, 0.0f64))
+    for i in 0..l.n {
+        for j in 0..=i {
+            a[i * l.n + j] = d.between(-l.size, l.size).to_f64()
+            a[j * l.n + i] = a[i * l.n + j]
+        }
+        a[i * l.n + i] += l.lift
+    }
+    a
+}
+
+/// Eigenvalues from either triangle, and Cholesky, which must succeed when every leading minor is positive and fail when one is
+/// negative. Where one is zero, rounding decides.
+impl proving.Law for Symmetrics {
+    fn cases(l: Self) -> u64 { Whole { m: 1, n: l.n * (l.n + 1) / 2, low: -l.size, high: l.size }.count() }
+    fn describe(l: Self, at: u64) -> str { "${l.matrix(at)}" }
+    fn holds(l: Self, at: u64) -> bool {
+        let (n, a) = (l.n, l.matrix(at))
+        let (positive, negative) = (true, false)
+        for k in 1..=n {
+            let minor: Vec<f64> = []
+            for i in 0..k { for j in 0..k { minor.push(a[i * n + j]) } }
+            let d = determinant(k, minor)
+            if d < 0.0 && positive { negative = true }
+            if d <= 0.0 { positive = false }
+        }
+        let spectra: Vec<Vec<f64>> = []
+        for uplo in [dblas.Uplo.Upper, dblas.Uplo.Lower] {
+            let (v, w, alone) = (one_triangle(uplo, n, a, n), Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64))
+            let kept = v.clone()
+            if !dsyev(.Compute, uplo, n, mut v, n, mut w) || !dsyev(.Omit, uplo, n, mut kept, n, mut alone) { return false }
+            let scaled = v.clone()
+            for j in 0..n {
+                if j > 0 && w[j] < w[j - 1] { return false }
+                for i in 0..n { scaled[i * n + j] *= w[j] }
+            }
+            if !orthonormal(n, n, v) || apart(product(n, n, n, scaled, flipped(n, n, v)), a) > SMALL || apart(w, alone) > SMALL { return false }
+            spectra.push(move w)
+
+            let f = one_triangle(uplo, n, a, n)
+            let ok = dpotrf(uplo, n, mut f, n)
+            if (positive && !ok) || (negative && ok) { return false }
+            if positive && !cholesky_holds(uplo, n, a, f) { return false }
+        }
+        apart(spectra[0], spectra[1]) <= SMALL
+    }
+}
+
+priv fn cholesky_holds(uplo: dblas.Uplo, n: u64, a: [f64], f: [f64]) -> bool {
+    let upper = Vec.filled(n * n, 0.0f64)
+    for i in 0..n { for j in i..n { upper[i * n + j] = if uplo == .Upper { f[i * n + j] } else { f[j * n + i] } } }
+    if apart(product(n, n, n, flipped(n, n, upper), upper), a) > SMALL { return false }
+    let x = [(i % 3).to_f64() - 1.0 for i in 0..n * 2]
+    let (b, inverse) = (product(n, n, 2, a, x), f.to_vec())
+    dpotrs(uplo, n, 2, f, n, mut b, 2)
+    if apart(b, x) > 1e-12 || !dpotri(uplo, n, mut inverse, n) { return false }
+    for i in 0..n { for j in i + 1..n { if uplo == .Upper { inverse[j * n + i] = inverse[i * n + j] } else { inverse[i * n + j] = inverse[j * n + i] } } }
+    if apart(product(n, n, n, a, inverse), identity(n)) > 1e-12 { return false }
+    let size = dlange(.One, n, n, a, n)
+    let (guess, exact) = (dpocon(uplo, n, f, n, size), 1.0 / size / dlange(.One, n, n, inverse, n))
+    guess >= exact * (1.0 - 1e-12) && guess <= CONDITION_SLACK * exact
+}
+
+test "proof: symmetric eigenvalues and Cholesky hold for every whole matrix up to 4 x 4 of size 1 and 3 x 3 of size 2" {
+    for (n, size, lift) in [(1u64, 5i64, 0.0f64), (2, 5, 0.0), (3, 2, 0.0), (3, 2, 2.0), (4, 1, 0.0), (4, 1, 2.0)] {
+        proving.every_case("symmetric", Symmetrics { n, size, lift }).assert_proved()
+    }
+}
+
+/// A pair of a matrix and one of the hard partners: regular, singular, nilpotent, or zero.
+@derive(Copy)
+priv struct Pairs { of: Whole }
+
+priv const PARTNERS: u64 = 7
+
+priv fn partner(n: u64, which: u64) -> Vec<f64> {
+    let b = Vec.filled(n * n, 0.0f64)
+    for i in 0..n {
+        for j in 0..n {
+            b[i * n + j] = match which {
+                0 => if i == j { 1.0 } else { 0.0 },
+                1 => 0.0,
+                2 => if j == i + 1 { 1.0 } else { 0.0 },
+                3 => if i == j && i > 0 { 1.0 } else { 0.0 },
+                4 => 1.0,
+                5 => if i + j + 1 == n { 1.0 } else { 0.0 },
+                _ => (i * 2 + j).to_f64() - 2.0,
+            }
+        }
+    }
+    b
+}
+
+priv fn stable_first(n: u64, a: [f64], b: [f64], mut wr: [f64], mut wi: [f64], mut beta: [f64]) -> (Pencil, Ordered) {
+    dgges(.Compute, .Compute, n, a, n, b, n, mut wr, mut wi, mut beta, { (x: f64, _y: f64, d: f64) -> bool => x + 0.1 * d < 0.0 })
+}
+
+/// `beta * A * x = (wr + i * wi) * B * x` for each column.
+priv fn are_pair_vectors(n: u64, a: [f64], b: [f64], wr: [f64], wi: [f64], beta: [f64], x: [f64]) -> bool {
+    let (ax, bx) = (product(n, n, n, a, x), product(n, n, n, b, x))
+    let j: u64 = 0
+    while j < n {
+        let pair = wi[j] != 0.0
+        let top: f64 = 0.0
+        for i in 0..n {
+            let at = i * n + j
+            let (re, im) = (beta[j] * ax[at] - wr[j] * bx[at], if pair { beta[j] * ax[at + 1] - wr[j] * bx[at + 1] } else { 0.0 })
+            if pair {
+                re += wi[j] * bx[at + 1]
+                im -= wi[j] * bx[at]
+            }
+            if !(re.abs() <= SMALL * 10.0) || !(im.abs() <= SMALL * 10.0) { return false }
+            top = std.num.max(top, x[at].abs() + (if pair { x[at + 1].abs() } else { 0.0 }))
+        }
+        // With `alpha` and `beta` zero the vector is a column of the identity taken back to the first coordinates.
+        if !(top > 0.0) || !(top <= 1.0 + SMALL) { return false }
+        j += if pair { 2 } else { 1 }
+    }
+    true
+}
+
+impl proving.Law for Pairs {
+    fn cases(l: Self) -> u64 { l.of.count() * PARTNERS }
+    fn describe(l: Self, at: u64) -> str { "${l.of.matrix(at / PARTNERS)} with ${partner(l.of.n, at % PARTNERS)}" }
+    fn holds(l: Self, at: u64) -> bool {
+        let (n, a, b) = (l.of.n, l.of.matrix(at / PARTNERS), partner(l.of.n, at % PARTNERS))
+        let (wr, wi, beta) = (Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64))
+        let (p, r) = stable_first(n, a, b, mut wr, mut wi, mut beta)
+        if r.outcome == .NotConverged || !is_generalized_schur(p) || !orthonormal(n, n, p.q) || !orthonormal(n, n, p.z) { return false }
+        let zt = flipped(n, n, p.z)
+        if apart(product(n, n, n, product(n, n, n, p.q, p.a), zt), a) > SMALL { return false }
+        if apart(product(n, n, n, product(n, n, n, p.q, p.b), zt), b) > SMALL { return false }
+        // `Done` promises that the picked eigenvalues, as they came out, are exactly the first ones.
+        if r.outcome == .Done { for i in 0..n { if (wr[i] + 0.1 * beta[i] < 0.0) != (i < r.selected) { return false } } }
+
+        let (left, right) = (Vec.filled(n * n, 0.0f64), Vec.filled(n * n, 0.0f64))
+        if !dggev(.Compute, .Compute, n, a, n, b, n, mut wr, mut wi, mut beta, mut left, n, mut right, n) { return false }
+        for v in beta { if !(v >= 0.0) { return false } }
+        if !are_pair_vectors(n, a, b, wr, wi, beta, right) { return false }
+        let back = [-v for v in wi]
+        are_pair_vectors(n, flipped(n, n, a), flipped(n, n, b), wr, back, beta, left)
+    }
+}
+
+test "proof: generalized Schur forms and vectors hold for every matrix of -1, 0 and 1 up to 3 x 3 beside seven hard partners" {
+    for n in 1..=3u64 { proving.every_case("pairs", Pairs { of: Whole { m: n, n, low: -1, high: 1 } }).assert_proved() }
+}
+
+/// Quasi-triangular matrices of order 1 to 3 in standard form, with whole numbers.
+priv const QUASI: u64 = 3 + 27 + 18 + 200
+
+priv fn quasi(at: u64) -> (u64, Vec<f64>) {
+    let d = proving.Digits.of(at)
+    if at < 3 { return (1, [d.between(-1, 1).to_f64()]) }
+    if at < 30 {
+        d = proving.Digits.of(at - 3)
+        let (a, b, c) = (d.between(-1, 1).to_f64(), d.between(-1, 1).to_f64(), d.between(-1, 1).to_f64())
+        return (2, [a, b, 0.0, c])
+    }
+    d = proving.Digits.of(at - 30)
+    if at < 48 {
+        let (a, sign, b, c) = (d.between(-1, 1).to_f64(), d.next(2).to_f64() * 2.0 - 1.0, d.next(3).to_f64() + 1.0, 1.0f64)
+        return (2, [a, sign * b, -sign * c, a])
+    }
+    d = proving.Digits.of((at - 48) * 7)
+    let (kind, a, b) = (d.next(3), d.between(-1, 1).to_f64(), d.between(-1, 1).to_f64())
+    let (x, y, z) = (d.between(-1, 1).to_f64(), d.between(-1, 1).to_f64(), d.between(-1, 1).to_f64())
+    (3, match kind {
+        0 => [a, x, y, 0.0, b, z, 0.0, 0.0, 1.0],
+        1 => [a, 2.0, x, -1.0, a, y, 0.0, 0.0, b],
+        _ => [a, x, y, 0.0, b, 1.0, 0.0, -2.0, b],
+    })
+}
+
+/// `op(A) * X + sign * X * op(B) = scale * C` for every pair of the matrices above. It must be solved as given whenever no eigenvalue
+/// of `A` meets one of `-sign * B`, which the determinant of the whole linear system tells.
+@derive(Copy)
+priv struct Sylvesters {}
+
+impl proving.Law for Sylvesters {
+    fn cases(_l: Self) -> u64 { QUASI * QUASI * 8 }
+    fn describe(_l: Self, at: u64) -> str {
+        let d = proving.Digits.of(at)
+        "options ${d.next(8)}, ${quasi(d.next(QUASI)).1}, ${quasi(d.next(QUASI)).1}"
+    }
+    fn holds(_l: Self, at: u64) -> bool {
+        let d = proving.Digits.of(at)
+        let (o, (m, a), (n, b)) = (d.next(8), quasi(d.next(QUASI)), quasi(d.next(QUASI)))
+        let (ta, tb): (blas.Transpose, blas.Transpose) = (if o % 2 == 1 { .Trans } else { .NoTrans }, if o / 2 % 2 == 1 { .Trans } else { .NoTrans })
+        let sign = if o < 4 { 1.0f64 } else { -1.0 }
+        let (fa, fb) = (if ta is .Trans { flipped(m, m, a) } else { a.clone() }, if tb is .Trans { flipped(n, n, b) } else { b.clone() })
+        let c = [((i * 3 + 1) % 5).to_f64() - 2.0 for i in 0..m * n]
+        let x = c.clone()
+        let (scale, ok) = dtrsyl(ta, tb, sign, m, n, a, m, b, n, mut x, n)
+        // The system for the entries of `X`, row by row.
+        let whole = Vec.filled(m * n * m * n, 0.0f64)
+        for i in 0..m {
+            for j in 0..n {
+                for k in 0..m { whole[(i * n + j) * m * n + k * n + j] += fa[i * m + k] }
+                for k in 0..n { whole[(i * n + j) * m * n + i * n + k] += sign * fb[k * n + j] }
+            }
+        }
+        if ok != (whole_rank(m * n, m * n, whole) == m * n) { return false }
+        if !(scale > 0.0) || scale > 1.0 { return false }
+        if !ok { return true }
+        let (left, right) = (product(m, m, n, fa, x), product(m, n, n, x, fb))
+        let size = 1.0 + dlange(.MaxAbs, m, n, x, n)
+        for i in 0..m * n { if !((left[i] + sign * right[i] - scale * c[i]).abs() <= SMALL * size) { return false } }
+        true
+    }
+}
+
+test "proof: Sylvester equations are solved, or refused if singular, for every pair of small Schur forms" { proving.every_case("sylvester", Sylvesters {}).assert_proved() }
