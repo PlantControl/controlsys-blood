@@ -1,0 +1,199 @@
+/// Proofs by exhaustion about norms, placement, conversions and balancing for models of whole numbers with two states, against
+/// closed forms.
+namespace controlsys
+
+/// Trace and determinant of `A`.
+priv fn trace_and_determinant(a: Matrix) -> (f64, f64) { (a.at(0, 0) + a.at(1, 1), a.at(0, 0) * a.at(1, 1) - a.at(0, 1) * a.at(1, 0)) }
+
+priv fn close(got: f64, want: f64, room: f64) -> bool { got == want || (got - want).abs() <= room * std.num.max(1.0, want.abs()) }
+
+/// The largest of `|n2 s^2 + n1 s + n0| / |s^2 - t s + d|` on the imaginary axis, by the roots of the derivative of its square.
+priv fn largest_ratio(n2: f64, n1: f64, n0: f64, t: f64, d: f64) -> f64 {
+    let (p, q) = ([n0 * n0, n1 * n1 - 2.0 * n0 * n2, n2 * n2], [d * d, t * t - 2.0 * d, 1.0f64])
+    let best = std.num.max(p[0] / q[0], p[2])
+    let (c2, c1, c0) = (p[2] * q[1] - p[1] * q[2], 2.0 * (p[2] * q[0] - p[0] * q[2]), p[1] * q[0] - p[0] * q[1])
+    let at: Vec<f64> = []
+    if c2 != 0.0 {
+        let inside = c1 * c1 - 4.0 * c2 * c0
+        if inside >= 0.0 { for sign in [-1.0f64, 1.0] { at.push((-c1 + sign * inside.sqrt()) / (2.0 * c2)) } }
+    } else if c1 != 0.0 { at.push(-c0 / c1) }
+    for x in at { if x > 0.0 { best = std.num.max(best, (p[0] + x * (p[1] + x * p[2])) / (q[0] + x * (q[1] + x * q[2]))) } }
+    best.sqrt()
+}
+
+/// H2 and H-infinity norms.
+@derive(Copy)
+priv struct NormLaws { of: Models }
+
+priv fn norms_hold(s: System) -> bool fails { Error } {
+    let (t, d) = trace_and_determinant(s.a)
+    let (h, inf) = (terms(s, 3), std.f64.INFINITY)
+    if !s.is_stable()? { return s.h2_norm()? == inf && s.hinf_norm()?.gain == inf }
+    // A stable matrix of whole numbers in discrete time has both eigenvalues at 0, so its response ends.
+    let (n1, n0) = (h[1], h[2] - t * h[1])
+    let two = if s.dt > 0.0 { (h[0] * h[0] + h[1] * h[1] + h[2] * h[2]).sqrt() } else if h[0] != 0.0 { inf } else { ((n1 * n1 * d + n0 * n0) / (-2.0 * t * d)).sqrt() }
+    if !close(s.h2_norm()?, two, 1e-12) || !close(s.covariance(matrix(1, 1, [1.0]))?.at(0, 0), two * two, 1e-12) { return false }
+    let most = if s.dt == 0.0 { largest_ratio(h[0], n1 - t * h[0], n0 + d * h[0], t, d) } else { largest_sum(h) }
+    close(s.hinf_norm()?.gain, most, 1e-9)
+}
+
+/// The largest size of `h0 + h1 w + h2 w^2` on the unit circle, whose square is a parabola in the cosine.
+priv fn largest_sum(h: [f64]) -> f64 {
+    let (two, one, none) = (4.0 * h[0] * h[2], 2.0 * h[1] * (h[0] + h[2]), h[0] * h[0] + h[1] * h[1] + h[2] * h[2] - 2.0 * h[0] * h[2])
+    let best = std.num.max(two + one + none, two - one + none)
+    if two < 0.0 && one.abs() <= -2.0 * two { best = std.num.max(best, none - one * one / (4.0 * two)) }
+    std.num.max(best, 0.0).sqrt()
+}
+
+impl proving.Law for NormLaws {
+    fn cases(l: Self) -> u64 { count_of(l.of) }
+    fn describe(l: Self, at: u64) -> str { words_of(l.of, at) }
+    fn holds(l: Self, at: u64) -> bool {
+        let r = try norms_case(l, at)
+        r.unwrap_or(false)
+    }
+}
+priv fn norms_case(l: NormLaws, at: u64) -> bool fails { Error } { norms_hold(model_of(l.of, at)?)? }
+
+test "proof: H2 and H-infinity norms match their closed forms for every model with two states" {
+    proving.every_case("norms", NormLaws { of: Models { n: 2, size: 1, dt: 0.0 } }).assert_proved()
+    proving.every_case("norms", NormLaws { of: Models { n: 2, size: 1, dt: 1.0 } }).assert_proved()
+}
+
+/// Poles go where they are asked to when the input reaches both states, and are refused otherwise.
+@derive(Copy)
+priv struct Placements { size: i64 }
+
+priv fn placed_case(l: Placements, at: u64) -> (Matrix, Matrix) {
+    let d = proving.Digits.of(at)
+    let a = small(mut d, 2, 2, l.size)
+    (a, small(mut d, 2, 1, 1))
+}
+
+priv fn placed_holds(a: Matrix, b: Matrix) -> bool fails { Error } {
+    let ab = a.mul(b)
+    let reached = b.at(0, 0) * ab.at(1, 0) != b.at(1, 0) * ab.at(0, 0)
+    // No eigenvalue of a whole matrix is near these, so none can stay.
+    for (p, q) in [(spot(-0.5, 0.0), spot(-2.5, 0.0)), (spot(-1.5, 0.75), spot(-1.5, -0.75)), (spot(-0.5, 0.0), spot(-0.5, 0.0))] {
+        let got = try acker(a, b, [p, q])
+        if !reached {
+            if !(got is .Err(Error.Uncontrollable)) { return false }
+            continue
+        }
+        let gain = got?.gain
+        let (t, d) = trace_and_determinant(a.add(-1.0, b.mul(gain)))
+        if !(close(t, p.add(q).re, 1e-12) && close(d, p.mul(q).re, 1e-12)) { return false }
+        if p != q {
+            let other = place(a, b, [p, q])?.gain
+            if !(close(other.at(0, 0), gain.at(0, 0), 1e-11) && close(other.at(0, 1), gain.at(0, 1), 1e-11)) { return false }
+        }
+    }
+    true
+}
+
+impl proving.Law for Placements {
+    fn cases(l: Self) -> u64 { powered((2 * l.size + 1).to_u64(), 4) * 9 }
+    fn describe(l: Self, at: u64) -> str {
+        let (a, b) = placed_case(l, at)
+        "a ${a.data}, b ${b.data}"
+    }
+    fn holds(l: Self, at: u64) -> bool {
+        let (a, b) = placed_case(l, at)
+        let r = try placed_holds(a, b)
+        r.unwrap_or(false)
+    }
+}
+
+test "proof: poles are placed exactly when they can be, for every 2 x 2 matrix of size up to 2" { proving.every_case("placed", Placements { size: 2 }).assert_proved() }
+
+/// Holds and bilinear maps to discrete time, and back.
+@derive(Copy)
+priv struct Conversions { of: Models }
+
+priv fn conversions_hold(s: System) -> bool fails { Error } {
+    let (t, d) = trace_and_determinant(s.a)
+    let (dt, one) = (0.5f64, Matrix.identity(2))
+    let z = s.c2d(dt, .ZeroOrderHold)?
+    let (zt, zd) = trace_and_determinant(z.a)
+    let inside = t * t / 4.0 - d
+    let turning = if inside >= 0.0 { (inside.sqrt() * dt).cosh() } else { ((-inside).sqrt() * dt).cos() }
+    if !(close(zt, 2.0 * (t * dt / 2.0).exp() * turning, 1e-14) && close(zd, (t * dt).exp(), 1e-14)) { return false }
+    // A B_d = (A_d - I) B, and A_d keeps what A does.
+    if total(s.a.mul(z.b).add(-1.0, z.a.add(-1.0, one).mul(s.b))) > 1e-14 || total(s.a.mul(z.a).add(-1.0, z.a.mul(s.a))) > 1e-14 { return false }
+    // Two half steps are one step.
+    let whole = s.c2d(2.0 * dt, .ZeroOrderHold)?
+    if total(whole.a.add(-1.0, z.a.mul(z.a))) > 1e-13 || total(whole.b.add(-1.0, z.a.add(1.0, one).mul(z.b))) > 1e-13 { return false }
+
+    // (z - 1) / (z + 1) * 2 / dt takes the place of s.
+    let bilinear = s.c2d(dt, .Tustin)?
+    let point = spot(0.25, 1.5)
+    let from = point.sub(real(1.0)).div(point.add(real(1.0))).scale(2.0 / dt)
+    let want = exactly_at(s, from)
+    if bilinear.response_at(point)?[0].sub(want).abs() > 1e-13 * std.num.max(1.0, want.abs()) { return false }
+
+    for method in [System.Discretization.ZeroOrderHold, System.Discretization.Tustin, System.Discretization.FirstOrderHold] {
+        let back = s.c2d(dt, method)?.d2c(method)?
+        if total(back.a.add(-1.0, s.a)) > 1e-12 { return false }
+        let again = back.response_at(from)?[0]
+        if again.sub(want).abs() > 1e-12 * std.num.max(1.0, want.abs()) { return false }
+    }
+    true
+}
+
+impl proving.Law for Conversions {
+    fn cases(l: Self) -> u64 { count_of(l.of) }
+    fn describe(l: Self, at: u64) -> str { words_of(l.of, at) }
+    fn holds(l: Self, at: u64) -> bool {
+        let r = try conversions_case(l, at)
+        r.unwrap_or(false)
+    }
+}
+priv fn conversions_case(l: Conversions, at: u64) -> bool fails { Error } { conversions_hold(model_of(l.of, at)?)? }
+
+test "proof: holds and bilinear maps are right, and go back, for every model with two states" {
+    proving.every_case("conversions", Conversions { of: Models { n: 2, size: 1, dt: 0.0 } }).assert_proved()
+}
+
+/// Balancing works for exactly the stable minimal models.
+@derive(Copy)
+priv struct Balances { of: Models }
+
+priv fn balances_hold(s: System) -> bool fails { Error } {
+    let got = try s.balanced()
+    if !s.is_stable()? { return got is .Err(Error.Unstable) }
+    if true_order(s) < 2 { return got is .Err(Error.NotMinimal) }
+    let b = got?
+    let (wc, wo) = (b.system.gramian(.Controllability)?, b.system.gramian(.Observability)?)
+    let want = matrix(2, 2, [b.hankel[0], 0.0, 0.0, b.hankel[1]])
+    if total(wc.add(-1.0, want)) > 1e-6 * b.hankel[0] || total(wo.add(-1.0, want)) > 1e-6 * b.hankel[0] || b.hankel[1] > b.hankel[0] { return false }
+    // The squares of the values are the eigenvalues of the product of the Gramians.
+    let (t, d) = trace_and_determinant(s.gramian(.Controllability)?.mul(s.gramian(.Observability)?))
+    let (x, y) = (b.hankel[0] * b.hankel[0], b.hankel[1] * b.hankel[1])
+    if !close(x + y, t, 1e-12) || !close(x * y, d, 1e-12) { return false }
+    let z = spot(0.5, 1.5)
+    let want_there = exactly_at(s, z)
+    b.system.response_at(z)?[0].sub(want_there).abs() <= 1e-12 * std.num.max(1.0, want_there.abs())
+}
+
+impl proving.Law for Balances {
+    fn cases(l: Self) -> u64 { count_of(l.of) }
+    fn describe(l: Self, at: u64) -> str { words_of(l.of, at) }
+    fn holds(l: Self, at: u64) -> bool {
+        let r = try balances_case(l, at)
+        r.unwrap_or(false)
+    }
+}
+priv fn balances_case(l: Balances, at: u64) -> bool fails { Error } { balances_hold(model_of(l.of, at)?)? }
+
+test "proof: exactly the stable minimal models with two states can be balanced" {
+    proving.every_case("balances", Balances { of: Models { n: 2, size: 1, dt: 0.0 } }).assert_proved()
+    proving.every_case("balances", Balances { of: Models { n: 2, size: 1, dt: 1.0 } }).assert_proved()
+}
+
+test "sizes whose product overflows are refused" {
+    assert (try { let _ = FrequencyResponse.of([1.0], 1 << 32, 1 << 32, [], 0.0)?; false } catch { e => e == Error.DimensionMismatch })
+    assert (try { let _ = Matrix.of(1 << 32, 1 << 32, [])?; false } catch { e => e == Error.DimensionMismatch })
+    assert (try { let _ = TransferFunction.of(1 << 32, 1 << 32, [], 0.0)?; false } catch { e => e == Error.DimensionMismatch })
+    assert (try { let _ = Zpk.of(1 << 32, 1 << 32, [], 0.0)?; false } catch { e => e == Error.DimensionMismatch })
+    assert (try { let _ = ModelArray.of([1 << 32, 1 << 32], [])?; false } catch { e => e == Error.DimensionMismatch })
+}

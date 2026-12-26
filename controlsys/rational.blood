@@ -24,7 +24,7 @@ pub const CONVERSION_ACCURACY: f64 = 1e-6
 /// `channels` holds the fractions by rows, one row for each output.
 pub fn TransferFunction.of(outputs: u64, inputs: u64, move channels: Vec<Fraction>, dt: f64) -> TransferFunction fails { Error } {
     if !dt.is_finite() || dt < 0.0 { fail .InvalidSampleTime }
-    if channels.len() != outputs * inputs { fail .DimensionMismatch }
+    if !fills(channels.len(), outputs, inputs) { fail .DimensionMismatch }
     for c in channels { if c.den.is_zero() { fail .ZeroPolynomial } }
     TransferFunction { outputs, inputs, dt, channels, delay: Matrix.zeros(outputs, inputs), names: no_names(0, outputs, inputs) }
 }
@@ -38,7 +38,7 @@ pub fn TransferFunction.single(num: [f64], den: [f64], dt: f64) -> TransferFunct
 /// `channels` holds them by rows, one row for each output. Complex roots must come in pairs.
 pub fn Zpk.of(outputs: u64, inputs: u64, move channels: Vec<Roots>, dt: f64) -> Zpk fails { Error } {
     if !dt.is_finite() || dt < 0.0 { fail .InvalidSampleTime }
-    if channels.len() != outputs * inputs { fail .DimensionMismatch }
+    if !fills(channels.len(), outputs, inputs) { fail .DimensionMismatch }
     for c in channels {
         if !c.gain.is_finite() { fail .NotFinite }
         let _ = grouped(c.zeros)?

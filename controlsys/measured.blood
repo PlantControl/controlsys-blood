@@ -9,7 +9,8 @@ priv const ON_CURVE: f64 = 1e-10
 /// A measured response. `values` holds one matrix by rows after another, in the order of `omega`, which must rise.
 pub fn FrequencyResponse.of(omega: [f64], outputs: u64, inputs: u64, values: [dblas.Complex], dt: f64) -> FrequencyResponse fails { Error } {
     if !dt.is_finite() || dt < 0.0 { fail .InvalidSampleTime }
-    if omega.is_empty() || outputs == 0 || inputs == 0 || values.len() != omega.len() * outputs * inputs { fail .DimensionMismatch }
+    let points = omega.len()
+    if points == 0 || outputs == 0 || inputs == 0 || values.len() % points != 0 || !fills(values.len() / points, outputs, inputs) { fail .DimensionMismatch }
     for v in values { if !v.re.is_finite() || !v.im.is_finite() { fail .NotFinite } }
     let out = FrequencyResponse { dt, omega: omega.to_vec(), outputs, inputs, values: values.to_vec(), names: no_names(0, outputs, inputs) }
     check_order(out)?

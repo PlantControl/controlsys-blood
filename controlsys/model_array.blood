@@ -7,9 +7,13 @@ namespace controlsys
 pub struct ModelArray { priv shape: Vec<u64>, priv models: Vec<Option<System>> }
 
 pub fn ModelArray.of(shape: [u64], move models: Vec<Option<System>>) -> ModelArray fails { Error } {
-    let size: u64 = 1
-    for n in shape { size *= n }
-    if shape.is_empty() || size == 0 || models.len() != size { fail .DimensionMismatch }
+    // Dividing, where the product of the sizes might overflow.
+    let left = models.len()
+    for n in shape {
+        if n == 0 || left % n != 0 { fail .DimensionMismatch }
+        left /= n
+    }
+    if shape.is_empty() || left != 1 { fail .DimensionMismatch }
     let first: Option<System> = .None
     for m in models {
         let .Some(s) = m else { continue }

@@ -32,7 +32,15 @@ pub fn System.h2_norm(s: System) -> f64 fails { Error } {
     if h.states() == 0 { return direct }
     // Either Gramian gives the answer. When one loses it to cancellation, the other may not.
     let square = try { spread_out(h.c, h.gramian(.Controllability)?)? } catch {
-        Error.Inaccurate { .. } => spread_out(h.b.transpose(), h.gramian(.Observability)?)?,
+        Error.Inaccurate { .. } => try { spread_out(h.b.transpose(), h.gramian(.Observability)?)? } catch {
+            Error.Inaccurate { estimate } => {
+                // States that cancel in every output leave none of the answer to cancellation once they are gone.
+                let less = h.minimal_realization()?
+                if less.states() == h.states() { fail .Inaccurate { estimate } }
+                return less.h2_norm()?
+            },
+            e => fail e,
+        },
         e => fail e,
     }
     let trace: f64 = 0.0
@@ -59,7 +67,16 @@ pub fn System.covariance(s: System, w: Matrix) -> Matrix fails { Error } {
     if h.states() > 0 {
         let q = symmetric_part(h.b.mul(w).mul(h.b.transpose()))
         if !q.is_finite() { fail .Overflow }
-        if norm1(q) > 0.0 { out = spread_out(h.c, if s.is_continuous() { lyap(h.a, q)? } else { dlyap(h.a, q)? })? }
+        if norm1(q) > 0.0 {
+            out = try { spread_out(h.c, if s.is_continuous() { lyap(h.a, q)? } else { dlyap(h.a, q)? })? } catch {
+                Error.Inaccurate { estimate } => {
+                    let less = h.minimal_realization()?
+                    if less.states() == h.states() { fail .Inaccurate { estimate } }
+                    return less.covariance(w)?
+                },
+                e => fail e,
+            }
+        }
     }
     if !s.is_continuous() { return out.add(1.0, direct) }
     for i in 0..direct.data.len() { if direct.data[i] != 0.0 { out.data[i] = direct.data[i] * std.f64.INFINITY } }

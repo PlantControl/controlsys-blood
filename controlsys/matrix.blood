@@ -6,10 +6,13 @@ pub struct Matrix { priv rows: u64, priv cols: u64, priv data: Vec<f64> }
 
 /// Fails unless `data` holds `rows * cols` finite numbers, row by row.
 pub fn Matrix.of(rows: u64, cols: u64, move data: Vec<f64>) -> Matrix fails { Error } {
-    if data.len() != rows * cols { fail .DimensionMismatch }
+    if !fills(data.len(), rows, cols) { fail .DimensionMismatch }
     for v in data { if !v.is_finite() { fail .NotFinite } }
     Matrix { rows, cols, data }
 }
+
+/// Whether `len` is `rows * cols`, also where that product would overflow.
+priv fn fills(len: u64, rows: u64, cols: u64) -> bool { if cols == 0 { len == 0 } else { len % cols == 0 && len / cols == rows } }
 
 pub fn Matrix.zeros(rows: u64, cols: u64) -> Matrix { Matrix { rows, cols, data: Vec.filled(rows * cols, 0.0f64) } }
 
