@@ -15,6 +15,8 @@ with the BLAS and LAPACK routines it needs written in pure Blood.
 blood check && blood lint && blood test
 ```
 
+[What is verified, and how far](docs/verification.md).
+
 Check the example against Go controlsys (needs access to that repository):
 
 ```sh

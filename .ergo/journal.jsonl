@@ -311,3 +311,6 @@
 {"version":1,"task_id":"HYIMY6","kind":"claim","at":"2026-12-26T21:28:39.215114Z","agent":"claude@main"}
 {"version":1,"task_id":"HYIMY6","kind":"done","at":"2026-12-26T21:31:10.676431Z","agent":"claude@main","text":"norms, LQR, placement, conversions, balancing exact on small whole models"}
 {"version":1,"task_id":"6RQR2F","kind":"claim","at":"2026-12-26T21:31:10.695818Z","agent":"claude@main"}
+{"version":1,"task_id":"6RQR2F","kind":"done","at":"2026-12-26T21:38:29.120273Z","agent":"claude@main","text":"60 faults: 54 caught by proofs, 3 by tests, 3 harmless"}
+{"version":1,"task_id":"GC32E4","kind":"claim","at":"2026-12-26T21:38:29.138313Z","agent":"claude@main"}
+{"version":1,"task_id":"GC32E4","kind":"done","at":"2026-12-26T21:38:29.161184Z","agent":"claude@main","text":"docs/verification.md"}
