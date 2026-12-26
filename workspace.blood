@@ -1,1 +1,1 @@
-Workspace { members: ["dblas", "dlapack", "controlsys", "example"] }
+Workspace { members: ["dblas", "dlapack", "controlsys", "example"], toolchain: "0.0.23" }

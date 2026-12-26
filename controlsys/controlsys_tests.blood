@@ -90,6 +90,12 @@ test "LQR of a stiff plant matches its exact solution" {
     assert off(found.x.scale(1.0 / want[0]), relative) <= 1e-12
 }
 
+test "a matrix reports its dimensions" {
+    let m = Matrix.zeros(2, 3)
+    assert m.rows() == 2 && m.cols() == 3
+    assert m.transpose().rows() == 3 && m.transpose().cols() == 2
+}
+
 test "models with wrong sizes, sample times or entries are refused" {
     assert (try { let _ = Matrix.of(2, 2, [1.0, 2.0])?; false } catch { e => e == Error.DimensionMismatch })
     assert (try { let _ = Matrix.of(1, 1, [std.f64.NAN])?; false } catch { e => e == Error.NotFinite })

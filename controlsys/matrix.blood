@@ -22,6 +22,9 @@ pub fn Matrix.identity(n: u64) -> Matrix {
 /// The distance between rows, which BLAS wants to be at least 1.
 priv fn ld(m: Matrix) -> u64 { std.num.max(m.cols, 1) }
 
+pub fn Matrix.rows(m: Matrix) -> u64 { m.rows }
+pub fn Matrix.cols(m: Matrix) -> u64 { m.cols }
+
 pub fn Matrix.at(m: Matrix, i: u64, j: u64) -> f64 requires i < m.rows && j < m.cols { m.data[i * m.cols + j] }
 
 pub fn Matrix.is_finite(m: Matrix) -> bool {

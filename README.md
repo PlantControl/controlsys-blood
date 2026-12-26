@@ -29,4 +29,4 @@ between frequencies, not read off a grid. LQR, Gramians and the H2 norm refuse c
 Go does. Time responses with delays in a loop use the method of steps, not an approximation.
 
 Read [docs/porting.md](docs/porting.md) before porting a routine. The work plan is in Ergo: `ergo list`.
-Blood is pre-alpha; this repo is developed against 0.0.19.
+Blood is pre-alpha; this repo is developed against 0.0.23.

@@ -2,7 +2,7 @@ namespace example
 
 priv fn show(name: str, m: controlsys.Matrix) needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("${name}:")?
-    for i in 0..m.rows { for j in 0..m.cols { std.sys.Stdio.write_out(" ${m.at(i, j)}")? } }
+    for i in 0..m.rows() { for j in 0..m.cols() { std.sys.Stdio.write_out(" ${m.at(i, j)}")? } }
     std.sys.Stdio.write_out("\n")?
 }
 
