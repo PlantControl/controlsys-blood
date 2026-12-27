@@ -57,14 +57,14 @@ priv fn margins_hold(at: u64) -> bool fails { Error } {
     if s.dt > 0.0 && quadratic(r.under, real(-1.0)).re == 0.0 { return got is .Err(Error.AtPole) }
     let m = got?
     let nearest = Margin { gain: least(m.gain), phase: least(m.phase), stable: m.stable }
-    // Rounding turns a response of zero there into a margin of over 300 dB.
-    if s.dt > 0.0 && quadratic(r.over, real(-1.0)).re == 0.0 && !m.gain.is_empty() && m.gain[m.gain.len() - 1].margin > 300.0 { let _ = try m.gain.pop() }
+    // Rounding turns a response of zero on the unit circle into a margin of over 300 dB.
+    if s.dt > 0.0 { m.gain = [g for g in m.gain if !(g.margin > 300.0 && ratio_at(r, boundary(g.frequency, s.dt)).abs() < 1e-14)] }
     let (gain, phase) = margins_by_roots(r, s.dt)
     m.stable == is_stable_plane(closed_loop, s.dt) && same_crossovers(m.gain, gain, 0.0) && same_crossovers(m.phase, phase, 360.0) && s.margin()? == nearest
 }
 
 test "proof: every margin is found, and no other, for every loop with two states" {
-    proving.every_case("margins", Cases { count: BOTH, holds: { at => (try margins_hold(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
+    proving.every_case("margins", Cases { count: EVERY, holds: { at => (try margins_hold(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
 }
 
 priv fn bandwidth_holds(at: u64) -> bool fails { Error } {
@@ -87,7 +87,7 @@ priv fn bandwidth_holds(at: u64) -> bool fails { Error } {
 }
 
 test "proof: the bandwidth is where the gain first falls by 3 dB, for every model with two states" {
-    proving.every_case("bandwidth", Cases { count: BOTH, holds: { at => (try bandwidth_holds(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
+    proving.every_case("bandwidth", Cases { count: EVERY, holds: { at => (try bandwidth_holds(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
 }
 
 /// `S = under / (under + over)`, and `S + (skew - 1) / 2` whose largest gain is one over the size of the disk.
@@ -121,5 +121,5 @@ priv fn disks_hold(at: u64) -> bool fails { Error } {
 }
 
 test "proof: disk margins and the largest sensitivity match their closed forms for every loop with two states" {
-    proving.every_case("disks", Cases { count: BOTH, holds: { at => (try disks_hold(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
+    proving.every_case("disks", Cases { count: EVERY, holds: { at => (try disks_hold(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
 }

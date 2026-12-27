@@ -41,7 +41,7 @@ priv fn pid_of(at: u64) -> Pid {
     let d = proving.Digits.of(at)
     let gains = [0.0f64, -1.0, 2.0]
     let rules = [Rule.Forward, Rule.Backward, Rule.Trapezoidal]
-    let (p, i, e, filter) = (gains[d.next(3)], gains[d.next(3)], gains[d.next(3)], [0.0f64, 0.75][d.next(2)])
+    let (p, i, e, filter) = (gains[d.next(3)], 1.5 * gains[d.next(3)], 0.25 * gains[d.next(3)], [0.0f64, 0.75][d.next(2)])
     let (b, c, way) = (d.next(2).to_f64(), 0.5 * d.next(2).to_f64(), d.next(20))
     // Half of the cases are continuous, which know no rules.
     if way >= 9 { return Pid { p, i, d: e, filter, b, c } }

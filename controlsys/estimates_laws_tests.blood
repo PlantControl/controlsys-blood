@@ -27,7 +27,7 @@ priv fn estimator_holds(at: u64) -> bool fails { Error } {
 }
 
 test "proof: estimators and regulators have the response their equations say, for every model with two states" {
-    proving.every_case("estimator", Cases { count: BOTH, holds: { at => (try estimator_holds(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
+    proving.every_case("estimator", Cases { count: EVERY, holds: { at => (try estimator_holds(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
 }
 
 /// Weights and noise that leave no direction free, so that only what can be moved and seen decides whether there is an answer. The input is
@@ -128,6 +128,10 @@ test "proof: LQG controllers have the least mean cost there can be, for every di
     proving.every_case("lqg", Cases { count: 19683, holds: { at => (try regulates_best(at + 19683)).unwrap_or(false) }, words: { at => both_words(at + 19683) } }).assert_proved()
 }
 
+test "proof: LQG controllers have the least mean cost there can be, for every discrete model with two states and half of A" {
+    proving.every_case("lqg halves", Cases { count: HALVES, holds: { at => (try regulates_best(at + BOTH)).unwrap_or(false) }, words: { at => both_words(at + BOTH) } }).assert_proved()
+}
+
 test "proof: LQG controllers that track have the response their equations say, for every continuous model with two states" {
     proving.every_case("track", Cases { count: 19683, holds: { at => (try tracks_well(at, .Before)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
 }
@@ -136,8 +140,16 @@ test "proof: LQG controllers that track from past measurements have the response
     proving.every_case("track", Cases { count: 19683, holds: { at => (try tracks_well(at + 19683, .Before)).unwrap_or(false) }, words: { at => both_words(at + 19683) } }).assert_proved()
 }
 
+test "proof: LQG controllers that track from past measurements have the response their equations say, for every discrete model with two states and half of A" {
+    proving.every_case("track halves", Cases { count: HALVES, holds: { at => (try tracks_well(at + BOTH, .Before)).unwrap_or(false) }, words: { at => both_words(at + BOTH) } }).assert_proved()
+}
+
 test "proof: LQG controllers that track from the present measurement have the response their equations say, for every discrete model with two states" {
     proving.every_case("track now", Cases { count: 19683, holds: { at => (try tracks_well(at + 19683, .Now)).unwrap_or(false) }, words: { at => both_words(at + 19683) } }).assert_proved()
+}
+
+test "proof: LQG controllers that track from the present measurement have the response their equations say, for every discrete model with two states and half of A" {
+    proving.every_case("track now halves", Cases { count: HALVES, holds: { at => (try tracks_well(at + BOTH, .Now)).unwrap_or(false) }, words: { at => both_words(at + BOTH) } }).assert_proved()
 }
 
 /// `e^(a t)` and `e^(a t)` integrated times `b`, over a sample of 0.5, and the integral of `m^T w m` for `m = [e^(a t), integral; 0, 1]`, by

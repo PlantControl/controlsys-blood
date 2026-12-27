@@ -31,6 +31,10 @@ test "proof: H2 designs have the least norm there can be, for every discrete mod
     proving.every_case("h2", Cases { count: 19683, holds: { at => (try least_h2_holds(at + 19683)).unwrap_or(false) }, words: { at => both_words(at + 19683) } }).assert_proved()
 }
 
+test "proof: H2 designs have the least norm there can be, for every discrete model with two states and half of A" {
+    proving.every_case("h2 halves", Cases { count: HALVES, holds: { at => (try least_h2_holds(at + BOTH)).unwrap_or(false) }, words: { at => both_words(at + BOTH) } }).assert_proved()
+}
+
 /// The solution at least 0 of `2 a x + c^2 - (b^2 - g^2 / bound^2) x^2 = 0` that makes the loop stable, if there is one.
 priv fn game_value(a: f64, b: f64, c: f64, g: f64, bound: f64) -> Option<f64> {
     let over = b * b - g * g / (bound * bound)
@@ -96,7 +100,7 @@ priv fn weighted_holds(at: u64) -> bool fails { Error } {
 }
 
 test "proof: weighted plants have the response of the loop they stand for, for every model with two states" {
-    proving.every_case("weighted", Cases { count: BOTH, holds: { at => (try weighted_holds(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
+    proving.every_case("weighted", Cases { count: EVERY, holds: { at => (try weighted_holds(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
 }
 
 /// Every pair of ends and gain between them out of eleven sizes and signs, two frequencies, orders up to 5, and both domains.

@@ -13,7 +13,7 @@ priv fn counts_hold(at: u64) -> bool fails { Error } {
 }
 
 test "proof: unstable poles and turns of the Nyquist curve are counted exactly for every loop with two states" {
-    proving.every_case("counts", Cases { count: BOTH, holds: { at => (try counts_hold(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
+    proving.every_case("counts", Cases { count: EVERY, holds: { at => (try counts_hold(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
 }
 
 /// Zeros are the roots of the numerator, those of hidden states included.
@@ -55,7 +55,7 @@ priv fn roots_hold(at: u64) -> bool fails { Error } {
 }
 
 test "proof: zeros, rank and the damping of every pole are right for every model with two states" {
-    proving.every_case("roots", Cases { count: BOTH, holds: { at => (try roots_hold(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
+    proving.every_case("roots", Cases { count: EVERY, holds: { at => (try roots_hold(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
 }
 
 /// Branches carry the closed-loop poles, and part where the gain has no slope along the real axis.
@@ -93,7 +93,7 @@ priv fn loci_hold(at: u64) -> bool fails { Error } {
 }
 
 test "proof: root loci follow the closed-loop poles, with the right breaks and asymptotes, for every loop with two states" {
-    proving.every_case("loci", Cases { count: BOTH, holds: { at => (try loci_hold(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
+    proving.every_case("loci", Cases { count: EVERY, holds: { at => (try loci_hold(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
 }
 
 priv fn there(r: Biquad, w: f64, dt: f64, value: f64) -> bool { close(ratio_at(r, boundary(w, dt)).re, value, 1e-12) }
@@ -129,7 +129,7 @@ priv fn sides_hold(at: u64) -> bool fails { Error } {
 }
 
 test "proof: passivity on a grid and sensitivities match the response for every model with two states" {
-    proving.every_case("sides", Cases { count: BOTH, holds: { at => (try sides_hold(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
+    proving.every_case("sides", Cases { count: EVERY, holds: { at => (try sides_hold(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
 }
 
 /// Every response of two inputs and outputs whose parts are -1, 0 or 1, at one frequency. The least eigenvalue of its Hermitian part

@@ -40,7 +40,7 @@ priv fn staircases_hold(at: u64) -> bool fails { Error } {
 }
 
 test "proof: staircase forms part the states that inputs reach or outputs show from the rest, for every model with two states" {
-    proving.every_case("staircases", Cases { count: BOTH, holds: { at => (try staircases_hold(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
+    proving.every_case("staircases", Cases { count: EVERY, holds: { at => (try staircases_hold(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
 }
 
 priv fn coordinates_hold(at: u64) -> bool fails { Error } {
@@ -70,7 +70,7 @@ priv fn coordinates_hold(at: u64) -> bool fails { Error } {
 }
 
 test "proof: changing, permuting and scaling states and choosing signals are exact for every model with two states" {
-    proving.every_case("coordinates", Cases { count: BOTH, holds: { at => (try coordinates_hold(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
+    proving.every_case("coordinates", Cases { count: EVERY, holds: { at => (try coordinates_hold(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
 }
 
 /// Both poles, from the trace and the determinant.
@@ -130,7 +130,7 @@ priv fn parts_hold(at: u64) -> bool fails { Error } {
 priv fn is_inside(z: dblas.Complex, dt: f64) -> bool { if dt == 0.0 { z.re < -1e-9 } else { z.abs() < 1.0 - 1e-9 } }
 
 test "proof: models split by their poles and in modal and companion form are the same models, for every model with two states" {
-    proving.every_case("parts", Cases { count: BOTH, holds: { at => (try parts_hold(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
+    proving.every_case("parts", Cases { count: EVERY, holds: { at => (try parts_hold(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
 }
 
 /// Which states go and what they leave behind.
@@ -152,7 +152,7 @@ priv fn smaller_holds(at: u64) -> bool fails { Error } {
     if stays[0] && stays[1] || poles[0].im != 0.0 { if !(one is .Err(Error.InvalidOrder)) { return false } } else if poles[0].re == poles[1].re {
         // A double pole stays whole.
         if one?.states() != 2 { return false }
-    } else if rate_at(poles[0], dt).re != rate_at(poles[1], dt).re {
+    } else if (rate_at(poles[0], dt).re - rate_at(poles[1], dt).re).abs() > 1e-12 {
         let first = stays[0] || !stays[1] && rate_at(poles[0], dt).re > rate_at(poles[1], dt).re
         let (x, y) = if first { (poles[0].re, poles[1].re) } else { (poles[1].re, poles[0].re) }
         if one?.response_at(z)?[0].sub(real(through)).sub(share_of(s, x, y, z)).abs() > 1e-12 { return false }
@@ -162,7 +162,8 @@ priv fn smaller_holds(at: u64) -> bool fails { Error } {
     let sizes = try s.hankel_singular_values()
     if !is_stable_plane(p, dt) { return half is .Err(Error.Unstable) && sizes is .Err(Error.Unstable) }
     let order = true_order(s)
-    if order == 0 { return half is .Err(Error.NotMinimal) && sizes is .Err(Error.NotMinimal) }
+    // A size of 0 comes out as up to the root of rounding.
+    if order == 0 { return half is .Err(Error.NotMinimal) && (sizes is .Err(Error.NotMinimal) || sizes?[0] < 1e-7) }
     let values = sizes?
     let both = s.gramian(.Controllability)?.mul(s.gramian(.Observability)?)
     if (values[0] * values[0] + values[1] * values[1] - trace_of(both)).abs() > 1e-12 * (1.0 + trace_of(both)) || values[1] > values[0] { return false }
@@ -187,4 +188,8 @@ priv fn smaller_holds(at: u64) -> bool fails { Error } {
 
 test "proof: reduced models keep the poles, the gain and the accuracy they promise, for every model with two states" {
     proving.every_case("smaller", Cases { count: BOTH, holds: { at => (try smaller_holds(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
+}
+
+test "proof: reduced models keep the poles, the gain and the accuracy they promise, for every discrete model with two states and half of A" {
+    proving.every_case("smaller halves", Cases { count: HALVES, holds: { at => (try smaller_holds(at + BOTH)).unwrap_or(false) }, words: { at => both_words(at + BOTH) } }).assert_proved()
 }

@@ -33,7 +33,7 @@ and its copy `(A, -B, -C, D)` count as one.
 | `dlapack` | trapezoids up to 3 x 4, vectors up to order 4, pairs of blocks up to order 2 | reflectors of RZ and RQ factorizations, reordering condition estimates, growing singular value estimates |
 | `dlapack` | numbers from 2^-1074 to 2^1020 | sums of squares and division by a number without an inverse |
 | `controlsys` | every pair of models with one state, or one with none and one with two; delays up to 2 samples | series, parallel, feedback and append, by exact impulse responses |
-| `controlsys` | every single-loop model with two states and entries -1, 0, 1, in both time domains (39366 models) | poles, stability, stabilizability, DC gain, responses, minimal order, transfer functions, zeros, damping, H2 and H-infinity norms, balancing |
+| `controlsys` | every single-loop model with two states and entries -1, 0, 1, in both time domains, and the discrete ones again with half of `A` (59049 models) | poles, stability, stabilizability, DC gain, responses, minimal order, transfer functions, zeros, damping, H2 and H-infinity norms, balancing |
 | `controlsys` | the same models | every gain, phase and delay margin, and no other; bandwidth; disk margins; Nyquist counts; root loci; sensitivities; passivity on a grid |
 | `controlsys` | the same models | LQR with a cross weight, LQR with integral action and Kalman filters with correlated noise: found exactly when there is an answer, and it solves its equation with the right gain and a stable loop |
 | `controlsys` | the same models | LQG and H2 designs reach the least cost there can be; estimators, regulators and LQG controllers that track have the response their equations say; designs for samples of a continuous model count the cost and noise between them |
@@ -84,6 +84,12 @@ Triangular solves and products and Cholesky were blocked and proved next, on the
 with ten more kinds of change, the proofs caught 215. The other 11 do not change results: eight only choose another block size or
 crossover, and three only reserve buffers that are not used.
 
+The proofs added to `controlsys` and `dlapack` on 2026-12-27 were tested with 283 faults planted at random, one at a time, in the files they
+cover. They caught 185. Most of the 98 others change only an estimate of an error, a shortcut, a starting point that is then corrected, a check of sizes, or a
+comparison at an exact tie, but not every one was traced to the end. Known gaps among them: departure angles of root loci at multiple roots, the
+grid of a wave up to a given time, and which of several sound answers the search in `pidtune` gives. The faults also showed that the first version had
+almost no stable discrete models, and few cases with two inputs. Both were added.
+
 ## Known limits
 
 - `dgecon` and `dpocon` estimate the reciprocal condition number as LAPACK does, and may call a matrix better conditioned than it is. For
@@ -91,7 +97,8 @@ crossover, and three only reserve buffers that are not used.
 - `minimal_realization` compares responses at sampled frequencies, not at all of them.
 - `all_margins` and `margin` fail with `AtPole` for a discrete loop with a pole at -1, though its margins exist. `pidtune` then says
   `Unattainable` for such plants, where a controller may exist.
-- `all_margins` may report a gain margin of over 300 dB at half the sampling frequency, where the response is 0.
+- `all_margins` may report a gain margin of over 300 dB for a discrete loop, at a frequency where the response is 0.
+- `step_info` with `.Automatic` may stop before a discrete model with a double pole has settled, and then gives no settling time.
 - `pidtune` and `tune_pid` without a crossover fail with `AlgebraicLoop`, `AtPole` or `Inaccurate` for some plants that could be tuned: those with a
   direct gain of -1, and those with a pole that swings forever where the search looks.
 - `pidtune` does not try both signs for a plant with a double zero at DC, and may miss the one that works.

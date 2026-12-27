@@ -20,8 +20,14 @@ impl proving.Law for Cases {
 /// Every model with two states, one input and one output, and entries of -1, 0 and 1, in continuous time and then with sample time 0.5.
 priv const BOTH: u64 = 39366
 priv fn pair_of(dt: f64) -> Models { Models { n: 2, size: 1, dt } }
-priv fn both_at(at: u64) -> System fails { Error } { model_of(pair_of(if at < 19683 { 0.0 } else { 0.5 }), at % 19683)? }
-priv fn both_words(at: u64) -> str { "${words_of(pair_of(0.0), at % 19683)}, dt ${if at < 19683 { 0.0f64 } else { 0.5 }}" }
+/// After those come the discrete ones with half of each `A`. Whole numbers alone leave only poles at 0 inside the unit circle.
+priv const HALVES: u64 = 19683
+priv const EVERY: u64 = 59049
+priv fn both_at(at: u64) -> System fails { Error } {
+    let s = model_of(pair_of(if at < 19683 { 0.0 } else { 0.5 }), at % 19683)?
+    if at < BOTH { s } else { System.of(s.a.scale(0.5), s.b.clone(), s.c.clone(), s.d.clone(), s.dt)? }
+}
+priv fn both_words(at: u64) -> str { "${if at < BOTH { "" } else { "half of " }}${words_of(pair_of(0.0), at % 19683)}, dt ${if at < 19683 { 0.0f64 } else { 0.5 }}" }
 
 /// Whether `(a, -b, -c, d)`, the same model with its states negated, stands for this one in proofs that take long: the first number of `b`
 /// and `c` that is not 0 is negative.

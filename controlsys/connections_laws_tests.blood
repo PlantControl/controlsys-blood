@@ -44,7 +44,7 @@ priv fn wired_holds(at: u64) -> bool fails { Error } {
 }
 
 test "proof: star products, partial feedback and block diagrams have the response of their formulas, for every model with two states" {
-    proving.every_case("wired", Cases { count: BOTH, holds: { at => (try wired_holds(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
+    proving.every_case("wired", Cases { count: EVERY, holds: { at => (try wired_holds(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
 }
 
 /// Matrices before the derivative of rank 1 in three ways, and zero.
@@ -174,6 +174,10 @@ test "proof: inverses and designs for models with a matrix before the next state
     proving.every_case("implicit", Cases { count: 9841, holds: { at => (try implicit_holds(at + 29525)).unwrap_or(false) }, words: { at => both_words(at + 29525) } }).assert_proved()
 }
 
+test "proof: inverses and designs for models with a matrix before the next state are those of the explicit model, for every one with half of A" {
+    proving.every_case("implicit halves", Cases { count: HALVES, holds: { at => (try implicit_holds(at + BOTH)).unwrap_or(false) }, words: { at => both_words(at + BOTH) } }).assert_proved()
+}
+
 /// `w^H w` as a model, for a stable `w`, has a factor of the same size whose zeros are all inside, exactly when `w` has none on the boundary.
 priv fn factors_hold(at: u64) -> bool fails { Error } {
     let (w, z) = (both_at(at)?, spot(0.75, 2.5))
@@ -184,7 +188,8 @@ priv fn factors_hold(at: u64) -> bool fails { Error } {
         let left = w.b.transpose().mul(turned_a)
         System.of(turned_a.clone(), turned_a.mul(w.c.transpose()), left.scale(-1.0), w.d.add(-1.0, left.mul(w.c.transpose())), dt)?
     }
-    let got = try series(w, back)?.spectral_factor()
+    let square = series(w, back)?
+    let got = try square.spectral_factor()
     let (over, least) = (squared(r.over, dt), if dt == 0.0 { 0.0 } else { -1.0f64 })
     let touches = dt == 0.0 && over[2] == 0.0 || over[0] == 0.0 && over[1] == 0.0 && over[2] == 0.0
     for x in real_roots(over) { if x >= least && (dt == 0.0 || x <= 1.0) { touches = true } }
@@ -197,11 +202,29 @@ priv fn factors_hold(at: u64) -> bool fails { Error } {
         let (size, want) = (v.response_at(edge)?[0].abs(), ratio_at(r, edge).abs())
         if !close(size * size, want * want, 1e-9) { return false }
     }
-    v.is_stable()? && v.response_at(z)?[0].abs().is_finite()
+    if !v.is_stable()? || !v.response_at(z)?[0].abs().is_finite() { return false }
+    if touches || is_negated(w) { return true }
+
+    // The same beside a gain of 4, seen through T = [1 1; 0 1]: T^T diag(h, 4) T = [h h; h h + 4].
+    let turn = matrix(2, 2, [1.0, 1.0, 0.0, 1.0])
+    let pair = series(series(System.gain(turn.clone(), dt)?, append([square, System.gain(matrix(1, 1, [4.0]), dt)?])?)?, System.gain(turn.transpose(), dt)?)?
+    let u = pair.spectral_factor()?
+    for omega in [0.0f64, 0.7, 5.0] {
+        let edge = boundary(omega, dt)
+        let (x, h) = (u.response_at(edge)?, ratio_at(r, edge).abs())
+        let (own, shared, other) = (x[0].conj().mul(x[0]).add(x[2].conj().mul(x[2])), x[0].conj().mul(x[1]).add(x[2].conj().mul(x[3])), x[1].conj().mul(x[1]).add(x[3].conj().mul(x[3])))
+        if !is_near([own, shared, other], [real(h * h), real(h * h), real(h * h + 4.0)], 1e-8) { return false }
+    }
+    for q in u.zeros()?.finite { if !is_inside(q, dt) { return false } }
+    u.is_stable()?
 }
 
 test "proof: spectral factors have the size asked for and a stable inverse, exactly when there is one, for every stable model with two states" {
     proving.every_case("factors", Cases { count: BOTH, holds: { at => (try factors_hold(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
+}
+
+test "proof: spectral factors have the size asked for and a stable inverse, exactly when there is one, for every stable discrete model with two states and half of A" {
+    proving.every_case("factors halves", Cases { count: HALVES, holds: { at => (try factors_hold(at + BOTH)).unwrap_or(false) }, words: { at => both_words(at + BOTH) } }).assert_proved()
 }
 
 /// Every plant of size 2 x 2 with parts of -1, 0 and 1 at one frequency, and one controller.
@@ -253,13 +276,14 @@ priv fn followed_holds(at: u64) -> bool fails { Error } {
     if total(matrix(2, 1, f.state()).add(-1.0, moved_to)) > 1e-13 || total(f.covariance().add(-1.0, p.add(-1.0 / size, pc.mul(pc.transpose())))) > 1e-13 { return false }
 
     let (b, d) = (s.b.clone(), s.d.at(0, 0))
-    let m = linearize([1.0, -2.0], [0.5],
-        { v, u => [a.at(0, 0) * v[0] * v[0] + a.at(0, 1) * v[0] * v[1] + b.at(0, 0) * u[0] * v[1], a.at(1, 0) * v[0] + a.at(1, 1) * v[1] * v[1] + b.at(1, 0) * u[0] * u[0]] },
-        { v, u => [c.at(0, 0) * v[0] * u[0] + c.at(0, 1) * v[1] + d * u[0]] }, s.dt)?
-    let want = [2.0 * a.at(0, 0) - 2.0 * a.at(0, 1), a.at(0, 1) + 0.5 * b.at(0, 0), a.at(1, 0), -4.0 * a.at(1, 1)]
-    total(m.a.add(-1.0, matrix(2, 2, want))) < 1e-9 && total(m.b.add(-1.0, matrix(2, 1, [-2.0 * b.at(0, 0), b.at(1, 0)]))) < 1e-9 && total(m.c.add(-1.0, matrix(1, 2, [0.5 * c.at(0, 0), c.at(0, 1)]))) < 1e-9 && (m.d.at(0, 0) - c.at(0, 0) - d).abs() < 1e-9 && m.dt == s.dt
+    let m = linearize([1.0, -2.0], [0.5, 2.0],
+        { v, u => [a.at(0, 0) * v[0] * v[0] + a.at(0, 1) * v[0] * v[1] + b.at(0, 0) * u[0] * v[1] + 3.0 * u[1], a.at(1, 0) * v[0] + a.at(1, 1) * v[1] * v[1] + b.at(1, 0) * u[0] * u[0] + v[0] * u[1]] },
+        { v, u => [c.at(0, 0) * v[0] * u[0] + c.at(0, 1) * v[1] + d * u[0], v[1] * u[1] + 2.0 * u[0]] }, s.dt)?
+    let want = [2.0 * a.at(0, 0) - 2.0 * a.at(0, 1), a.at(0, 1) + 0.5 * b.at(0, 0), a.at(1, 0) + 2.0, -4.0 * a.at(1, 1)]
+    if total(m.a.add(-1.0, matrix(2, 2, want))) > 1e-9 || total(m.b.add(-1.0, matrix(2, 2, [-2.0 * b.at(0, 0), 3.0, b.at(1, 0), 1.0]))) > 1e-9 { return false }
+    total(m.c.add(-1.0, matrix(2, 2, [0.5 * c.at(0, 0), c.at(0, 1), 0.0, 2.0]))) < 1e-9 && total(m.d.add(-1.0, matrix(2, 2, [c.at(0, 0) + d, 0.0, 2.0, -2.0]))) < 1e-9 && m.dt == s.dt
 }
 
 test "proof: extended Kalman filters and linearized models match their closed forms, for every model with two states" {
-    proving.every_case("followed", Cases { count: BOTH, holds: { at => (try followed_holds(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
+    proving.every_case("followed", Cases { count: EVERY, holds: { at => (try followed_holds(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
 }

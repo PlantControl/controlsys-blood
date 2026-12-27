@@ -36,10 +36,10 @@ priv fn of_dual(k: Riccati) -> Riccati { Riccati { x: k.x.clone(), gain: k.gain.
 
 /// The cost is `(c x + g u)^2 + r u^2`, for each of three `g` and two `r`. It has an answer exactly when the unstable modes can be moved
 /// and no mode that swings forever is free of cost. As `d` does not matter, its place in the case number gives `g`.
-priv fn regulator_holds(at: u64) -> bool fails { Error } {
-    let s = both_at(at % BOTH)?
+priv fn regulator_holds(at: u64, r: f64) -> bool fails { Error } {
+    let s = both_at(at)?
     if is_negated(s) { return true }
-    let (g, r) = (s.d.at(0, 0), if at < BOTH { 2.0f64 } else { 0.25 })
+    let g = s.d.at(0, 0)
     let (q, weight, cross) = (s.c.transpose().mul(s.c), matrix(1, 1, [r + g * g]), s.c.transpose().scale(g))
     let got = try s.lqr(q, weight, .Some(cross.clone()))
     if !can_be_stable(s.a, s.b, s.dt) || hides_swing(s.a, s.c, s.dt) { return got is .Err(_) }
@@ -47,14 +47,18 @@ priv fn regulator_holds(at: u64) -> bool fails { Error } {
 }
 
 test "proof: LQR finds the stabilizing answer exactly when there is one, for every model with two states, with and without a cross weight" {
-    proving.every_case("lqr", Cases { count: 2 * BOTH, holds: { at => (try regulator_holds(at)).unwrap_or(false) }, words: { at => "${both_words(at % BOTH)}, r ${at / BOTH}" } }).assert_proved()
+    proving.every_case("lqr", Cases { count: EVERY, holds: { at => (try regulator_holds(at, 2.0)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
+}
+
+test "proof: LQR finds the stabilizing answer exactly when there is one, for every model with two states, where control is cheap" {
+    proving.every_case("cheap lqr", Cases { count: EVERY, holds: { at => (try regulator_holds(at, 0.25)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
 }
 
 /// The input is noise of intensity 1 that reaches the states and the output, whose own noise has intensity 2 and may be correlated with it.
-priv fn filter_holds(at: u64) -> bool fails { Error } {
-    let s = both_at(at % BOTH)?
+priv fn filter_holds(at: u64, shared: f64) -> bool fails { Error } {
+    let s = both_at(at)?
     if is_negated(s) { return true }
-    let (h, shared, one) = (s.d.at(0, 0), (at / BOTH).to_f64(), matrix(1, 1, [1.0]))
+    let (h, one) = (s.d.at(0, 0), matrix(1, 1, [1.0]))
     let (rn, nn) = (matrix(1, 1, [2.0]), matrix(1, 1, [shared]))
     let got = try s.kalman(one, rn, .Some(nn.clone()))
     let (q, r, cross) = (s.b.mul(s.b.transpose()), matrix(1, 1, [2.0 + 2.0 * h * shared + h * h]), s.b.scale(h + shared))
@@ -66,12 +70,12 @@ priv fn filter_holds(at: u64) -> bool fails { Error } {
     regulates(of_dual(same?), s.a.transpose(), s.c.transpose(), q, r, cross, 0.0)
 }
 
-test "proof: Kalman filters are found exactly when there is one, for every continuous model with two states, with and without correlated noise" {
-    proving.every_case("kalman", Cases { count: 2 * 19683, holds: { at => (try filter_holds(at % 19683 + at / 19683 * BOTH)).unwrap_or(false) }, words: { at => "${both_words(at % 19683)}, shared ${at / 19683}" } }).assert_proved()
+test "proof: Kalman filters are found exactly when there is one, for every model with two states" {
+    proving.every_case("kalman", Cases { count: EVERY, holds: { at => (try filter_holds(at, 0.0)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
 }
 
-test "proof: Kalman filters are found exactly when there is one, for every discrete model with two states, with and without correlated noise" {
-    proving.every_case("kalman", Cases { count: 2 * 19683, holds: { at => (try filter_holds(at % 19683 + 19683 + at / 19683 * BOTH)).unwrap_or(false) }, words: { at => "${both_words(at % 19683 + 19683)}, shared ${at / 19683}" } }).assert_proved()
+test "proof: Kalman filters for correlated noise are found exactly when there is one, for every model with two states" {
+    proving.every_case("kalman", Cases { count: EVERY, holds: { at => (try filter_holds(at, 1.0)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
 }
 
 /// Integrators of `r - y` can be steered exactly when the unstable modes can and the plant has a gain at DC.
@@ -98,5 +102,5 @@ priv fn with_integrator(s: System) -> (Matrix, Matrix) {
 }
 
 test "proof: LQR with integral action is found exactly when there is one, for every model with two states" {
-    proving.every_case("lqi", Cases { count: BOTH, holds: { at => (try integral_holds(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
+    proving.every_case("lqi", Cases { count: EVERY, holds: { at => (try integral_holds(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
 }

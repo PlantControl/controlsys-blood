@@ -51,6 +51,11 @@ priv fn fractions_hold(at: u64) -> bool fails { Error } {
     if f.is_proper() != is_proper || f.response_at(z)?[0].sub(want).abs() > near || zeros.response_at(z)?[0].sub(want).abs() > near || zeros.transfer_function()?.response_at(z)?[0].sub(want).abs() > near { return false }
     let g = f.descriptor()?
     if g.response_at(z)?[0].sub(want).abs() > near || g.is_proper()? != is_proper { return false }
+    // Two inputs and two outputs, with chains of derivatives of unlike lengths.
+    let (free, near_one) = (Fraction { num: Poly.of([p[0], p[1], p[2], 1.0])?, den: Poly.of([1.0])? }, Fraction { num: Poly.of(p)?, den: Poly.of([1.0, 0.5])? })
+    let wide = TransferFunction.of(2, 2, [Fraction { num: Poly.of(p)?, den: Poly.of(q)? }, free, Fraction { num: Poly.of([1.0])?, den: Poly.of(q)? }, near_one], 0.5)?.descriptor()?.response_at(z)?
+    let all = [want, quadratic(p, z).mul(z).add(real(1.0)), real(1.0).div(quadratic(q, z)), quadratic(p, z).div(z.add(real(0.5)))]
+    for k in 0..4u64 { if wide[k].sub(all[k]).abs() > 1e-11 * std.num.max(1.0, all[k].abs()) { return false } }
     let (one, other) = (try f.system(), try zeros.system())
     if !is_proper { return one is .Err(Error.Improper) && other is .Err(Error.Improper) }
     let (s, t) = (one?, other?)
@@ -183,7 +188,7 @@ priv fn lags_hold(at: u64) -> bool fails { Error } {
 }
 
 test "proof: delays, delays as states and Smith predictors have the response they stand for, for every model with two states" {
-    proving.every_case("delays", Cases { count: BOTH, holds: { at => (try lags_hold(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
+    proving.every_case("delays", Cases { count: EVERY, holds: { at => (try lags_hold(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
 }
 
 /// Filters in place of a delay: every order of Pade up to 10 and every Thiran filter for delays of up to 8 samples in steps of a sixteenth.
