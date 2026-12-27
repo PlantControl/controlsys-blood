@@ -2,7 +2,13 @@
 /// other is neither read nor written.
 namespace dlapack
 
-priv const CHOLESKY_BLOCK: u64 = 64
+priv const CHOLESKY_BLOCK: u64 = 32
+
+/// The most rows that are factored one at a time. The lower triangle goes by dot products along rows, which stay fast for longer.
+priv const UPPER_CROSSOVER: u64 = 64
+priv const LOWER_CROSSOVER: u64 = 192
+
+priv const LAUUM_BLOCK: u64 = 64
 
 /// Unblocked `A = U^T * U` or `A = L * L^T` in place. Returns false if `A` is not positive definite,
 /// leaving the triangle partly factored.
@@ -31,32 +37,33 @@ pub fn dpotf2(uplo: dblas.Uplo, n: u64, mut a: [f64], lda: u64) -> bool requires
 /// Blocked `A = U^T * U` or `A = L * L^T` in place. Returns false if `A` is not positive definite,
 /// leaving the triangle partly factored.
 pub fn dpotrf(uplo: dblas.Uplo, n: u64, mut a: [f64], lda: u64) -> bool requires dblas.fits_matrix(n, n, lda, a.len()) {
-    let nb = CHOLESKY_BLOCK
-    if n <= nb { return dpotf2(uplo, n, mut a, lda) }
+    factor_cholesky(uplo, n, mut a, lda, CHOLESKY_BLOCK, if uplo == .Upper { UPPER_CROSSOVER } else { LOWER_CROSSOVER })
+}
+
+/// `dpotrf` with blocks of `nb`, and the last `crossover` or fewer rows one at a time.
+priv fn factor_cholesky(uplo: dblas.Uplo, n: u64, mut a: [f64], lda: u64, nb: u64, crossover: u64) -> bool requires 0 < nb && nb <= crossover {
+    if n <= crossover { return dpotf2(uplo, n, mut a, lda) }
     let len = a.len()
     let corner = Vec.filled(nb * nb, 0.0f64)
     let panel = Vec.filled(nb * n, 0.0f64)
     let j: u64 = 0
-    while j < n {
-        let jb = std.num.min(nb, n - j)
-        let next = j + jb
+    while n - j > crossover {
+        let next = j + nb
         let rest = n - next
-        if !dpotf2(uplo, jb, mut a[j * lda + j..len], lda) { return false }
-        if rest > 0 {
-            dblas.dlacpy(jb, jb, a[j * lda + j..len], lda, mut corner, jb)
-            if uplo == .Upper {
-                dblas.dtrsm(.Left, .Upper, .Trans, .NonUnit, jb, rest, 1.0, corner, jb, mut a[j * lda + next..len], lda)
-                dblas.dlacpy(jb, rest, a[j * lda + next..len], lda, mut panel, rest)
-                dblas.dsyrk(.Upper, .Trans, rest, jb, -1.0, panel, rest, 1.0, mut a[next * lda + next..len], lda)
-            } else {
-                dblas.dtrsm(.Right, .Lower, .Trans, .NonUnit, rest, jb, 1.0, corner, jb, mut a[next * lda + j..len], lda)
-                dblas.dlacpy(rest, jb, a[next * lda + j..len], lda, mut panel, jb)
-                dblas.dsyrk(.Lower, .NoTrans, rest, jb, -1.0, panel, jb, 1.0, mut a[next * lda + next..len], lda)
-            }
+        if !dpotf2(uplo, nb, mut a[j * lda + j..len], lda) { return false }
+        dblas.dlacpy(nb, nb, a[j * lda + j..len], lda, mut corner, nb)
+        if uplo == .Upper {
+            dblas.dtrsm(.Left, .Upper, .Trans, .NonUnit, nb, rest, 1.0, corner, nb, mut a[j * lda + next..len], lda)
+            dblas.dlacpy(nb, rest, a[j * lda + next..len], lda, mut panel, rest)
+            dblas.dsyrk(.Upper, .Trans, rest, nb, -1.0, panel, rest, 1.0, mut a[next * lda + next..len], lda)
+        } else {
+            dblas.dtrsm(.Right, .Lower, .Trans, .NonUnit, rest, nb, 1.0, corner, nb, mut a[next * lda + j..len], lda)
+            dblas.dlacpy(rest, nb, a[next * lda + j..len], lda, mut panel, nb)
+            dblas.dsyrk(.Lower, .NoTrans, rest, nb, -1.0, panel, nb, 1.0, mut a[next * lda + next..len], lda)
         }
         j = next
     }
-    true
+    dpotf2(uplo, n - j, mut a[j * lda + j..len], lda)
 }
 
 /// Solves `A * X = B` in place from the factor `dpotrf` left in `a`.
@@ -83,7 +90,7 @@ pub fn dlauu2(uplo: dblas.Uplo, n: u64, mut a: [f64], lda: u64) requires dblas.f
 
 /// Blocked `U * U^T` or `L^T * L` in place.
 pub fn dlauum(uplo: dblas.Uplo, n: u64, mut a: [f64], lda: u64) requires dblas.fits_matrix(n, n, lda, a.len()) {
-    let nb = CHOLESKY_BLOCK
+    let nb = LAUUM_BLOCK
     if n <= nb {
         dlauu2(uplo, n, mut a, lda)
         return

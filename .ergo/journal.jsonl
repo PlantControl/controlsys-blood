@@ -331,3 +331,13 @@
 {"version":1,"task_id":"5PWJZQ","kind":"claim","at":"2026-12-27T00:53:27.416017Z","agent":"claude@main"}
 {"version":1,"task_id":"OD4V7K","kind":"done","at":"2026-12-27T00:54:00.092149Z","agent":"claude@main","text":"blocks of 16; crossover 32 for LU, 64 for QR; no timed shape clearly slower"}
 {"version":1,"task_id":"5PWJZQ","kind":"done","at":"2026-12-27T01:00:17.87505Z","agent":"claude@main","text":"184 faults: 177 caught by blocked proofs, 2 by older LU proofs, 5 harmless; 437 tests pass"}
+{"version":1,"task_id":"7H64IY","kind":"created","at":"2026-12-27T05:20:21.035967Z"}
+{"version":1,"task_id":"ZD6KVE","kind":"created","at":"2026-12-27T05:20:21.035993Z"}
+{"version":1,"task_id":"QNQJZ7","kind":"created","at":"2026-12-27T05:20:21.035995Z"}
+{"version":1,"task_id":"ZKLJBF","kind":"created","at":"2026-12-27T05:20:21.035997Z"}
+{"version":1,"task_id":"ZD6KVE","kind":"claim","at":"2026-12-27T05:20:21.068605Z","agent":"claude@main"}
+{"version":1,"task_id":"ZD6KVE","kind":"done","at":"2026-12-27T05:29:18.850953Z","agent":"claude@main"}
+{"version":1,"task_id":"QNQJZ7","kind":"claim","at":"2026-12-27T05:29:18.873283Z","agent":"claude@main"}
+{"version":1,"task_id":"QNQJZ7","kind":"done","at":"2026-12-27T05:29:18.892353Z","agent":"claude@main"}
+{"version":1,"task_id":"ZKLJBF","kind":"claim","at":"2026-12-27T05:29:18.910586Z","agent":"claude@main"}
+{"version":1,"task_id":"ZKLJBF","kind":"done","at":"2026-12-27T05:29:18.928528Z","agent":"claude@main"}

@@ -133,51 +133,97 @@ priv struct Triangles {}
 
 impl proving.Law for Triangles {
     fn cases(_l: Self) -> u64 { 16 * 8 * 8 * 2 * 3 }
-    fn holds(_l: Self, at: u64) -> bool {
-        let t = Triangle.of(at)
-        let trans: blas.Transpose = if t.turned { .Trans } else { .NoTrans }
-        let size = if t.side == .Left { t.m } else { t.n }
-        let (lda, ldb) = (std.num.max(size, 1) + t.pad, std.num.max(t.n, 1) + t.pad)
-        let a = only(t.uplo, t.diag, size, lda, dense(size, size, lda, 1))
-        let x = dense(t.m, t.n, ldb, 2)
-        let product = x.clone()
-        for i in 0..t.m {
-            for j in 0..t.n {
-                let sum: f64 = 0.0
-                for k in 0..size {
-                    sum += if t.side == .Left { triangular(t.uplo, trans, t.diag, a, lda, i, k) * x[k * ldb + j] } else {
-                        x[i * ldb + k] * triangular(t.uplo, trans, t.diag, a, lda, k, j)
-                    }
-                }
-                product[i * ldb + j] = sum
-            }
-        }
-        let scaled = product.clone()
-        for v in mut scaled { v *= t.alpha }
-        let got = x.clone()
-        dtrmm(t.side, t.uplo, trans, t.diag, t.m, t.n, t.alpha, a, lda, mut got, ldb)
-        if !alike(got, scaled) { return false }
-
-        let want = x.clone()
-        for v in mut want { v *= t.alpha }
-        let solved = product.clone()
-        dtrsm(t.side, t.uplo, trans, t.diag, t.m, t.n, t.alpha, a, lda, mut solved, ldb)
-        if !alike(solved, want) { return false }
-
-        if t.side == .Left && t.n > 0 && t.m > 0 {
-            let (times, back) = (x.clone(), product.clone())
-            for j in 0..t.n {
-                dtrmv(t.uplo, trans, t.diag, t.m, a, lda, mut times[j..times.len()], ldb)
-                dtrsv(t.uplo, trans, t.diag, t.m, a, lda, mut back[j..back.len()], ldb)
-            }
-            if !alike(times, product) || !alike(back, x) { return false }
-        }
-        true
-    }
+    fn holds(_l: Self, at: u64) -> bool { triangle_holds(Triangle.of(at), .None) }
     fn describe(_l: Self, at: u64) -> str { "${Triangle.of(at)}" }
 }
 
+/// The same with blocks of `nb`, small enough for several in each triangle.
+@derive(Copy)
+priv struct BlockedTriangles { nb: u64 }
+
+impl proving.Law for BlockedTriangles {
+    fn cases(_l: Self) -> u64 { 16 * 8 * 8 * 2 * 3 }
+    fn holds(l: Self, at: u64) -> bool { triangle_holds(Triangle.of(at), .Some(l.nb)) }
+    fn describe(l: Self, at: u64) -> str { "blocks of ${l.nb}, ${Triangle.of(at)}" }
+}
+
+/// The public routines, at orders on both sides of one, two and three of their own blocks and of the largest crossover.
+@derive(Copy)
+priv struct WideTriangles {}
+
+priv fn wide_triangle(at: u64) -> Triangle {
+    let d = proving.Digits.of(at)
+    let (side, uplo, turned, diag) = (side_of(d.next(2)), uplo_of(d.next(2)), d.next(2) == 1, diag_of(d.next(2)))
+    let nb = TRIANGLE_BLOCK
+    let order = [nb - 1, nb, nb + 1, 2 * nb - 1, 2 * nb, 2 * nb + 1, 3 * nb + 1, MULTIPLY_RIGHT_CROSSOVER, MULTIPLY_RIGHT_CROSSOVER + 1][d.next(9)]
+    let across = [1u64, 2, 3, 5, nb - 1, nb, nb + 1][d.next(7)]
+    let (m, n) = if side == .Left { (order, across) } else { (across, order) }
+    Triangle { side, uplo, turned, diag, m, n, pad: 1, alpha: -2.0 }
+}
+
+impl proving.Law for WideTriangles {
+    fn cases(_l: Self) -> u64 { 16 * 9 * 7 }
+    fn holds(_l: Self, at: u64) -> bool { triangle_holds(wide_triangle(at), .None) }
+    fn describe(_l: Self, at: u64) -> str { "${wide_triangle(at)}" }
+}
+
+/// `nb` of `None` asks the public routines.
+priv fn triangle_holds(t: Triangle, nb: Option<u64>) -> bool {
+    let trans: blas.Transpose = if t.turned { .Trans } else { .NoTrans }
+    let order = if t.side == .Left { t.m } else { t.n }
+    let (lda, ldb) = (std.num.max(order, 1) + t.pad, std.num.max(t.n, 1) + t.pad)
+    let a = only(t.uplo, t.diag, order, lda, dense(order, order, lda, 1))
+    let x = dense(t.m, t.n, ldb, 2)
+    let product = x.clone()
+    for i in 0..t.m {
+        for j in 0..t.n {
+            let sum: f64 = 0.0
+            for k in 0..order {
+                sum += if t.side == .Left { triangular(t.uplo, trans, t.diag, a, lda, i, k) * x[k * ldb + j] } else {
+                    x[i * ldb + k] * triangular(t.uplo, trans, t.diag, a, lda, k, j)
+                }
+            }
+            product[i * ldb + j] = sum
+        }
+    }
+    let scaled = product.clone()
+    for v in mut scaled { v *= t.alpha }
+    let got = x.clone()
+    match nb {
+        .Some(size) => multiply_by(t.side, t.uplo, trans, t.diag, t.m, t.n, t.alpha, a, lda, mut got, ldb, size),
+        .None => dtrmm(t.side, t.uplo, trans, t.diag, t.m, t.n, t.alpha, a, lda, mut got, ldb),
+    }
+    if !alike(got, scaled) { return false }
+
+    let want = x.clone()
+    for v in mut want { v *= t.alpha }
+    let solved = product.clone()
+    match nb {
+        .Some(size) => solve_by(t.side, t.uplo, trans, t.diag, t.m, t.n, t.alpha, a, lda, mut solved, ldb, size),
+        .None => dtrsm(t.side, t.uplo, trans, t.diag, t.m, t.n, t.alpha, a, lda, mut solved, ldb),
+    }
+    if !alike(solved, want) { return false }
+
+    if nb == .None && t.side == .Left && t.n > 0 && t.m > 0 {
+        let (times, back) = (x.clone(), product.clone())
+        for j in 0..t.n {
+            dtrmv(t.uplo, trans, t.diag, t.m, a, lda, mut times[j..times.len()], ldb)
+            dtrsv(t.uplo, trans, t.diag, t.m, a, lda, mut back[j..back.len()], ldb)
+        }
+        if !alike(times, product) || !alike(back, x) { return false }
+    }
+    true
+}
+
 test "proof: triangular products and solves are right for every option up to 7 x 7" { proving.every_case("triangles", Triangles {}).assert_proved() }
+
+test "proof: triangular products and solves by blocks of 1 to 4 are right for every option up to 7 x 7" {
+    for nb in 1..=4u64 { proving.every_case("blocked triangles", BlockedTriangles { nb }).assert_proved() }
+}
+
+test "proof: dtrmm and dtrsm are right for every option at orders around their blocks and crossovers" {
+    proving.every_case("wide triangles", WideTriangles {}).assert_proved()
+}
 
 @derive(Copy, Show)
 priv struct Update { uplo: Uplo, turned: bool, n: u64, k: u64, pad: u64, alpha: f64, beta: f64, incx: u64, incy: u64 }

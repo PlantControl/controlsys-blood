@@ -3,6 +3,55 @@ namespace dblas
 
 priv const SYRK_BLOCK: u64 = 32
 
+/// Rows or columns of a triangle that `dtrmm` and `dtrsm` handle one at a time between products of whole blocks.
+priv const TRIANGLE_BLOCK: u64 = 16
+
+/// The largest triangles that `dtrsm` and `dtrmm` apply from the right without blocks.
+priv const SOLVE_RIGHT_CROSSOVER: u64 = 32
+priv const MULTIPLY_RIGHT_CROSSOVER: u64 = 128
+
+/// The block size for a triangle of this order. From the left, blocks pay at any width of `b`. From the right, single steps run along
+/// the rows of `b`, and blocks pay only if there are many long ones.
+priv fn triangle_block(side: Side, order: u64, rows: u64, crossover: u64) -> u64 {
+    if side == .Right && (order <= crossover || rows < TRIANGLE_BLOCK) { std.num.max(order, 1) } else { TRIANGLE_BLOCK }
+}
+
+/// `size` rows or columns at `at`, and the `count` at `rest` that they are combined with.
+@derive(Copy)
+priv struct Step { at: u64, size: u64, rest: u64, count: u64 }
+
+/// Cuts `order` into blocks of `nb`, taken from the first or from the last, each with what lies after it or before it.
+priv fn steps(order: u64, nb: u64, forward: bool, after: bool) -> Vec<Step> {
+    let blocks = (order + nb - 1) / nb
+    let out = Vec.with_capacity<Step>(blocks)
+    for step in 0..blocks {
+        let at = (if forward { step } else { blocks - 1 - step }) * nb
+        let size = std.num.min(nb, order - at)
+        let next = at + size
+        out.push(if after { Step { at, size, rest: next, count: order - next } } else { Step { at, size, rest: 0, count: at } })
+    }
+    out
+}
+
+/// The part of `t` from row `r` and column `c` on.
+priv fn part(t: View, r: u64, c: u64) -> View { View { data: t.data[r * t.row + c * t.col..t.data.len()], row: t.row, col: t.col } }
+
+/// Multiplies the rows (`Left`) or columns (`Right`) of `b` in one step by their part of `op(a)`, and adds `alpha` times that to the rest.
+priv fn carry_over(
+    side: Side, trans: blas.Transpose, m: u64, n: u64, alpha: f64, t: View, lda: u64, s: Step, mut panel: [f64],
+    mut b: [f64], ldb: u64,
+) {
+    if s.count == 0 { return }
+    let len = b.len()
+    if side == .Left {
+        dlacpy(s.size, n, b[s.at * ldb..len], ldb, mut panel, n)
+        dgemm(trans, .NoTrans, s.count, n, s.size, alpha, part(t, s.rest, s.at).data, lda, panel, n, 1.0, mut b[s.rest * ldb..len], ldb)
+    } else {
+        dlacpy(m, s.size, b[s.at..len], ldb, mut panel, s.size)
+        dgemm(.NoTrans, trans, m, s.count, s.size, alpha, panel, s.size, part(t, s.at, s.rest).data, lda, 1.0, mut b[s.rest..len], ldb)
+    }
+}
+
 /// `b := alpha * op(a) * b` (`Left`) or `b := alpha * b * op(a)` (`Right`) for a triangular `a`.
 /// The other triangle of `a` is not read, nor its diagonal for `Unit`.
 pub fn dtrmm(
@@ -10,19 +59,40 @@ pub fn dtrmm(
     alpha: f64, a: [f64], lda: u64, mut b: [f64], ldb: u64,
 ) requires fits_matrix(m, n, ldb, b.len())
     && fits_matrix(if side == .Left { m } else { n }, if side == .Left { m } else { n }, lda, a.len()) {
+    multiply_by(side, uplo, trans, diag, m, n, alpha, a, lda, mut b, ldb, triangle_block(side, n, m, MULTIPLY_RIGHT_CROSSOVER))
+}
+
+/// `dtrmm` with blocks of `nb`.
+priv fn multiply_by(
+    side: Side, uplo: Uplo, trans: blas.Transpose, diag: Diag, m: u64, n: u64,
+    alpha: f64, a: [f64], lda: u64, mut b: [f64], ldb: u64, nb: u64,
+) requires nb > 0 {
     if m == 0 || n == 0 { return }
     scale_rows(m, n, alpha, mut b, ldb)
     if alpha == 0.0 { return }
     let t = view(trans, a, lda)
     let upper = (uplo == .Upper) == (trans is .NoTrans)
-    if side == .Right {
-        for i in 0..m { multiply_row(t, upper, diag, mut b[i * ldb..i * ldb + n]) }
-        return
+    let (order, across) = if side == .Left { (m, n) } else { (n, m) }
+    let panel = Vec.filled(if order > nb { nb * across } else { 0 }, 0.0f64)
+    let forward = upper == (side == .Left)
+    let len = b.len()
+    // Each block is carried over before its own triangle changes it, to rows or columns that are finished but for this.
+    for s in steps(order, nb, forward, !forward) {
+        carry_over(side, trans, m, n, 1.0, t, lda, s, mut panel, mut b, ldb)
+        let own = part(t, s.at, s.at)
+        if side == .Left {
+            multiply_left(own, upper, diag, s.size, n, mut b[s.at * ldb..len], ldb)
+        } else {
+            for i in 0..m { multiply_row(own, upper, diag, mut b[i * ldb + s.at..i * ldb + s.at + s.size]) }
+        }
     }
+}
+
+priv fn multiply_left(t: View, upper: bool, diag: Diag, m: u64, n: u64, mut b: [f64], ldb: u64) {
     for step in 0..m {
         let i = if upper { step } else { m - 1 - step }
         let (lo, hi) = if upper { (i + 1, m) } else { (0u64, i) }
-        if diag == .NonUnit { dscal(n, t.data[i * (lda + 1)], mut b[i * ldb..i * ldb + n], 1) }
+        if diag == .NonUnit { dscal(n, t.data[i * (t.row + t.col)], mut b[i * ldb..i * ldb + n], 1) }
         for k in lo..hi { daxpy_in(n, t.data[i * t.row + k * t.col], mut b, k * ldb, 1, i * ldb, 1) }
     }
 }

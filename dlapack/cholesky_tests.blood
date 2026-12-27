@@ -38,7 +38,7 @@ test "Cholesky factor, solve, inverse and condition match gonum" {
 
 test "blocked Cholesky agrees with unblocked, reproduces A, and solves and inverts" {
     provide { blas.Ref } {
-        for n in [63u64, 64, 65, 130, 200] {
+        for n in [64u64, 65, 130, 192, 193, 230] {
             let lda = n + 1
             let g = random(n * n, n)
             let a = Vec.filled(n * lda, 0.0f64)
@@ -75,13 +75,13 @@ test "blocked Cholesky agrees with unblocked, reproduces A, and solves and inver
 
 test "a matrix that is not positive definite is refused in any block, as is NaN" {
     for uplo in [dblas.Uplo.Upper, dblas.Uplo.Lower] {
-        for at in [0u64, 40, 99] {
-            let a = identity(100)
-            a[at * 101] = -1.0
-            assert !dpotrf(uplo, 100, mut a, 100)
-            a = identity(100)
-            a[at * 101] = std.f64.NAN
-            assert !dpotrf(uplo, 100, mut a, 100)
+        for at in [0u64, 40, 199] {
+            let a = identity(200)
+            a[at * 201] = -1.0
+            assert !dpotrf(uplo, 200, mut a, 200)
+            a = identity(200)
+            a[at * 201] = std.f64.NAN
+            assert !dpotrf(uplo, 200, mut a, 200)
         }
     }
 }

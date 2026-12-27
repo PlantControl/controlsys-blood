@@ -1,4 +1,4 @@
-/// Proofs by exhaustion that LU and QR by blocks are right. The block size and the crossover to single columns are parameters, so
+/// Proofs by exhaustion that LU, QR and Cholesky by blocks are right. The block size and the crossover to single columns are parameters, so
 /// blocks of one to four columns take every path of the blocked code on matrices small enough to try them all. The public
 /// routines, with their own sizes, are then run at shapes around those sizes.
 namespace dlapack
@@ -174,6 +174,93 @@ impl proving.Law for BlockedQr {
     }
 }
 
+/// `A = U^T * U` or `A = L * L^T` with a positive diagonal, or a refusal, with nothing written outside the triangle. `positive` says
+/// whether `a` is positive definite, or nothing if rounding decides.
+priv fn cholesky_by_blocks_holds(uplo: dblas.Uplo, n: u64, a: [f64], positive: Option<bool>, split: Option<Split>, tolerance: f64) -> bool {
+    let start = a.to_vec()
+    for i in 0..n { for j in 0..n { if (uplo == .Upper) == (j < i) && i != j { start[i * n + j] = GAP } } }
+    let f = gapped(n, n, start)
+    let ok = match split {
+        .Some(by) => factor_cholesky(uplo, n, mut f, n + 1, by.nb, by.crossover),
+        .None => dpotrf(uplo, n, mut f, n + 1),
+    }
+    let .Some(got) = ungapped(n, n, f) else { return false }
+    let upper = Vec.filled(n * n, 0.0f64)
+    for i in 0..n {
+        for j in i..n {
+            let (own, other) = if uplo == .Upper { (i * n + j, j * n + i) } else { (j * n + i, i * n + j) }
+            if i != j && got[other] != GAP { return false }
+            upper[i * n + j] = got[own]
+        }
+    }
+    if positive is .Some(want) { if ok != want { return false } }
+    if !ok { return true }
+    for i in 0..n { if !(upper[i * n + i] > 0.0) { return false } }
+    apart(product(n, n, n, flipped(n, n, upper), upper), a) <= tolerance
+}
+
+/// Symmetric matrices with `lift` added to the diagonal, at every split.
+@derive(Copy)
+priv struct BlockedCholesky { of: Grid, lift: f64 }
+
+priv fn BlockedCholesky.matrix(l: BlockedCholesky, at: u64) -> Vec<f64> {
+    let a = l.of.matrix(at)
+    for i in 0..l.of.n { a[i * (l.of.n + 1)] += l.lift }
+    a
+}
+
+impl proving.Law for BlockedCholesky {
+    fn cases(l: Self) -> u64 { l.of.count() }
+    fn describe(l: Self, at: u64) -> str { "${l.matrix(at)}" }
+    fn holds(l: Self, at: u64) -> bool {
+        let (n, a) = (l.of.n, l.matrix(at))
+        let positive: Option<bool> = .Some(true)
+        for k in 1..=n {
+            let minor: Vec<f64> = []
+            for i in 0..k { for j in 0..k { minor.push(a[i * n + j]) } }
+            let d = determinant(k, minor)
+            if d <= 0.0 {
+                positive = if d < 0.0 { .Some(false) } else { .None }
+                break
+            }
+        }
+        for by in splits(l.of) {
+            for uplo in [dblas.Uplo.Upper, dblas.Uplo.Lower] { if !cholesky_by_blocks_holds(uplo, n, a, positive, .Some(by), SMALL) { return false } }
+        }
+        true
+    }
+}
+
+/// `dpotrf` at orders around its crossovers and second blocks, for a positive definite matrix and for one with a negative number in
+/// turn at the start of the diagonal, on both sides of the first edge between blocks and at the end.
+@derive(Copy)
+priv struct CholeskyOrders { uplo: dblas.Uplo, crossover: u64 }
+
+priv fn CholeskyOrders.case(l: CholeskyOrders, at: u64) -> (u64, Option<u64>) {
+    let d = proving.Digits.of(at)
+    let n = [l.crossover - 1, l.crossover, l.crossover + 1, l.crossover + CHOLESKY_BLOCK, l.crossover + CHOLESKY_BLOCK + 1][d.next(5)]
+    let place = d.next(5)
+    (n, if place == 4 { .None } else { .Some([0u64, CHOLESKY_BLOCK - 1, CHOLESKY_BLOCK, n - 1][place]) })
+}
+
+impl proving.Law for CholeskyOrders {
+    fn cases(_l: Self) -> u64 { 5 * 5 }
+    fn describe(l: Self, at: u64) -> str {
+        let (n, bad) = l.case(at)
+        "order ${n}, negative at ${bad}"
+    }
+    fn holds(l: Self, at: u64) -> bool {
+        let (n, bad) = l.case(at)
+        let a = random(n * n, n)
+        for i in 0..n {
+            for j in 0..i { a[j * n + i] = a[i * n + j] }
+            a[i * n + i] += n.to_f64()
+        }
+        if bad is .Some(i) { a[i * n + i] = -1.0 }
+        cholesky_by_blocks_holds(l.uplo, n, a, .Some(bad == .None), .None, 1e-14 * n.to_f64())
+    }
+}
+
 /// Shapes on both sides of two sizes at which a public routine takes another block, each with no zero column and with one in turn
 /// at the start, on both sides of the first edge between blocks and at the end.
 @derive(Copy)
@@ -247,4 +334,19 @@ test "proof: dgeqrf is right at shapes around its crossover and its second block
 
 test "proof: dorgqr and dormqr are right at shapes around one and two blocks, singular or not" {
     proving.every_case("reflector shapes", Shapes { first: QR_BLOCK, second: 2 * QR_BLOCK, block: QR_BLOCK, lu: false }).assert_proved()
+}
+
+test "proof: Cholesky by blocks of 1 to 3 is right for every symmetric matrix of -1, 0 and 1 up to 4 x 4, lifted or not" {
+    for n in 2..=4u64 {
+        for lift in [0.0f64, 2.0] { proving.every_case("blocked Cholesky", BlockedCholesky { of: Grid { m: n, n, low: -1, symmetric: true }, lift }).assert_proved() }
+    }
+}
+
+test "proof: Cholesky by blocks of 1 to 4 is right for every symmetric 5 x 5 matrix of 0 and 1, lifted by 1 and 2" {
+    for lift in [1.0f64, 2.0] { proving.every_case("blocked Cholesky", BlockedCholesky { of: Grid { m: 5, n: 5, low: 0, symmetric: true }, lift }).assert_proved() }
+}
+
+test "proof: dpotrf is right at orders around its crossovers and second blocks, positive definite or not" {
+    proving.every_case("upper Cholesky orders", CholeskyOrders { uplo: .Upper, crossover: UPPER_CROSSOVER }).assert_proved()
+    proving.every_case("lower Cholesky orders", CholeskyOrders { uplo: .Lower, crossover: LOWER_CROSSOVER }).assert_proved()
 }

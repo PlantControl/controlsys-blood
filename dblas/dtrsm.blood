@@ -23,15 +23,31 @@ pub fn dtrsm(
     alpha: f64, a: [f64], lda: u64, mut b: [f64], ldb: u64,
 ) requires fits_matrix(m, n, ldb, b.len())
     && fits_matrix(if side == .Left { m } else { n }, if side == .Left { m } else { n }, lda, a.len()) {
+    solve_by(side, uplo, trans, diag, m, n, alpha, a, lda, mut b, ldb, triangle_block(side, n, m, SOLVE_RIGHT_CROSSOVER))
+}
+
+/// `dtrsm` with blocks of `nb`.
+priv fn solve_by(
+    side: Side, uplo: Uplo, trans: blas.Transpose, diag: Diag, m: u64, n: u64,
+    alpha: f64, a: [f64], lda: u64, mut b: [f64], ldb: u64, nb: u64,
+) requires nb > 0 {
     if m == 0 || n == 0 { return }
     scale_rows(m, n, alpha, mut b, ldb)
     if alpha == 0.0 { return }
     let t = view(trans, a, lda)
     let lower = (uplo == .Lower) == (trans is .NoTrans)
-    if side == .Left {
-        solve_left(t, lower, diag, m, n, mut b, ldb)
-    } else {
-        for i in 0..m { solve_row(t, lower, diag, mut b[i * ldb..i * ldb + n]) }
+    let (order, across) = if side == .Left { (m, n) } else { (n, m) }
+    let panel = Vec.filled(if order > nb { nb * across } else { 0 }, 0.0f64)
+    let forward = lower == (side == .Left)
+    let len = b.len()
+    for s in steps(order, nb, forward, forward) {
+        let own = part(t, s.at, s.at)
+        if side == .Left {
+            solve_left(own, lower, diag, s.size, n, mut b[s.at * ldb..len], ldb)
+        } else {
+            for i in 0..m { solve_row(own, lower, diag, mut b[i * ldb + s.at..i * ldb + s.at + s.size]) }
+        }
+        carry_over(side, trans, m, n, -1.0, t, lda, s, mut panel, mut b, ldb)
     }
 }
 
