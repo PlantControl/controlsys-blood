@@ -47,7 +47,7 @@ test "dlantr skips the hidden triangle" {
 
 test "blocked QR agrees with unblocked, Q is orthogonal, and QR reproduces A" {
     provide { blas.Ref } {
-        for (m, n) in [(5u64, 5u64), (32, 32), (33, 33), (90, 70), (70, 90), (100, 20)] {
+        for (m, n) in [(5u64, 5u64), (33, 33), (64, 64), (65, 65), (90, 70), (70, 90), (100, 20)] {
             let k = smaller(m, n)
             let lda = n + 2
             let a = random(m * lda, m + n)

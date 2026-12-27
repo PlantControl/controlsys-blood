@@ -17,8 +17,8 @@ answer is. Results that need rounding are compared within a tolerance written in
 | `dblas` | shapes, strides, offsets and options up to the sizes in each test name | products, triangular solves and updates match their definitions, read and write only their own elements |
 | `dblas` | edges of the `f64` range | complex division and norms do not overflow or lose accuracy |
 | `dlapack` | every matrix of -1, 0, 1 up to 3 x 3, of 0, 1 at 4 x 3, 3 x 4 or 4 x 4, and 2 x 2 of size up to 4 | LU, QR, SVD, eigenvalues, ordered Schur forms |
-| `dlapack` | LU and QR in blocks of every size that leaves more than one: every matrix of -1, 0, 1 up to 3 x 3, of 0, 1 up to 3 x 5, 5 x 3 or 4 x 4, and symmetric 5 x 5 of 0, 1 | factors, pivots, the report of a zero pivot, forming and applying `Q` from either side; nothing outside the matrix is written |
-| `dlapack` | `dgetrf`, `dgeqrf`, `dorgqr` and `dormqr` with their own blocks of 64 and 32: 36 shapes on both sides of one and two blocks, one matrix each, with no zero column and with one in up to five places | the same |
+| `dlapack` | LU and QR in blocks, at every block size and crossover to single columns that leaves a block: every matrix of -1, 0, 1 up to 3 x 3, of 0, 1 up to 3 x 5, 5 x 3 or 4 x 4, and symmetric 5 x 5 of 0, 1 | factors, pivots, the report of a zero pivot, forming and applying `Q` from either side; nothing outside the matrix is written |
+| `dlapack` | `dgetrf`, `dgeqrf`, `dorgqr` and `dormqr` with their own blocks of 16 and crossovers of 32 for LU and 64 for QR: 36 shapes each around the first two sizes that add a block, one matrix each, with no zero column and with one in up to five places | the same |
 | `dlapack` | every symmetric matrix of -1, 0, 1 up to 4 x 4, and 3 x 3 of size up to 2 | symmetric eigenvalues, Cholesky succeeds exactly for the positive definite |
 | `dlapack` | every matrix of -1, 0, 1 up to 3 x 3 beside seven partners | generalized Schur forms and vectors |
 | `dlapack` | pairs of small Schur forms | Sylvester equations are solved, or refused if singular |
@@ -30,7 +30,7 @@ answer is. Results that need rounding are compared within a tolerance written in
 ## Tested, not proved
 
 - Blocked Cholesky, inverse, Hessenberg, tridiagonal and bidiagonal reduction, multishift QR, threaded products, and all larger
-  sizes. Blocked LU and QR are proved with small blocks; with their own block sizes, only at the shapes in the table.
+  sizes. Blocked LU and QR are proved with small blocks; with their own sizes, only at the shapes in the table.
 - In `dlapack`: generalized Sylvester equations, complex LU, LU with complete pivoting, trapezoidal factors, reordering condition
   estimates and matrix norms on their own.
 - Everything in `controlsys` that the table leaves out: time responses other than impulses, margins, H2 and H-infinity synthesis, PID tuning,
@@ -53,10 +53,11 @@ ordinary tests caught 3 more, all in blocked LU and QR, which the proofs did not
 wrong: the size at which `dgemm_par` starts to share work, a needless scaling of a 1 x 1 block, and a value that is not used
 for complex pairs. This is a sample, not a measure of every possible fault.
 
-Blocked LU and QR were proved after that. On the same day, 178 faults were planted in the blocked code, one at a time: every place
+Blocked LU and QR were proved after that. On the same day, 184 faults were planted in the blocked code, one at a time: every place
 where one of 26 kinds of change applied, such as `+` for `-`, `<` for `<=`, or the other side, triangle or transpose. The new
-proofs caught 170. The older LU proofs catch 2 more, in the backward swaps that only solves use. The other 6 do not change results:
-two send a matrix of exactly one block down the blocked path, two run an update of no columns, and two add to a buffer that is still zero.
+proofs caught 177. The older LU proofs catch 2 more, in the backward swaps that only solves use. The other 5 do not change results:
+two send a matrix of exactly the crossover size past the shortcut for small ones, one runs an update of no columns, and two add to a
+buffer that is still zero.
 
 ## Known limits
 

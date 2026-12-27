@@ -1,6 +1,6 @@
-/// Proofs by exhaustion that LU and QR by blocks are right. The block size is a parameter, so blocks of one to four columns
-/// take every path of the blocked code on matrices small enough to try them all. The public routines, with their own block
-/// sizes, are then run at every shape around those sizes.
+/// Proofs by exhaustion that LU and QR by blocks are right. The block size and the crossover to single columns are parameters, so
+/// blocks of one to four columns take every path of the blocked code on matrices small enough to try them all. The public
+/// routines, with their own sizes, are then run at shapes around those sizes.
 namespace dlapack
 
 /// What fills the gap at the end of each row, which nothing may touch.
@@ -52,13 +52,17 @@ priv fn tall_grids() -> Vec<Grid> { [Grid { m: g.n, n: g.m, low: 0, symmetric: f
 /// Every 4 x 4 matrix of 0 and 1, and every symmetric 5 x 5, which is three blocks of two with the last one short.
 priv fn square_grids() -> Vec<Grid> { [Grid { m: 4, n: 4, low: 0, symmetric: false }, Grid { m: 5, n: 5, low: 0, symmetric: true }] }
 
-/// `P * A = L * U`, with no element of `L` above 1, and success reported exactly when no pivot is zero. `nb` of `None` asks the
-/// public routine.
-priv fn lu_holds(m: u64, n: u64, a: [f64], nb: Option<u64>, tolerance: f64) -> bool {
+/// Columns in a block, and the most that are left for single columns.
+@derive(Copy)
+priv struct Split { nb: u64, crossover: u64 }
+
+/// `P * A = L * U`, with no element of `L` above 1, and success reported exactly when no pivot is zero. A `split` of `None` asks
+/// the public routine.
+priv fn lu_holds(m: u64, n: u64, a: [f64], split: Option<Split>, tolerance: f64) -> bool {
     let (k, f) = (smaller(m, n), gapped(m, n, a))
     let pivots = Vec.filled(k, 0u64)
-    let whole = match nb {
-        .Some(size) => factor_lu(m, n, mut f, n + 1, mut pivots, size),
+    let whole = match split {
+        .Some(by) => factor_lu(m, n, mut f, n + 1, mut pivots, by.nb, by.crossover),
         .None => dgetrf(m, n, mut f, n + 1, mut pivots),
     }
     let .Some(lu) = ungapped(m, n, f) else { return false }
@@ -79,12 +83,12 @@ priv fn lu_holds(m: u64, n: u64, a: [f64], nb: Option<u64>, tolerance: f64) -> b
 }
 
 @derive(Copy)
-priv struct BlockedLu { of: Grid, nb: u64 }
+priv struct BlockedLu { of: Grid, by: Split }
 
 impl proving.Law for BlockedLu {
     fn cases(l: Self) -> u64 { l.of.count() }
-    fn describe(l: Self, at: u64) -> str { "blocks of ${l.nb}, ${l.of.m}x${l.of.n} ${l.of.matrix(at)}" }
-    fn holds(l: Self, at: u64) -> bool { lu_holds(l.of.m, l.of.n, l.of.matrix(at), .Some(l.nb), SMALL) }
+    fn describe(l: Self, at: u64) -> str { "blocks of ${l.by.nb} down to ${l.by.crossover}, ${l.of.m}x${l.of.n} ${l.of.matrix(at)}" }
+    fn holds(l: Self, at: u64) -> bool { lu_holds(l.of.m, l.of.n, l.of.matrix(at), .Some(l.by), SMALL) }
 }
 
 /// The product of the first `count` reflectors under the diagonal of `f`, one after another by definition.
@@ -104,17 +108,18 @@ priv fn reflected(m: u64, n: u64, count: u64, f: [f64], tau: [f64]) -> Vec<f64> 
 
 /// `A = Q * R` with an orthogonal `Q`; and for the first reflectors, in the numbers given by `counts`, the columns of their product
 /// and its action from both sides.
-priv fn qr_by_blocks_holds(m: u64, n: u64, a: [f64], nb: Option<u64>, counts: [u64], tolerance: f64) -> bool {
+priv fn qr_by_blocks_holds(m: u64, n: u64, a: [f64], split: Option<Split>, counts: [u64], tolerance: f64) -> bool {
     let (k, f) = (smaller(m, n), gapped(m, n, a))
     let tau = Vec.filled(k, 0.0f64)
-    match nb {
-        .Some(size) => factor_qr(m, n, mut f, n + 1, mut tau, size),
+    match split {
+        .Some(by) => factor_qr(m, n, mut f, n + 1, mut tau, by.nb, by.crossover),
         .None => dgeqrf(m, n, mut f, n + 1, mut tau),
     }
     let .Some(qr) = ungapped(m, n, f) else { return false }
     let (q, r) = (reflected(m, n, k, qr, tau), Vec.filled(m * n, 0.0f64))
     for i in 0..m { for j in i..n { r[i * n + j] = qr[i * n + j] } }
     if apart(product(m, m, m, flipped(m, m, q), q), identity(m)) > tolerance || apart(product(m, m, n, q, r), a) > tolerance { return false }
+    let nb: Option<u64> = if split is .Some(by) { .Some(by.nb) } else { .None }
     for count in counts { if !reflectors_hold(m, n, count, f, qr, tau[0..count], nb, tolerance) { return false } }
     true
 }
@@ -155,23 +160,26 @@ priv fn reflectors_hold(m: u64, n: u64, count: u64, f: [f64], qr: [f64], tau: [f
 }
 
 @derive(Copy)
-priv struct BlockedQr { of: Grid, nb: u64, every_count: bool }
+priv struct BlockedQr { of: Grid, by: Split, every_count: bool }
 
 impl proving.Law for BlockedQr {
     fn cases(l: Self) -> u64 { l.of.count() }
-    fn describe(l: Self, at: u64) -> str { "blocks of ${l.nb}, ${l.of.m}x${l.of.n} ${l.of.matrix(at)}" }
+    fn describe(l: Self, at: u64) -> str { "blocks of ${l.by.nb} down to ${l.by.crossover}, ${l.of.m}x${l.of.n} ${l.of.matrix(at)}" }
     fn holds(l: Self, at: u64) -> bool {
         let (m, n) = (l.of.m, l.of.n)
-        qr_by_blocks_holds(m, n, l.of.matrix(at), .Some(l.nb), [c for c in (if l.every_count { 0 } else { smaller(m, n) })..=smaller(m, n)], SMALL)
+        let k = smaller(m, n)
+        // `Q` is formed and applied without a crossover, so one per block size is enough.
+        let from = if l.by.crossover > l.by.nb { k + 1 } else if l.every_count { 0 } else { k }
+        qr_by_blocks_holds(m, n, l.of.matrix(at), .Some(l.by), [c for c in from..k + 1], SMALL)
     }
 }
 
-/// Shapes on both sides of one and two of a routine's own blocks, each with no zero column and with one in turn at the start,
-/// on both sides of the first edge between blocks and at the end.
+/// Shapes on both sides of two sizes at which a public routine takes another block, each with no zero column and with one in turn
+/// at the start, on both sides of the first edge between blocks and at the end.
 @derive(Copy)
-priv struct Shapes { block: u64, lu: bool }
+priv struct Shapes { first: u64, second: u64, block: u64, lu: bool }
 
-priv fn Shapes.sizes(l: Shapes) -> Vec<u64> { [l.block - 1, l.block, l.block + 1, l.block + 2, 2 * l.block, 2 * l.block + 1] }
+priv fn Shapes.sizes(l: Shapes) -> Vec<u64> { [l.first - 1, l.first, l.first + 1, l.first + 2, l.second, l.second + 1] }
 
 priv fn Shapes.case(l: Shapes, at: u64) -> (u64, u64, Option<u64>) {
     let (d, sizes) = (proving.Digits.of(at), l.sizes())
@@ -196,13 +204,19 @@ impl proving.Law for Shapes {
     }
 }
 
-/// The largest block that leaves more than one.
-priv fn widest(g: Grid) -> u64 { smaller(g.m, g.n) - 1 }
+/// Every split that leaves at least one block before the single columns.
+priv fn splits(g: Grid) -> Vec<Split> {
+    let (out, k): (Vec<Split>, u64) = ([], smaller(g.m, g.n))
+    for nb in 1..k { for crossover in nb..k { out.push(Split { nb, crossover }) } }
+    out
+}
 
-priv fn prove_lu(grids: [Grid]) needs { std.test.Asserts } { for g in grids { for nb in 1..=widest(g) { proving.every_case("blocked LU", BlockedLu { of: g, nb }).assert_proved() } } }
+priv fn prove_lu(grids: [Grid]) needs { std.test.Asserts } {
+    for g in grids { for by in splits(g) { proving.every_case("blocked LU", BlockedLu { of: g, by }).assert_proved() } }
+}
 
 priv fn prove_qr(grids: [Grid], every_count: bool) needs { std.test.Asserts } {
-    for g in grids { for nb in 1..=widest(g) { proving.every_case("blocked QR", BlockedQr { of: g, nb, every_count }).assert_proved() } }
+    for g in grids { for by in splits(g) { proving.every_case("blocked QR", BlockedQr { of: g, by, every_count }).assert_proved() } }
 }
 
 test "proof: LU by blocks of 1 and 2 is right for every matrix of -1, 0 and 1 up to 3 x 3 and of 0 and 1 up to 3 x 5 and 5 x 3" {
@@ -223,10 +237,14 @@ test "proof: QR by blocks of 1, 2 and 3 is right for every 4 x 4 matrix of 0 and
 
 test "proof: QR by blocks of 1 to 4 is right for every symmetric 5 x 5 matrix of 0 and 1" { prove_qr([square_grids()[1]], false) }
 
-test "proof: dgetrf is right at every shape around one and two blocks, singular or not" {
-    proving.every_case("LU shapes", Shapes { block: LU_BLOCK, lu: true }).assert_proved()
+test "proof: dgetrf is right at shapes around its crossover and its second block, singular or not" {
+    proving.every_case("LU shapes", Shapes { first: LU_CROSSOVER, second: LU_CROSSOVER + LU_BLOCK, block: LU_BLOCK, lu: true }).assert_proved()
 }
 
-test "proof: dgeqrf, dorgqr and dormqr are right at every shape around one and two blocks, singular or not" {
-    proving.every_case("QR shapes", Shapes { block: QR_BLOCK, lu: false }).assert_proved()
+test "proof: dgeqrf is right at shapes around its crossover and its second block, singular or not" {
+    proving.every_case("QR shapes", Shapes { first: QR_CROSSOVER, second: QR_CROSSOVER + QR_BLOCK, block: QR_BLOCK, lu: false }).assert_proved()
+}
+
+test "proof: dorgqr and dormqr are right at shapes around one and two blocks, singular or not" {
+    proving.every_case("reflector shapes", Shapes { first: QR_BLOCK, second: 2 * QR_BLOCK, block: QR_BLOCK, lu: false }).assert_proved()
 }

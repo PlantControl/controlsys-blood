@@ -54,9 +54,9 @@ priv fn lu_residual(m: u64, n: u64, move a: Vec<f64>, lu: [f64], lda: u64, ipiv:
     worst
 }
 
-test "blocked and unblocked factors agree and reproduce A on both sides of the block size" {
+test "blocked and unblocked factors agree and reproduce A on both sides of the crossover" {
     provide { blas.Ref } {
-        for (m, n) in [(63u64, 63u64), (64, 64), (65, 65), (130, 130), (150, 70), (70, 150)] {
+        for (m, n) in [(32u64, 32u64), (33, 33), (64, 64), (65, 65), (130, 130), (150, 70), (70, 150)] {
             let lda = n + 3
             let a = random(m * lda, m + n)
             let blocked = a.clone()

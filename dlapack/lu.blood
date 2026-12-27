@@ -1,7 +1,10 @@
 /// LU factorization with partial pivoting, and solves with the factors.
 namespace dlapack
 
-priv const LU_BLOCK: u64 = 64
+priv const LU_BLOCK: u64 = 16
+
+/// The most columns that are eliminated one at a time. Blocks are slower on fewer.
+priv const LU_CROSSOVER: u64 = 32
 
 /// Smallest magnitude whose reciprocal does not overflow.
 pub const SAFE_MIN: f64 = 2.2250738585072014e-308
@@ -51,37 +54,35 @@ pub fn dgetf2(m: u64, n: u64, mut a: [f64], lda: u64, mut ipiv: [u64]) -> bool
 /// `ipiv[i]`. Returns false if `U` has an exactly zero diagonal element.
 pub fn dgetrf(m: u64, n: u64, mut a: [f64], lda: u64, mut ipiv: [u64]) -> bool
     requires dblas.fits_matrix(m, n, lda, a.len()) && ipiv.len() == smaller(m, n) {
-    factor_lu(m, n, mut a, lda, mut ipiv, LU_BLOCK)
+    factor_lu(m, n, mut a, lda, mut ipiv, LU_BLOCK, LU_CROSSOVER)
 }
 
-/// `dgetrf` with blocks of `nb` columns.
-priv fn factor_lu(m: u64, n: u64, mut a: [f64], lda: u64, mut ipiv: [u64], nb: u64) -> bool requires nb > 0 {
+/// `dgetrf` with blocks of `nb` columns, and the last `crossover` or fewer columns one at a time.
+priv fn factor_lu(m: u64, n: u64, mut a: [f64], lda: u64, mut ipiv: [u64], nb: u64, crossover: u64) -> bool requires 0 < nb && nb <= crossover {
     let mn = ipiv.len()
-    if mn <= nb { return dgetf2(m, n, mut a, lda, mut ipiv) }
+    if mn <= crossover { return dgetf2(m, n, mut a, lda, mut ipiv) }
     let ok: bool = true
     let len = a.len()
     let left = Vec.filled(m * nb, 0.0f64)
     let top = Vec.filled(nb * n, 0.0f64)
     let j: u64 = 0
-    while j < mn {
-        let jb = std.num.min(nb, mn - j)
-        let next = j + jb
-        if !dgetf2(m - j, jb, mut a[j * lda + j..len], lda, mut ipiv[j..next]) { ok = false }
+    while mn - j > crossover {
+        let next = j + nb
+        let rest = n - next
+        if !dgetf2(m - j, nb, mut a[j * lda + j..len], lda, mut ipiv[j..next]) { ok = false }
         for i in j..next { ipiv[i] += j }
         dlaswp(j, mut a, lda, j, next, ipiv, .Forward)
-        if next < n {
-            let rest = n - next
-            swap_right(n, mut a, lda, j, next, ipiv)
-            dblas.dlacpy(jb, jb, a[j * lda + j..len], lda, mut left, jb)
-            dblas.dtrsm(.Left, .Lower, .NoTrans, .Unit, jb, rest, 1.0, left, jb, mut a[j * lda + next..len], lda)
-            if next < m {
-                dblas.dlacpy(m - next, jb, a[next * lda + j..len], lda, mut left, jb)
-                dblas.dlacpy(jb, rest, a[j * lda + next..len], lda, mut top, rest)
-                dblas.dgemm(.NoTrans, .NoTrans, m - next, rest, jb, -1.0, left, jb, top, rest, 1.0, mut a[next * lda + next..len], lda)
-            }
-        }
+        swap_right(n, mut a, lda, j, next, ipiv)
+        dblas.dlacpy(nb, nb, a[j * lda + j..len], lda, mut left, nb)
+        dblas.dtrsm(.Left, .Lower, .NoTrans, .Unit, nb, rest, 1.0, left, nb, mut a[j * lda + next..len], lda)
+        dblas.dlacpy(m - next, nb, a[next * lda + j..len], lda, mut left, nb)
+        dblas.dlacpy(nb, rest, a[j * lda + next..len], lda, mut top, rest)
+        dblas.dgemm(.NoTrans, .NoTrans, m - next, rest, nb, -1.0, left, nb, top, rest, 1.0, mut a[next * lda + next..len], lda)
         j = next
     }
+    if !dgetf2(m - j, n - j, mut a[j * lda + j..len], lda, mut ipiv[j..mn]) { ok = false }
+    for i in j..mn { ipiv[i] += j }
+    dlaswp(j, mut a, lda, j, mn, ipiv, .Forward)
     ok
 }
 

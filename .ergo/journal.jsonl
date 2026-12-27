@@ -324,3 +324,10 @@
 {"version":1,"task_id":"V5TVKN","kind":"done","at":"2026-12-27T00:08:32.153975Z","agent":"claude@main","text":"9 proofs: every block size on small matrices, 36 shapes at the real sizes; no faults found"}
 {"version":1,"task_id":"FC5HYZ","kind":"claim","at":"2026-12-27T00:08:32.180562Z","agent":"claude@main"}
 {"version":1,"task_id":"FC5HYZ","kind":"done","at":"2026-12-27T00:12:52.857298Z","agent":"claude@main","text":"178 faults: 170 caught by new proofs, 2 by older LU proofs, 6 harmless; 436 tests pass"}
+{"version":1,"task_id":"UNL2UK","kind":"created","at":"2026-12-27T00:51:33.578562Z"}
+{"version":1,"task_id":"OD4V7K","kind":"created","at":"2026-12-27T00:51:33.578581Z"}
+{"version":1,"task_id":"5PWJZQ","kind":"created","at":"2026-12-27T00:51:33.578587Z"}
+{"version":1,"task_id":"OD4V7K","kind":"claim","at":"2026-12-27T00:51:33.627842Z","agent":"claude@main"}
+{"version":1,"task_id":"5PWJZQ","kind":"claim","at":"2026-12-27T00:53:27.416017Z","agent":"claude@main"}
+{"version":1,"task_id":"OD4V7K","kind":"done","at":"2026-12-27T00:54:00.092149Z","agent":"claude@main","text":"blocks of 16; crossover 32 for LU, 64 for QR; no timed shape clearly slower"}
+{"version":1,"task_id":"5PWJZQ","kind":"done","at":"2026-12-27T01:00:17.87505Z","agent":"claude@main","text":"184 faults: 177 caught by blocked proofs, 2 by older LU proofs, 5 harmless; 437 tests pass"}
