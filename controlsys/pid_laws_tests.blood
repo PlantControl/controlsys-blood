@@ -1,0 +1,232 @@
+/// Proofs by exhaustion about PID controllers and their tuning, against their formulas and Routh's test.
+namespace controlsys
+
+/// `I` by a rule, as a fraction in `s` or `z`.
+priv fn summing(rule: Rule, dt: f64) -> (Vec<f64>, Vec<f64>) {
+    if dt == 0.0 { return ([1.0], [1.0, 0.0]) }
+    match rule {
+        .Forward => ([dt], [1.0, -1.0]),
+        .Backward => ([dt, 0.0], [1.0, -1.0]),
+        .Trapezoidal => ([0.5 * dt, 0.5 * dt], [1.0, -1.0]),
+    }
+}
+
+/// `p + i I + d / (filter + I)`, with a factor for each part.
+priv fn written_out(k: Pid, p: f64, i: f64, d: f64) -> (Vec<f64>, Vec<f64>) {
+    let ((a, b), (e, f)) = (summing(k.integral_rule, k.dt), summing(k.derivative_rule, k.dt))
+    let num = plus_poly([p * k.p], [0.0])
+    let den: Vec<f64> = [1.0]
+    if i * k.i != 0.0 {
+        num = plus_poly(times_poly(num, b), times_poly(a, [i * k.i]))
+        den = b.clone()
+    }
+    if d * k.d != 0.0 {
+        let below = plus_poly(times_poly(f, [k.filter]), e)
+        num = plus_poly(times_poly(num, below), times_poly(times_poly(f, [d * k.d]), den))
+        den = times_poly(den, below)
+    }
+    (num, den)
+}
+
+priv fn poly_at(p: [f64], z: dblas.Complex) -> dblas.Complex {
+    let out = real(0.0)
+    for v in p { out = out.mul(z).add(real(v)) }
+    out
+}
+priv fn fraction_at(f: (Vec<f64>, Vec<f64>), z: dblas.Complex) -> dblas.Complex { poly_at(f.0, z).div(poly_at(f.1, z)) }
+
+priv const FORMS: u64 = 4320
+
+priv fn pid_of(at: u64) -> Pid {
+    let d = proving.Digits.of(at)
+    let gains = [0.0f64, -1.0, 2.0]
+    let rules = [Rule.Forward, Rule.Backward, Rule.Trapezoidal]
+    let (p, i, e, filter) = (gains[d.next(3)], gains[d.next(3)], gains[d.next(3)], [0.0f64, 0.75][d.next(2)])
+    let (b, c, way) = (d.next(2).to_f64(), 0.5 * d.next(2).to_f64(), d.next(20))
+    // Half of the cases are continuous, which know no rules.
+    if way >= 9 { return Pid { p, i, d: e, filter, b, c } }
+    Pid { p, i, d: e, filter, b, c, dt: 0.5, integral_rule: rules[way / 3], derivative_rule: rules[way % 3] }
+}
+
+priv fn forms_hold(at: u64) -> bool fails { Error } {
+    let k = pid_of(at)
+    let points = [spot(0.5, 1.5), spot(-2.5, 0.25), spot(3.5, 0.0)]
+    let slow = k.filter + if k.dt == 0.0 || k.derivative_rule == Rule.Forward { 0.0 } else if k.derivative_rule == Rule.Backward { k.dt } else { 0.5 * k.dt }
+    let improper = k.d != 0.0 && slow == 0.0
+    let (one, two) = (try k.system(), try k.with_reference())
+    if improper { if !(one is .Err(Error.Improper)) || !(two is .Err(Error.Improper)) { return false } } else {
+        let (s, w) = (one?, two?)
+        for z in points {
+            let (r, error) = (w.response_at(z)?, fraction_at(written_out(k, 1.0, 1.0, 1.0), z))
+            if s.response_at(z)?[0].sub(error).abs() > 1e-13 * std.num.max(1.0, error.abs()) || r[1].add(error).abs() > 1e-13 * std.num.max(1.0, error.abs()) { return false }
+            if r[0].sub(fraction_at(written_out(k, k.b, 1.0, k.c), z)).abs() > 1e-13 * std.num.max(1.0, r[0].abs()) { return false }
+        }
+    }
+    if k.dt == 0.0 || !improper {
+        let g = k.descriptor()?
+        for z in points {
+            let want = fraction_at(written_out(k, 1.0, 1.0, 1.0), z)
+            if g.response_at(z)?[0].sub(want).abs() > 1e-13 * std.num.max(1.0, want.abs()) { return false }
+        }
+    }
+    let form = try k.standard_form()
+    if k.p == 0.0 && (k.i != 0.0 || k.d != 0.0) { return form is .Err(Error.InvalidController) }
+    let f = form?
+    if f.gain != k.p || f.integral_time.is_some() != (k.i != 0.0) || f.divisor.is_some() != (k.filter != 0.0) { return false }
+    if (f.integral_time ?? 1.0) <= 0.0 || (f.divisor ?? 1.0) <= 0.0 || f.derivative_time < 0.0 { return (try f.pid()) is .Err(Error.InvalidController) }
+    let back = f.pid()?
+    close(back.p, k.p, 1e-15) && close(back.i, k.i, 1e-15) && close(back.d, k.d, 1e-15) && close(back.filter, k.filter, 1e-15)
+}
+
+test "proof: PID controllers have the response of their formula for every sign of the gains, filter, weight and pair of rules" {
+    proving.every_case("forms", Cases { count: FORMS, holds: { at => (try forms_hold(at)).unwrap_or(false) }, words: { at => "${pid_of(at)}" } }).assert_proved()
+}
+
+/// The characteristic polynomial of the loop of a controller and a plant with two states.
+priv fn loop_poly(k: Pid, r: Biquad) -> Vec<f64> {
+    let (num, den) = written_out(k, 1.0, 1.0, 1.0)
+    plus_poly(times_poly(num, r.over), times_poly(den, r.under))
+}
+
+priv fn kinds() -> [PidKind; 7] { [.P, .I, .PI, .PD, .PDF, .PID, .PIDF] }
+priv fn tuning_words(at: u64) -> str { "${kinds()[at / PLANTS]} for ${plant_words(at % PLANTS)}" }
+
+/// What `pidtune` promises for a crossover at 1: a gain of 1 there, the margin asked for, and a stable loop.
+priv fn tuned_holds(at: u64) -> bool fails { Error } {
+    let (kind, s) = (kinds()[at / PLANTS], plant_at(at % PLANTS)?)
+    let (r, dt) = (biquad(s), s.dt)
+    let z = boundary(1.0, dt)
+    if quadratic(r.under, z).abs() < 1e-12 { return true }
+    let g = ratio_at(r, z)
+    for margin in [Option<f64>.None, .Some(50.0)] {
+        let got = try s.pidtune(kind, .Some(1.0), margin)
+        if got is .Ok(k) {
+            let l = fraction_at(written_out(k, 1.0, 1.0, 1.0), z).mul(g)
+            if (l.abs() - 1.0).abs() > 1e-9 || !(steadiness(loop_poly(k, r), dt) > 0.0) { return false }
+            if margin is .Some(m) && (std.f64.atan2(-l.im, -l.re) * 180.0 / std.f64.PI - m).abs() > 0.5 { return false }
+            if k.i != 0.0 && !has_i(kind) || k.d != 0.0 && !has_d(kind) || k.p * k.i < 0.0 || k.p * k.d < 0.0 { return false }
+        } else {
+            // An ideal derivative cannot act on what comes straight through a continuous plant.
+            if got is .Err(Error.Improper) { return (kind == PidKind.PD || kind == PidKind.PID) && dt == 0.0 && r.over[0] != 0.0 }
+            if !(got is .Err(Error.Unattainable)) { return false }
+            if missed_one(kind, r, dt, g, margin) { return false }
+        }
+    }
+    true
+}
+
+priv fn has_i(k: PidKind) -> bool { k == PidKind.I || k == PidKind.PI || k == PidKind.PID || k == PidKind.PIDF }
+priv fn has_d(k: PidKind) -> bool { !(k == PidKind.P || k == PidKind.I || k == PidKind.PI) }
+
+priv fn slope_at(c: [f64; 3], x: f64) -> f64 { 2.0 * c[0] * x + c[1] }
+
+/// Whether a kind with one gain, or two and a margin to meet, which leave nothing to choose but a sign, has a controller after all. Three
+/// kinds of loop are refused though they are stable: those that feed slow signals of a stable plant back to themselves, which is meant,
+/// those with a pole at half the sampling frequency, whose margins `all_margins` does not give, and those of a plant with a double zero
+/// at the origin, which rounding splits so that `pidtune` does not see that either sign may do.
+priv fn missed_one(kind: PidKind, r: Biquad, dt: f64, g: dblas.Complex, margin: Option<f64>) -> bool {
+    if g.abs() < 1e-9 || dt > 0.0 && quadratic(r.under, real(-1.0)).re == 0.0 { return false }
+    let origin = real(if dt == 0.0 { 0.0 } else { 1.0 })
+    let (above, below) = (quadratic(r.over, origin).re, quadratic(r.under, origin).re)
+    if below != 0.0 && above == 0.0 && r.over[0] != 0.0 && slope_at(r.over, origin.re) == 0.0 { return false }
+    let settles_open = strays(Plane { t: -r.under[1], d: r.under[2] }, dt) == 0 && above != 0.0 && below != 0.0
+    for sign in [1.0f64, -1.0] {
+        let k = Pid { p: 0.0, i: 0.0, d: 0.0, dt }
+        let size = 1.0 / g.abs()
+        let sum = fraction_at(summing(.Forward, dt), boundary(1.0, dt))
+        if kind == PidKind.P { k.p = sign * size } else if kind == PidKind.I { k.i = sign * size / sum.abs() } else if kind == PidKind.PI && margin is .Some(m) {
+            // p + i I is what takes the plant to the point that the margin gives.
+            let turn = (m - 180.0) * std.f64.PI / 180.0
+            let c = spot(std.f64.cos(turn), std.f64.sin(turn)).div(g)
+            k.i = c.im / sum.im
+            k.p = c.re - k.i * sum.re
+            // Angles within 0.05 of the ends are left out on purpose.
+            let apart = std.f64.atan2(c.im * sign, c.re * sign)
+            if apart > -0.051 || apart < std.f64.atan2(sum.im, sum.re) + 0.051 { continue }
+        } else { return false }
+        if settles_open && sign * above * below < 0.0 { continue }
+        let l = fraction_at(written_out(k, 1.0, 1.0, 1.0), boundary(1.0, dt)).mul(g)
+        if margin is .Some(m) && (std.f64.atan2(-l.im, -l.re) * 180.0 / std.f64.PI - m).abs() > 0.499 { continue }
+        let whole = loop_poly(k, r)
+        // A loop that is algebraic but for rounding has no answer either.
+        if whole[0].abs() > 1e-9 && steadiness(whole, dt) > 1e-6 { return true }
+    }
+    false
+}
+
+test "proof: P, I and PI tuning finds a controller exactly when there is one, for every small plant" {
+    proving.every_case("single", Cases { count: 3 * PLANTS, holds: { at => (try tuned_holds(at)).unwrap_or(false) }, words: { at => tuning_words(at) } }).assert_proved()
+}
+
+test "proof: tuning with a derivative gives the crossover, margin and stable loop it promises, for every small plant" {
+    proving.every_case("derived", Cases { count: 4 * PLANTS, holds: { at => (try tuned_holds(3 * PLANTS + at)).unwrap_or(false) }, words: { at => tuning_words(3 * PLANTS + at) } }).assert_proved()
+}
+
+/// Whether a loop is stable, keeps `margin` degrees either way round wherever its gain passes 1, and a sensitivity below 4, on 300 frequencies and at the
+/// crossings between them.
+priv fn is_sound(k: Pid, r: Biquad, dt: f64, margin: f64) -> bool {
+    if !(steadiness(loop_poly(k, r), dt) > 0.0) { return false }
+    let (made, last, last_gain) = (written_out(k, 1.0, 1.0, 1.0), 0.0f64, std.f64.NAN)
+    for i in 0u64..300 {
+        let w = std.f64.pow(10.0, -4.0 + 0.027 * i.to_f64())
+        if dt > 0.0 && w * dt >= std.f64.PI { break }
+        let l = loop_at(made, r, w, dt)
+        if l.add(real(1.0)).abs() < 0.2499 { return false }
+        if (last_gain - 1.0) * (l.abs() - 1.0) < 0.0 {
+            let (low, high) = (last, w)
+            for _ in 0..50 {
+                let middle = 0.5 * (low + high)
+                if (loop_at(made, r, middle, dt).abs() - 1.0) * (last_gain - 1.0) > 0.0 { low = middle } else { high = middle }
+            }
+            if degrees_kept(loop_at(made, r, low, dt)).abs() < margin { return false }
+        }
+        last = w
+        last_gain = l.abs()
+    }
+    true
+}
+
+priv fn loop_at(made: (Vec<f64>, Vec<f64>), r: Biquad, w: f64, dt: f64) -> dblas.Complex {
+    let z = boundary(w, dt)
+    fraction_at(made, z).mul(ratio_at(r, z))
+}
+
+/// How far the angle of a loop is from half a turn.
+priv fn degrees_kept(l: dblas.Complex) -> f64 { std.f64.atan2(-l.im, -l.re) * 180.0 / std.f64.PI }
+
+/// What `pidtune` promises when it looks for the crossover itself. Whether there is a controller it does not find, nothing here says.
+priv fn searched_holds(at: u64) -> bool fails { Error } {
+    let (kind, s) = (kinds()[at / PLANTS], plant_at(at % PLANTS)?)
+    let r = biquad(s)
+    for margin in [Option<f64>.None, .Some(45.0)] {
+        let got = try s.pidtune(kind, .None, margin)
+        if got is .Ok(k) {
+            if !is_sound(k, r, s.dt, (margin ?? 60.0) - 1.51) || k.i != 0.0 && !has_i(kind) || k.d != 0.0 && !has_d(kind) { return false }
+        } else if got is .Err(Error.Improper) {
+            return (kind == PidKind.PD || kind == PidKind.PID) && s.dt == 0.0 && r.over[0] != 0.0
+        } else if got is .Err(Error.AlgebraicLoop) {
+            // The search starts from the margins of the plant alone, which this one has not, though it could be tuned.
+            return r.over[0] == -1.0
+        } else if got is .Err(Error.AtPole) || got is .Err(Error.Inaccurate { .. }) {
+            // A crossover on or next to a pole that swings forever ends the search, though the next one could do.
+            return is_marginal_plane(plane_of(s.a), s.dt)
+        } else if !(got is .Err(Error.Unattainable)) { return false }
+    }
+    true
+}
+
+test "proof: P and I tuning that looks for its own crossover gives a loop as sound as promised, for every small plant" {
+    proving.every_case("searched", Cases { count: 2 * PLANTS, holds: { at => (try searched_holds(at)).unwrap_or(false) }, words: { at => tuning_words(at) } }).assert_proved()
+}
+
+test "proof: PI and PD tuning that looks for its own crossover gives a loop as sound as promised, for every small plant" {
+    proving.every_case("searched", Cases { count: 2 * PLANTS, holds: { at => (try searched_holds(at + 2 * PLANTS)).unwrap_or(false) }, words: { at => tuning_words(at + 2 * PLANTS) } }).assert_proved()
+}
+
+test "proof: PDF and PID tuning that looks for its own crossover gives a loop as sound as promised, for every small plant" {
+    proving.every_case("searched", Cases { count: 2 * PLANTS, holds: { at => (try searched_holds(at + 4 * PLANTS)).unwrap_or(false) }, words: { at => tuning_words(at + 4 * PLANTS) } }).assert_proved()
+}
+
+test "proof: PIDF tuning that looks for its own crossover gives a loop as sound as promised, for every small plant" {
+    proving.every_case("searched", Cases { count: 1 * PLANTS, holds: { at => (try searched_holds(at + 6 * PLANTS)).unwrap_or(false) }, words: { at => tuning_words(at + 6 * PLANTS) } }).assert_proved()
+}

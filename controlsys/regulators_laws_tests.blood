@@ -1,0 +1,102 @@
+/// Proofs for LQR, Kalman filters, estimators and LQG, over every model with two states and entries of -1, 0 and 1. The answer of a Riccati
+/// equation is pinned by three things: the equation holds, the gain goes with it, and the loop is stable. Only one matrix has all three.
+namespace controlsys
+
+/// Whether `k` is the stabilizing answer for the cost `x^T q x + 2 x^T s u + u^T r u`.
+priv fn regulates(k: Riccati, a: Matrix, b: Matrix, q: Matrix, r: Matrix, s: Matrix, dt: f64) -> bool {
+    let (n, closed) = (a.rows, a.add(-1.0, b.mul(k.gain)))
+    let (xb, grown) = (k.x.mul(b), 1.0 + total(k.x))
+    let room = 1e-10 * grown * grown
+    let (residual, by) = if dt == 0.0 {
+        (a.transpose().mul(k.x).add(1.0, k.x.mul(closed)).add(1.0, q).add(-1.0, s.mul(k.gain)), r.mul(k.gain).add(-1.0, xb.transpose()).add(-1.0, s.transpose()))
+    } else {
+        (a.transpose().mul(k.x).mul(closed).add(-1.0, k.x).add(1.0, q).add(-1.0, s.mul(k.gain)), r.mul(k.gain).add(-1.0, xb.transpose().mul(closed)).add(-1.0, s.transpose()))
+    }
+    if total(residual) > room || total(by) > room || k.x.data != k.x.transpose().data || k.poles.len() != n { return false }
+    let p = characteristic(closed)
+    for z in k.poles {
+        let v = real(0.0)
+        for c in p { v = v.mul(z).add(real(c)) }
+        if v.abs() > 1e-7 * grown { return false }
+    }
+    steadiness(p, dt) > 0.0 && k.error < 1e-6
+}
+
+priv fn minor(a: Matrix, i: u64, j: u64) -> f64 { a.at(i, i) * a.at(j, j) - a.at(i, j) * a.at(j, i) }
+
+/// The characteristic polynomial of a matrix with two or three rows, highest power first.
+priv fn characteristic(a: Matrix) -> Vec<f64> {
+    if a.rows == 2 { return [1.0, -a.at(0, 0) - a.at(1, 1), a.at(0, 0) * a.at(1, 1) - a.at(0, 1) * a.at(1, 0)] }
+    let whole = a.at(0, 0) * minor(a, 1, 2) - a.at(0, 1) * (a.at(1, 0) * a.at(2, 2) - a.at(1, 2) * a.at(2, 0)) + a.at(0, 2) * (a.at(1, 0) * a.at(2, 1) - a.at(1, 1) * a.at(2, 0))
+    [1.0, -a.at(0, 0) - a.at(1, 1) - a.at(2, 2), minor(a, 0, 1) + minor(a, 0, 2) + minor(a, 1, 2), -whole]
+}
+
+/// The answer for the dual problem, whose gain acts on the other side.
+priv fn of_dual(k: Riccati) -> Riccati { Riccati { x: k.x.clone(), gain: k.gain.transpose(), poles: k.poles.clone(), error: k.error } }
+
+/// The cost is `(c x + g u)^2 + r u^2`, for each of three `g` and two `r`. It has an answer exactly when the unstable modes can be moved
+/// and no mode that swings forever is free of cost. As `d` does not matter, its place in the case number gives `g`.
+priv fn regulator_holds(at: u64) -> bool fails { Error } {
+    let s = both_at(at % BOTH)?
+    if is_negated(s) { return true }
+    let (g, r) = (s.d.at(0, 0), if at < BOTH { 2.0f64 } else { 0.25 })
+    let (q, weight, cross) = (s.c.transpose().mul(s.c), matrix(1, 1, [r + g * g]), s.c.transpose().scale(g))
+    let got = try s.lqr(q, weight, .Some(cross.clone()))
+    if !can_be_stable(s.a, s.b, s.dt) || hides_swing(s.a, s.c, s.dt) { return got is .Err(_) }
+    regulates(got?, s.a, s.b, q, weight, cross, s.dt)
+}
+
+test "proof: LQR finds the stabilizing answer exactly when there is one, for every model with two states, with and without a cross weight" {
+    proving.every_case("lqr", Cases { count: 2 * BOTH, holds: { at => (try regulator_holds(at)).unwrap_or(false) }, words: { at => "${both_words(at % BOTH)}, r ${at / BOTH}" } }).assert_proved()
+}
+
+/// The input is noise of intensity 1 that reaches the states and the output, whose own noise has intensity 2 and may be correlated with it.
+priv fn filter_holds(at: u64) -> bool fails { Error } {
+    let s = both_at(at % BOTH)?
+    if is_negated(s) { return true }
+    let (h, shared, one) = (s.d.at(0, 0), (at / BOTH).to_f64(), matrix(1, 1, [1.0]))
+    let (rn, nn) = (matrix(1, 1, [2.0]), matrix(1, 1, [shared]))
+    let got = try s.kalman(one, rn, .Some(nn.clone()))
+    let (q, r, cross) = (s.b.mul(s.b.transpose()), matrix(1, 1, [2.0 + 2.0 * h * shared + h * h]), s.b.scale(h + shared))
+    let solvable = can_be_stable(s.a.transpose(), s.c.transpose(), s.dt) && !hides_swing(s.a.transpose(), s.b.transpose(), s.dt)
+    if !solvable { if !(got is .Err(_)) { return false } } else if !regulates(of_dual(got?), s.a.transpose(), s.c.transpose(), q, r, cross, s.dt) { return false }
+    if s.dt != 0.0 || h != 0.0 { return true }
+    let same = try lqe(s.a, s.b, s.c, one, rn, .Some(nn))
+    if !solvable { return same is .Err(_) }
+    regulates(of_dual(same?), s.a.transpose(), s.c.transpose(), q, r, cross, 0.0)
+}
+
+test "proof: Kalman filters are found exactly when there is one, for every continuous model with two states, with and without correlated noise" {
+    proving.every_case("kalman", Cases { count: 2 * 19683, holds: { at => (try filter_holds(at % 19683 + at / 19683 * BOTH)).unwrap_or(false) }, words: { at => "${both_words(at % 19683)}, shared ${at / 19683}" } }).assert_proved()
+}
+
+test "proof: Kalman filters are found exactly when there is one, for every discrete model with two states, with and without correlated noise" {
+    proving.every_case("kalman", Cases { count: 2 * 19683, holds: { at => (try filter_holds(at % 19683 + 19683 + at / 19683 * BOTH)).unwrap_or(false) }, words: { at => "${both_words(at % 19683 + 19683)}, shared ${at / 19683}" } }).assert_proved()
+}
+
+/// Integrators of `r - y` can be steered exactly when the unstable modes can and the plant has a gain at DC.
+priv fn integral_holds(at: u64) -> bool fails { Error } {
+    let s = both_at(at)?
+    if is_negated(s) { return true }
+    let (q, r, g) = (diagonal(matrix(2, 2, [2.0, 0.0, 0.0, 1.0]), matrix(1, 1, [1.0])), matrix(1, 1, [2.0]), matrix(3, 1, [0.0, 1.0, 0.0]))
+    let got = try s.lqi(q, r, .Some(g.clone()))
+    if !can_be_steady(s) { return got is .Err(_) }
+    let (a, b) = with_integrator(s)
+    regulates(got?, a, b, q, r, g, s.dt)
+}
+
+priv fn can_be_steady(s: System) -> bool {
+    let origin = real(if s.dt == 0.0 { 0.0 } else { 1.0 })
+    can_be_stable(s.a, s.b, s.dt) && quadratic(biquad(s).over, origin).re != 0.0
+}
+
+/// The model with the integral of `-y` as a third state.
+priv fn with_integrator(s: System) -> (Matrix, Matrix) {
+    let (rate, kept) = if s.dt == 0.0 { (1.0f64, 0.0f64) } else { (s.dt, 1.0f64) }
+    let a = matrix(3, 3, [s.a.at(0, 0), s.a.at(0, 1), 0.0, s.a.at(1, 0), s.a.at(1, 1), 0.0, -rate * s.c.at(0, 0), -rate * s.c.at(0, 1), kept])
+    (a, matrix(3, 1, [s.b.at(0, 0), s.b.at(1, 0), -rate * s.d.at(0, 0)]))
+}
+
+test "proof: LQR with integral action is found exactly when there is one, for every model with two states" {
+    proving.every_case("lqi", Cases { count: BOTH, holds: { at => (try integral_holds(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
+}

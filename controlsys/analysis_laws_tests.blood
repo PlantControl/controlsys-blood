@@ -6,13 +6,13 @@ namespace controlsys
 @derive(Copy)
 priv struct Plane { t: f64, d: f64 }
 
-priv fn Plane.of(a: Matrix) -> Plane { Plane { t: a.at(0, 0) + a.at(1, 1), d: a.at(0, 0) * a.at(1, 1) - a.at(0, 1) * a.at(1, 0) } }
+priv fn plane_of(a: Matrix) -> Plane { Plane { t: a.at(0, 0) + a.at(1, 1), d: a.at(0, 0) * a.at(1, 1) - a.at(0, 1) * a.at(1, 0) } }
 
-priv fn Plane.is_stable(p: Plane, dt: f64) -> bool { if dt == 0.0 { p.t < 0.0 && p.d > 0.0 } else { p.d < 1.0 && p.t.abs() < 1.0 + p.d } }
+priv fn is_stable_plane(p: Plane, dt: f64) -> bool { if dt == 0.0 { p.t < 0.0 && p.d > 0.0 } else { p.d < 1.0 && p.t.abs() < 1.0 + p.d } }
 
 /// Whether some pole lies on the stability boundary.
-priv fn Plane.is_marginal(p: Plane, dt: f64) -> bool {
-    if dt == 0.0 { p.d == 0.0 || (p.t == 0.0 && p.d > 0.0) } else { p.t.abs() == 1.0 + p.d || (p.d == 1.0 && p.t.abs() <= 2.0) }
+priv fn is_marginal_plane(p: Plane, dt: f64) -> bool {
+    if dt == 0.0 { p.d == 0.0 || (p.t == 0.0 && p.d > 0.0) } else { p.t.abs() == (1.0 + p.d).abs() || (p.d == 1.0 && p.t.abs() <= 2.0) }
 }
 
 /// The one eigenvalue of `a` that inputs `b` cannot move, or nothing if they can move both. `b` must not be zero.
@@ -20,20 +20,20 @@ priv fn untouched(a: Matrix, b: Matrix) -> Option<f64> {
     let ab = a.mul(b)
     if b.at(0, 0) * ab.at(1, 0) != b.at(1, 0) * ab.at(0, 0) { return .None }
     let k: u64 = if b.at(0, 0) != 0.0 { 0 } else { 1 }
-    .Some(Plane.of(a).t - ab.at(k, 0) / b.at(k, 0))
+    .Some(plane_of(a).t - ab.at(k, 0) / b.at(k, 0))
 }
 
 priv fn settles(x: f64, dt: f64) -> bool { if dt == 0.0 { x < 0.0 } else { x.abs() < 1.0 } }
 priv fn swings(x: f64, dt: f64) -> bool { if dt == 0.0 { x == 0.0 } else { x.abs() == 1.0 } }
 
 priv fn can_be_stable(a: Matrix, b: Matrix, dt: f64) -> bool {
-    if total(b) == 0.0 { return Plane.of(a).is_stable(dt) }
+    if total(b) == 0.0 { return is_stable_plane(plane_of(a), dt) }
     if untouched(a, b) is .Some(x) { settles(x, dt) } else { true }
 }
 
 /// Whether a mode on the stability boundary is hidden from the outputs `c`, which leaves a Riccati equation without a stabilizing answer.
 priv fn hides_swing(a: Matrix, c: Matrix, dt: f64) -> bool {
-    if total(c) == 0.0 { return Plane.of(a).is_marginal(dt) }
+    if total(c) == 0.0 { return is_marginal_plane(plane_of(a), dt) }
     if untouched(a.transpose(), c.transpose()) is .Some(x) { swings(x, dt) } else { false }
 }
 
@@ -46,7 +46,7 @@ priv fn true_order(s: System) -> u64 {
 
 /// The response at `z` by Cramer's rule.
 priv fn exactly_at(s: System, z: dblas.Complex) -> dblas.Complex {
-    let (p, h) = (Plane.of(s.a), terms(s, 3))
+    let (p, h) = (plane_of(s.a), terms(s, 3))
     let below = z.mul(z).sub(z.scale(p.t)).add(real(p.d))
     let above = z.scale(h[1]).add(real(h[2] - p.t * h[1]))
     above.div(below).add(real(h[0]))
@@ -56,11 +56,11 @@ priv fn exactly_at(s: System, z: dblas.Complex) -> dblas.Complex {
 priv struct Analyses { of: Models }
 
 priv fn analysis_holds(s: System) -> bool fails { Error } {
-    let (p, dt) = (Plane.of(s.a), s.dt)
+    let (p, dt) = (plane_of(s.a), s.dt)
     let poles = s.poles()?
     let (sum, times_all) = (poles[0].add(poles[1]), poles[0].mul(poles[1]))
     if sum.sub(real(p.t)).abs() > 1e-13 || times_all.sub(real(p.d)).abs() > 1e-13 { return false }
-    if s.is_stable()? != p.is_stable(dt) { return false }
+    if s.is_stable()? != is_stable_plane(p, dt) { return false }
 
     let (fraction, roots, core) = (s.transfer_function()?, s.zpk()?, s.minimal_realization()?)
     if core.states() != true_order(s) { return false }
@@ -110,9 +110,9 @@ priv fn plane_case(l: Planes, at: u64) -> (Matrix, f64) {
 
 /// Stability, and Lyapunov equations, which have an answer unless two eigenvalues add up to 0, or multiply to 1.
 priv fn plane_holds(a: Matrix, dt: f64) -> bool fails { Error } {
-    let (p, none) = (Plane.of(a), Matrix.zeros(2, 0))
+    let (p, none) = (plane_of(a), Matrix.zeros(2, 0))
     let s = System.of(a.clone(), none.clone(), none.transpose(), Matrix.zeros(0, 0), dt)?
-    if s.is_stable()? != p.is_stable(dt) { return false }
+    if s.is_stable()? != is_stable_plane(p, dt) { return false }
     let q = matrix(2, 2, [2.0, -1.0, -1.0, 3.0])
     let solvable = if dt == 0.0 { p.d * p.t != 0.0 } else { p.d != 1.0 && p.d * p.d - (p.t * p.t - 2.0 * p.d) + 1.0 != 0.0 }
     let got = if dt == 0.0 { try lyap(a, q) } else { try dlyap(a, q) }
@@ -122,7 +122,7 @@ priv fn plane_holds(a: Matrix, dt: f64) -> bool fails { Error } {
     let size = 1.0 + total(x) * (1.0 + total(a) * total(a))
     // A positive definite answer is what a stable matrix has, and no other.
     let positive = x.at(0, 0) > 0.0 && x.at(0, 0) * x.at(1, 1) - x.at(0, 1) * x.at(1, 0) > 0.0
-    total(left.add(1.0, q)) <= 1e-13 * size && x.at(0, 1) == x.at(1, 0) && positive == p.is_stable(dt)
+    total(left.add(1.0, q)) <= 1e-13 * size && x.at(0, 1) == x.at(1, 0) && positive == is_stable_plane(p, dt)
 }
 
 impl proving.Law for Planes {
@@ -139,43 +139,3 @@ impl proving.Law for Planes {
 }
 
 test "proof: stability and Lyapunov equations are decided exactly for every 2 x 2 matrix of size up to 4" { proving.every_case("planes", Planes { size: 4 }).assert_proved() }
-
-/// LQR has an answer exactly when the unstable modes can be moved and no mode that swings forever is free of cost.
-@derive(Copy)
-priv struct Regulators { of: Models }
-
-priv fn regulator_holds(s: System) -> bool fails { Error } {
-    let (q, r, dt) = (s.c.transpose().mul(s.c), matrix(1, 1, [2.0]), s.dt)
-    let solvable = can_be_stable(s.a, s.b, dt) && !hides_swing(s.a, s.c, dt)
-    let got = try s.lqr(q, r)
-    if !solvable { return got is .Err(_) }
-    let k = got?
-    let xb = k.x.mul(s.b)
-    let closed_loop = s.a.add(-1.0, s.b.mul(k.gain))
-    let residual = if dt == 0.0 {
-        s.a.transpose().mul(k.x).add(1.0, k.x.mul(s.a)).add(-0.5, xb.mul(xb.transpose())).add(1.0, q)
-    } else {
-        s.a.transpose().mul(k.x).mul(closed_loop).add(-1.0, k.x).add(1.0, q)
-    }
-    // `X` must be positive semidefinite, and its loop stable.
-    let (x, room) = (k.x, 1e-10 * std.num.max(1.0, total(k.x) * total(k.x)))
-    let positive = x.at(0, 0) >= -room && x.at(1, 1) >= -room && x.at(0, 0) * x.at(1, 1) - x.at(0, 1) * x.at(1, 0) >= -room
-    let stable = System.of(closed_loop.clone(), s.b.clone(), s.c.clone(), s.d.clone(), dt)?.is_stable()?
-    total(residual) <= room && positive && stable
-}
-
-impl proving.Law for Regulators {
-    fn cases(l: Self) -> u64 { count_of(l.of) / 3 }
-    fn describe(l: Self, at: u64) -> str { words_of(l.of, at) }
-    fn holds(l: Self, at: u64) -> bool {
-        let r = try regulator_case(l, at)
-        r.unwrap_or(false)
-    }
-}
-
-priv fn regulator_case(l: Regulators, at: u64) -> bool fails { Error } { regulator_holds(model_of(l.of, at)?)? }
-
-test "proof: LQR finds the stabilizing answer exactly when there is one, for every model with two states" {
-    proving.every_case("lqr", Regulators { of: Models { n: 2, size: 1, dt: 0.0 } }).assert_proved()
-    proving.every_case("lqr", Regulators { of: Models { n: 2, size: 1, dt: 1.0 } }).assert_proved()
-}

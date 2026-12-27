@@ -1,0 +1,265 @@
+/// Proofs for larger connections, descriptor models, measured responses, spectral factors and extended Kalman filters.
+namespace controlsys
+
+/// A plant with two inputs and two outputs around the states of `s`, and its response by rows at `z`.
+priv fn squared_up(s: System) -> System fails { Error } {
+    System.of(s.a.clone(), beside(s.b, matrix(2, 1, [1.0, 0.0])), stacked(s.c, matrix(1, 2, [0.0, 1.0])), matrix(2, 2, [s.d.at(0, 0), 1.0, 0.5, 0.0]), s.dt)?
+}
+
+priv fn four_at(s: System, z: dblas.Complex) -> [dblas.Complex; 4] {
+    let (x, y) = (resolved(s.a, z, s.b), resolved(s.a, z, matrix(2, 1, [1.0, 0.0])))
+    [weighed_by(s.c, x).add(real(s.d.at(0, 0))), weighed_by(s.c, y).add(real(1.0)), x[1].add(real(0.5)), y[1]]
+}
+
+priv fn is_near(got: [dblas.Complex], want: [dblas.Complex], room: f64) -> bool {
+    if got.len() != want.len() { return false }
+    for i in 0..got.len() { if got[i].sub(want[i]).abs() > room * std.num.max(1.0, want[i].abs()) { return false } }
+    true
+}
+
+priv fn wired_holds(at: u64) -> bool fails { Error } {
+    let s = both_at(at)?
+    let (p, z, k) = (squared_up(s)?, spot(0.75, 2.5), scalar(0.25, 1.0, 1.0, 0.5, s.dt)?)
+    let (h, c, one) = (four_at(s, z), real(1.0).div(z.sub(real(0.25))).add(real(0.5)), real(1.0))
+    // p11 + p12 k p21 / (1 - p22 k)
+    let star = h[0].add(h[1].mul(c).mul(h[2]).div(one.sub(h[3].mul(c))))
+    if !is_near(lft(p, k, 1, 1)?.response_at(z)?, [star], 1e-11) { return false }
+    let back = c.div(one.add(h[3].mul(c)))
+    let around = [h[0].sub(h[1].mul(back).mul(h[2])), h[1].sub(h[1].mul(back).mul(h[3])), h[2].sub(h[3].mul(back).mul(h[2])), h[3].sub(h[3].mul(back).mul(h[3]))]
+    if !is_near(feedback_at(p, k, [1], [1], .Negative)?.response_at(z)?, around, 1e-11) { return false }
+
+    // The same loop from a block diagram: u = r - 2 y drives s, whose output drives k, whose output is y.
+    let (g, w, sum) = (s.clone(), k.clone(), sum_block("e = r - 2*y", 1, s.dt)?)
+    g.set_input_names(["e in"])?
+    g.set_output_names(["m"])?
+    w.set_input_names(["m in"])?
+    w.set_output_names(["y out"])?
+    let links = [Link { from: "e", to: "e in" }, Link { from: "m", to: "m in" }, Link { from: "y out", to: "y" }]
+    let made = try connect([g, w, sum], links, ["r"], ["y out", "m"])
+    let bare = try append([s.clone(), k.clone()])?.interconnect(matrix(2, 2, [0.0, -2.0, 1.0, 0.0]), [0], [1, 0])
+    if 1.0 + s.d.at(0, 0) == 0.0 { return made is .Err(Error.AlgebraicLoop) && bare is .Err(Error.AlgebraicLoop) }
+    let own = exactly_at(s, z)
+    let whole = own.div(one.add(own.mul(c).scale(2.0)))
+    is_near(made?.response_at(z)?, [whole.mul(c), whole], 1e-10) && is_near(bare?.response_at(z)?, [whole.mul(c), whole], 1e-10)
+}
+
+test "proof: star products, partial feedback and block diagrams have the response of their formulas, for every model with two states" {
+    proving.every_case("wired", Cases { count: BOTH, holds: { at => (try wired_holds(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
+}
+
+/// Matrices before the derivative of rank 1 in three ways, and zero.
+priv fn pencil_at(at: u64) -> (Matrix, System) fails { Error } {
+    let e = [[1.0f64, 0.0, 0.0, 0.0], [1.0, 1.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]][at / 19683]
+    (matrix(2, 2, e), both_at(at % 19683)?)
+}
+
+/// `det(s E - A)` and `c adj(s E - A) b + d det(s E - A)`, highest power first.
+priv fn pencil_ratio(e: Matrix, s: System) -> ([f64; 3], [f64; 3]) {
+    let (a, b, c, d) = (s.a.clone(), s.b.clone(), s.c.clone(), s.d.at(0, 0))
+    let under = [
+        e.at(0, 0) * e.at(1, 1) - e.at(0, 1) * e.at(1, 0),
+        -(e.at(0, 0) * a.at(1, 1) + e.at(1, 1) * a.at(0, 0) - e.at(0, 1) * a.at(1, 0) - e.at(1, 0) * a.at(0, 1)),
+        a.at(0, 0) * a.at(1, 1) - a.at(0, 1) * a.at(1, 0),
+    ]
+    let turned_e = matrix(2, 2, [e.at(1, 1), -e.at(0, 1), -e.at(1, 0), e.at(0, 0)])
+    let turned_a = matrix(2, 2, [a.at(1, 1), -a.at(0, 1), -a.at(1, 0), a.at(0, 0)])
+    (under, [d * under[0], c.mul(turned_e).mul(b).at(0, 0) + d * under[1], d * under[2] - c.mul(turned_a).mul(b).at(0, 0)])
+}
+
+priv fn degree_of(p: [f64; 3]) -> i64 { if p[0] != 0.0 { 2 } else if p[1] != 0.0 { 1 } else if p[2] != 0.0 { 0 } else { -1 } }
+
+priv fn pencils_hold(at: u64) -> bool fails { Error } {
+    let (e, s) = pencil_at(at)?
+    let (g, z, one) = (Descriptor.of(e.clone(), s.a.clone(), s.b.clone(), s.c.clone(), s.d.clone(), 0.0)?, spot(0.75, 2.5), real(1.0))
+    let (under, over) = pencil_ratio(e, s)
+    let parts = try g.split()
+    if degree_of(under) < 0 { return parts is .Err(_) }
+    if is_negated(s) { return true }
+    let h = quadratic(over, z).div(quadratic(under, z))
+    // A pole at 0 comes out as one near it, which `split` may then refuse, and so may a response of 0 be.
+    let is_nothing = over[0] == 0.0 && over[1] == 0.0 && over[2] == 0.0
+    if is_nothing || under[2] == 0.0 && parts is .Err(Error.Inaccurate { .. }) { return is_nothing || is_near(g.response_at(z)?, [h], 1e-11) }
+    let made = parts?
+    let (sum, power) = (made.proper.response_at(z)?[0], z)
+    for r in made.rest {
+        sum = sum.add(power.scale(r.at(0, 0)))
+        power = power.mul(z)
+    }
+    let is_bounded = degree_of(over) <= degree_of(under)
+    if !is_near([sum, g.response_at(z)?[0], g.transfer_function()?.response_at(z)?[0]], [h, h, h], 1e-11) || g.is_proper()? != is_bounded || made.rest.is_empty() != is_bounded { return false }
+    if g.poles()?.len().to_i64() != degree_of(under) { return false }
+    let plain = try g.system()
+    if is_bounded { if !is_near(plain?.response_at(z)?, [h], 1e-11) { return false } } else if !(plain is .Err(Error.Improper)) { return false }
+
+    // Connections with s, which is improper itself.
+    let slope = Descriptor.of(matrix(2, 2, [0.0, 1.0, 0.0, 0.0]), Matrix.identity(2), matrix(2, 1, [0.0, -1.0]), matrix(1, 2, [1.0, 0.0]), matrix(1, 1, [0.0]), 0.0)?
+    if !is_near(slope.response_at(z)?, [z], 1e-14) || !is_near(series_descriptors(g, slope)?.response_at(z)?, [h.mul(z)], 1e-11) || !is_near(parallel_descriptors(g, slope)?.response_at(z)?, [h.add(z)], 1e-11) { return false }
+    let closed_loop = try feedback_descriptors(g, slope, .Negative)
+    // 1 + s h is zero for every s only if den + s num is.
+    let blocked = over[0] == 0.0 && under[0] + over[1] == 0.0 && under[1] + over[2] == 0.0 && under[2] == 0.0
+    if blocked { return closed_loop is .Err(_) }
+    is_near(closed_loop?.response_at(z)?, [h.div(one.add(h.mul(z)))], 1e-10)
+}
+
+priv fn pencil_part(at: u64, form: u64) -> bool { (try pencils_hold(at + form * 19683)).unwrap_or(false) }
+
+test "proof: models with algebraic equations have the response of their pencil, split and connected, for every one with two states where one state has a derivative" {
+    proving.every_case("pencils 0", Cases { count: 19683, holds: { at => pencil_part(at, 0) }, words: { at => both_words(at) } }).assert_proved()
+}
+
+test "proof: models with algebraic equations have the response of their pencil, split and connected, for every one with two states where one equation holds both derivatives" {
+    proving.every_case("pencils 1", Cases { count: 19683, holds: { at => pencil_part(at, 1) }, words: { at => both_words(at) } }).assert_proved()
+}
+
+test "proof: models with algebraic equations have the response of their pencil, split and connected, for every one with two states where a state is the derivative of the other" {
+    proving.every_case("pencils 2", Cases { count: 19683, holds: { at => pencil_part(at, 2) }, words: { at => both_words(at) } }).assert_proved()
+}
+
+test "proof: models with algebraic equations have the response of their pencil, split and connected, for every one with two states where nothing has a derivative" {
+    proving.every_case("pencils 3", Cases { count: 19683, holds: { at => pencil_part(at, 3) }, words: { at => both_words(at) } }).assert_proved()
+}
+
+/// Inverses, and designs for `E x' = A x + B u` with `E = [2 1; 0 1]`, which are those for the explicit model.
+priv fn implicit_holds(at: u64) -> bool fails { Error } {
+    let (s, z) = (both_at(at)?, spot(0.75, 2.5))
+    let (h, back) = (exactly_at(s, z), try s.inverse()?.response_at(z))
+    let r = biquad(s)
+    if r.over[0] == 0.0 && r.over[1] == 0.0 && r.over[2] == 0.0 { if !(back is .Err(_)) { return false } } else if !is_near(back?, [real(1.0).div(h)], 1e-10) { return false }
+    if is_negated(s) { return true }
+
+    let (e, undo) = (matrix(2, 2, [2.0, 1.0, 0.0, 1.0]), matrix(2, 2, [0.5, -0.5, 0.0, 1.0]))
+    let g = Descriptor.of(e.clone(), s.a.clone(), s.b.clone(), s.c.clone(), s.d.clone(), s.dt)?
+    let x = System.of(undo.mul(s.a), undo.mul(s.b), s.c.clone(), s.d.clone(), s.dt)?
+    let same = exactly_at(x, z)
+    // A response of 0 may be refused as inaccurate.
+    if same.abs() > 0.0 && !is_near(g.response_at(z)?, [same], 1e-11) || total(g.system()?.a.add(-1.0, x.a)) > 1e-14 { return false }
+    let (cost, noise) = (costs(), noises())
+    let (q, pay, cross) = (part(cost, 0, 0, 2, 2), part(cost, 2, 2, 1, 1), part(cost, 0, 2, 2, 1))
+    let k = try g.lqr(q, pay, .Some(cross.clone()))
+    // Scaled up by 2 to stay whole for the test of what the input moves.
+    let steers = can_be_stable(x.a, x.b, s.dt)
+    if steers { if !regulates(k?, x.a, x.b, q, pay, cross, s.dt) { return false } } else if !(k is .Err(_)) { return false }
+    let seen = can_be_stable(x.a.transpose(), x.c.transpose(), s.dt)
+    let (qn, rn) = (matrix(1, 1, [1.0]), matrix(1, 1, [2.0]))
+    let filter = try g.kalman(qn, rn)
+    if !seen || hides_swing(x.a.transpose(), x.b.transpose(), s.dt) { if !(filter is .Err(_)) { return false } } else {
+        let f = filter?
+        let own = Riccati { x: f.x.clone(), gain: undo.mul(f.gain), poles: f.poles.clone(), error: f.error }
+        let through = s.d.at(0, 0)
+        if !regulates(of_dual(own), x.a.transpose(), x.c.transpose(), x.b.mul(x.b.transpose()), matrix(1, 1, [2.0 + through * through]), x.b.scale(through), s.dt) { return false }
+        // The estimator of the one equation is that of the other.
+        let (kept, want) = (g.estimator(f.gain, [], [0])?, x.estimator(undo.mul(f.gain), [], [0])?)
+        if kept.e != e || kept.model.c != want.c || kept.model.d != want.d || total(undo.mul(kept.model.a).add(-1.0, want.a)) + total(undo.mul(kept.model.b).add(-1.0, want.b)) > 1e-11 { return false }
+    }
+    let whole = try g.lqg(cost, noise)
+    if !steers || !seen { return whole is .Err(_) }
+    let turn = diagonal(undo, matrix(1, 1, [1.0]))
+    let other = x.lqg(cost, symmetric_part(turn.mul(noise).mul(turn.transpose())))?
+    is_near(whole?.controller.response_at(z)?, other.controller.response_at(z)?, 1e-8)
+}
+
+test "proof: inverses and designs for models with a matrix before the derivative are those of the explicit model, for the first half of the continuous ones with two states" {
+    proving.every_case("implicit", Cases { count: 9842, holds: { at => (try implicit_holds(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
+}
+
+test "proof: inverses and designs for models with a matrix before the derivative are those of the explicit model, for the second half of the continuous ones with two states" {
+    proving.every_case("implicit", Cases { count: 9841, holds: { at => (try implicit_holds(at + 9842)).unwrap_or(false) }, words: { at => both_words(at + 9842) } }).assert_proved()
+}
+
+test "proof: inverses and designs for models with a matrix before the next state are those of the explicit model, for the first half of the discrete ones with two states" {
+    proving.every_case("implicit", Cases { count: 9842, holds: { at => (try implicit_holds(at + 19683)).unwrap_or(false) }, words: { at => both_words(at + 19683) } }).assert_proved()
+}
+
+test "proof: inverses and designs for models with a matrix before the next state are those of the explicit model, for the second half of the discrete ones with two states" {
+    proving.every_case("implicit", Cases { count: 9841, holds: { at => (try implicit_holds(at + 29525)).unwrap_or(false) }, words: { at => both_words(at + 29525) } }).assert_proved()
+}
+
+/// `w^H w` as a model, for a stable `w`, has a factor of the same size whose zeros are all inside, exactly when `w` has none on the boundary.
+priv fn factors_hold(at: u64) -> bool fails { Error } {
+    let (w, z) = (both_at(at)?, spot(0.75, 2.5))
+    let (p, r, dt) = (plane_of(w.a), biquad(w), w.dt)
+    if !is_stable_plane(p, dt) || dt > 0.0 && p.d == 0.0 { return true }
+    let back = if dt == 0.0 { System.of(w.a.transpose().scale(-1.0), w.c.transpose(), w.b.transpose().scale(-1.0), w.d.clone(), 0.0)? } else {
+        let turned_a = matrix(2, 2, [w.a.at(1, 1), -w.a.at(1, 0), -w.a.at(0, 1), w.a.at(0, 0)]).scale(1.0 / p.d)
+        let left = w.b.transpose().mul(turned_a)
+        System.of(turned_a.clone(), turned_a.mul(w.c.transpose()), left.scale(-1.0), w.d.add(-1.0, left.mul(w.c.transpose())), dt)?
+    }
+    let got = try series(w, back)?.spectral_factor()
+    let (over, least) = (squared(r.over, dt), if dt == 0.0 { 0.0 } else { -1.0f64 })
+    let touches = dt == 0.0 && over[2] == 0.0 || over[0] == 0.0 && over[1] == 0.0 && over[2] == 0.0
+    for x in real_roots(over) { if x >= least && (dt == 0.0 || x <= 1.0) { touches = true } }
+    // A zero on the boundary leaves nothing to stabilize, but where rounding moves it off, the factor is as good.
+    if touches && got is .Err(_) { return true }
+    let v = got?
+    for q in v.zeros()?.finite { if !touches && !is_inside(q, dt) { return false } }
+    for omega in [0.0f64, 0.7, 2.0, 5.0] {
+        let edge = boundary(omega, dt)
+        let (size, want) = (v.response_at(edge)?[0].abs(), ratio_at(r, edge).abs())
+        if !close(size * size, want * want, 1e-9) { return false }
+    }
+    v.is_stable()? && v.response_at(z)?[0].abs().is_finite()
+}
+
+test "proof: spectral factors have the size asked for and a stable inverse, exactly when there is one, for every stable model with two states" {
+    proving.every_case("factors", Cases { count: BOTH, holds: { at => (try factors_hold(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
+}
+
+/// Every plant of size 2 x 2 with parts of -1, 0 and 1 at one frequency, and one controller.
+priv fn measured_holds(at: u64) -> bool fails { Error } {
+    let d = proving.Digits.of(at)
+    let p = [spot(d.between(-1, 1).to_f64(), d.between(-1, 1).to_f64()) for _ in 0..4]
+    let c = [spot(1.0, 1.0), spot(0.0, -1.0), spot(2.0, 0.0), spot(-1.0, 1.0)]
+    let (g, k) = (FrequencyResponse.of([1.5], 2, 2, p, 0.0)?, FrequencyResponse.of([1.5], 2, 2, c, 0.0)?)
+    let (pc, cp) = (times_square(p, c), times_square(c, p))
+    if series_responses(k, g)?.values != pc || series_responses(g, k)?.values != cp { return false }
+    if parallel_responses(g, k)?.values != [p[i].add(c[i]) for i in 0u64..4] { return false }
+    for (sign, by) in [(Sign.Negative, 1.0f64), (.Positive, -1.0)] {
+        let around = [pc[0].scale(by).add(real(1.0)), pc[1].scale(by), pc[2].scale(by), pc[3].scale(by).add(real(1.0))]
+        let whole = around[0].mul(around[3]).sub(around[1].mul(around[2]))
+        let got = try feedback_responses(g, k, sign)
+        if whole.abs() == 0.0 { if !(got is .Err(_)) { return false }; continue }
+        // (I + p c) x = p
+        if !is_near(times_square(around, got?.values), p, 1e-13) { return false }
+    }
+    // The largest singular value, from the trace and determinant of p^H p.
+    let (sum, det) = (0.0f64, p[0].mul(p[3]).sub(p[1].mul(p[2])).abs())
+    for v in p { sum += v.re * v.re + v.im * v.im }
+    let most = std.f64.sqrt(0.5 * (sum + std.f64.sqrt(std.num.max(sum * sum - 4.0 * det * det, 0.0))))
+    let peak = g.peak_gain()?
+    (peak.gain - most).abs() < 1e-7 && peak.frequency == 1.5
+}
+
+priv fn times_square(a: [dblas.Complex], b: [dblas.Complex]) -> Vec<dblas.Complex> {
+    [a[0].mul(b[0]).add(a[1].mul(b[2])), a[0].mul(b[1]).add(a[1].mul(b[3])), a[2].mul(b[0]).add(a[3].mul(b[2])), a[2].mul(b[1]).add(a[3].mul(b[3]))]
+}
+
+test "proof: measured responses are joined as their matrices say, for every plant of size 2 x 2 with parts of -1, 0 and 1" {
+    proving.every_case("measured", Cases { count: 6561, holds: { at => (try measured_holds(at)).unwrap_or(false) }, words: { at => "${at}" } }).assert_proved()
+}
+
+/// For linear functions the extended filter is the Kalman filter, whose numbers have a closed form with one measurement; and a model read
+/// off functions of the second degree has their exact slopes.
+priv fn followed_holds(at: u64) -> bool fails { Error } {
+    let s = both_at(at)?
+    let (a, c, known) = (s.a.clone(), s.c.clone(), matrix(2, 2, [2.0, 0.5, 0.5, 1.0]))
+    let f = Ekf.of([1.0, -2.0], known, matrix(2, 2, [1.0, 0.0, 0.0, 0.25]), matrix(1, 1, [0.5]))?
+    f.predict({ x => a.mul(matrix(2, 1, x)).data.clone() }, { _x => a.clone() })?
+    let (x, p) = (a.mul(matrix(2, 1, [1.0, -2.0])), a.mul(known).mul(a.transpose()).add(1.0, matrix(2, 2, [1.0, 0.0, 0.0, 0.25])))
+    if f.state() != x.data || f.covariance().data != p.data { return false }
+    f.update([3.0], { v => c.mul(matrix(2, 1, v)).data.clone() }, { _v => c.clone() })?
+    let pc = p.mul(c.transpose())
+    let size = c.mul(pc).at(0, 0) + 0.5
+    let moved_to = x.add((3.0 - c.mul(x).at(0, 0)) / size, pc)
+    if total(matrix(2, 1, f.state()).add(-1.0, moved_to)) > 1e-13 || total(f.covariance().add(-1.0, p.add(-1.0 / size, pc.mul(pc.transpose())))) > 1e-13 { return false }
+
+    let (b, d) = (s.b.clone(), s.d.at(0, 0))
+    let m = linearize([1.0, -2.0], [0.5],
+        { v, u => [a.at(0, 0) * v[0] * v[0] + a.at(0, 1) * v[0] * v[1] + b.at(0, 0) * u[0] * v[1], a.at(1, 0) * v[0] + a.at(1, 1) * v[1] * v[1] + b.at(1, 0) * u[0] * u[0]] },
+        { v, u => [c.at(0, 0) * v[0] * u[0] + c.at(0, 1) * v[1] + d * u[0]] }, s.dt)?
+    let want = [2.0 * a.at(0, 0) - 2.0 * a.at(0, 1), a.at(0, 1) + 0.5 * b.at(0, 0), a.at(1, 0), -4.0 * a.at(1, 1)]
+    total(m.a.add(-1.0, matrix(2, 2, want))) < 1e-9 && total(m.b.add(-1.0, matrix(2, 1, [-2.0 * b.at(0, 0), b.at(1, 0)]))) < 1e-9 && total(m.c.add(-1.0, matrix(1, 2, [0.5 * c.at(0, 0), c.at(0, 1)]))) < 1e-9 && (m.d.at(0, 0) - c.at(0, 0) - d).abs() < 1e-9 && m.dt == s.dt
+}
+
+test "proof: extended Kalman filters and linearized models match their closed forms, for every model with two states" {
+    proving.every_case("followed", Cases { count: BOTH, holds: { at => (try followed_holds(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
+}

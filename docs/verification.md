@@ -10,7 +10,8 @@ Tests named `proof: ...` run a law in every case of a finite set and pass only i
 visited and none failed. The first case that fails is printed. The `proving` package turns a law into such a model.
 
 The entries are whole numbers, so determinants, ranks, traces and impulse responses are exact and settle what the right
-answer is. Results that need rounding are compared within a tolerance written in the law.
+answer is. Results that need rounding are compared within a tolerance written in the law. In proofs that take long, a model `(A, B, C, D)`
+and its copy `(A, -B, -C, D)` count as one.
 
 | Package | Set | What holds |
 |---|---|---|
@@ -25,20 +26,37 @@ answer is. Results that need rounding are compared within a tolerance written in
 | `dlapack` | every symmetric matrix of -1, 0, 1 up to 4 x 4, and 3 x 3 of size up to 2 | symmetric eigenvalues, Cholesky succeeds exactly for the positive definite |
 | `dlapack` | every matrix of -1, 0, 1 up to 3 x 3 beside seven partners | generalized Schur forms and vectors |
 | `dlapack` | pairs of small Schur forms | Sylvester equations are solved, or refused if singular |
+| `dlapack` | pairs of small Schur forms, one of order up to 2, beside four kinds of triangle | generalized Sylvester equations are solved, or refused if singular |
+| `dlapack` | complex 2 x 2 matrices with parts of -1, 0, 1, and 3 x 3, 2 x 3 and 3 x 2 of 0, 1, i, -1 - i | complex LU, and its solves in every form |
+| `dlapack` | every matrix of -1, 0, 1 up to 3 x 3, 2 x 2 of size up to 4 | LU with complete pivoting, every norm |
+| `dlapack` | every triangle of order 3 with whole numbers -1 to 2, at four scales; 96 up to order 150 | inverses, solves that must not overflow, condition estimates, products by blocks |
+| `dlapack` | trapezoids up to 3 x 4, vectors up to order 4, pairs of blocks up to order 2 | reflectors of RZ and RQ factorizations, reordering condition estimates, growing singular value estimates |
+| `dlapack` | numbers from 2^-1074 to 2^1020 | sums of squares and division by a number without an inverse |
 | `controlsys` | every pair of models with one state, or one with none and one with two; delays up to 2 samples | series, parallel, feedback and append, by exact impulse responses |
-| `controlsys` | every single-loop model with two states and entries -1, 0, 1, in both time domains | poles, stability, stabilizability, DC gain, responses, minimal order, transfer functions, H2 and H-infinity norms, balancing, LQR answers exactly when a stabilizing one exists |
-| `controlsys` | the same models in continuous time, one sample time | holds and bilinear maps, there and back |
+| `controlsys` | every single-loop model with two states and entries -1, 0, 1, in both time domains (39366 models) | poles, stability, stabilizability, DC gain, responses, minimal order, transfer functions, zeros, damping, H2 and H-infinity norms, balancing |
+| `controlsys` | the same models | every gain, phase and delay margin, and no other; bandwidth; disk margins; Nyquist counts; root loci; sensitivities; passivity on a grid |
+| `controlsys` | the same models | LQR with a cross weight, LQR with integral action and Kalman filters with correlated noise: found exactly when there is an answer, and it solves its equation with the right gain and a stable loop |
+| `controlsys` | the same models | LQG and H2 designs reach the least cost there can be; estimators, regulators and LQG controllers that track have the response their equations say; designs for samples of a continuous model count the cost and noise between them |
+| `controlsys` | the same models | staircase, modal and companion forms, changes of states, splitting by poles, truncation, balanced reduction within its error bound, delays as states, Smith predictors, weighted plants |
+| `controlsys` | the same models in continuous time, one or two sample times | holds, ramps, impulse, bilinear, warped and matched conversions, there and back; designs for samples |
+| `controlsys` | the same models; every record of five samples from -2 to 2; 1440 sampled waves | step, impulse and free responses and held inputs, delayed or not; step metrics |
+| `controlsys` | 1350 small plants with every kind of PID controller | `pidtune` gives the crossover, margin and stable loop it promises; P, I and PI are found exactly when there is one; without a crossover asked for, the loop is as sound as promised. 4320 PID controllers have the response of their formula |
+| `controlsys` | the same models | star products, partial feedback and block diagrams; inverses; spectral factors; extended Kalman filters against the plain one; linearized functions of the second degree |
+| `controlsys` | the same models with a singular matrix before the derivative (78732), or one that can be inverted | descriptor models: response, split, connections; LQR, Kalman filters, estimators and LQG |
+| `controlsys` | 6561 measured 2 x 2 responses | series, parallel, feedback, largest gain, passivity |
+| `controlsys` | 5120 plants with one state, in both time domains | H-infinity designs come within a few millionths of the least norm |
+| `controlsys` | 12100 weights up to order 5; Pade filters up to order 10; Thiran filters up to 8 samples | gains at both ends and in between; all frequencies pass alike, and the delay is right near DC |
+| `controlsys` | every pair of polynomials up to degree 2 and size 2; every 2 x 2 matrix of size up to 4 | polynomial arithmetic and roots, transfer functions in every form; matrix exponentials and logarithms |
 | `controlsys` | every 2 x 2 matrix of size up to 4 (up to 2 for placement) | Lyapunov equations and pole placement succeed exactly when they can |
 
 ## Tested, not proved
 
-- Blocked inverses, `dlauum`, Hessenberg, tridiagonal and bidiagonal reduction, multishift QR, threaded products, and all larger
+- Hessenberg, tridiagonal and bidiagonal reduction, multishift QR, threaded products, and all larger
   sizes. Blocked LU, QR, Cholesky and triangular solves and products are proved with small blocks; with their own sizes, only at the shapes in the table.
-- In `dlapack`: generalized Sylvester equations, complex LU, LU with complete pivoting, trapezoidal factors, reordering condition
-  estimates and matrix norms on their own.
-- Everything in `controlsys` that the table leaves out: time responses other than impulses, margins, H2 and H-infinity synthesis, PID tuning,
-  identification, descriptor models, passivity, Pade and Thiran approximations, delays inside continuous models, extended
-  Kalman filters.
+- In `dlapack`: the condition estimates that go with reordered generalized Schur forms.
+- In `controlsys`: delays inside descriptor models and longer chains of connections; measured responses at more than one frequency; arrays of models.
+- `tune_pid`, `tune_loop` and identification from data. They search, and promise the best of what they tried, not the best there is. One
+  search takes up to a second, so few cases could be run, and a law could only repeat the checks they make themselves.
 - Badly scaled and nearly singular problems.
 
 These have ordinary tests: worked examples, random models, and fixtures made with Go controlsys and gonum.
@@ -71,3 +89,15 @@ crossover, and three only reserve buffers that are not used.
 - `dgecon` and `dpocon` estimate the reciprocal condition number as LAPACK does, and may call a matrix better conditioned than it is. For
   `[2 0 2; 0 2 0; 2 0 3]` `dpocon` gives 0.4 where the exact value is 0.08.
 - `minimal_realization` compares responses at sampled frequencies, not at all of them.
+- `all_margins` and `margin` fail with `AtPole` for a discrete loop with a pole at -1, though its margins exist. `pidtune` then says
+  `Unattainable` for such plants, where a controller may exist.
+- `all_margins` may report a gain margin of over 300 dB at half the sampling frequency, where the response is 0.
+- `pidtune` and `tune_pid` without a crossover fail with `AlgebraicLoop`, `AtPole` or `Inaccurate` for some plants that could be tuned: those with a
+  direct gain of -1, and those with a pole that swings forever where the search looks.
+- `pidtune` does not try both signs for a plant with a double zero at DC, and may miss the one that works.
+- `c2d` with `.Matched` and `Zpk.system` make a badly scaled model of a double pole whose copies differ by rounding. Its response is right, but
+  `zpk` and `transfer_function` then give 0 for it.
+- `split`, `system`, `poles` and `transfer_function` may refuse a descriptor model with algebraic equations and a pole at 0 as `Inaccurate`. This happens
+  to 2840 of the 5448 such models in the proof.
+- A response that is 0 but for rounding may be refused as `Inaccurate`, and `hankel_singular_values` fails with `NotMinimal` for a model whose
+  response is constant.

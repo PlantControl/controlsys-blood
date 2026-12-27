@@ -1,0 +1,159 @@
+/// Proofs by exhaustion about responses over time, against closed forms in continuous time and exact sums in discrete time.
+namespace controlsys
+
+/// `c e^(a t) b`, and the response to a unit step, `t` after it; zero before.
+priv fn after_impulse(s: System, t: f64) -> f64 { if t < 0.0 { 0.0 } else { s.c.mul(flow(s.a, t).0).mul(s.b).at(0, 0) } }
+priv fn after_step(s: System, t: f64) -> f64 { if t < 0.0 { 0.0 } else { s.c.mul(flow(s.a, t).1).mul(s.b).at(0, 0) + s.d.at(0, 0) } }
+
+priv fn heard_all(r: TimeResponse) -> Vec<f64> { [r.at(k, 0, 0) for k in 0..r.count] }
+
+priv fn flows_hold(at: u64) -> bool fails { Error } {
+    let s = model_of(pair_of(0.0), at)?
+    let (dt, count, x0, u) = (0.5f64, 5u64, [1.0f64, -2.0], [1.0f64, -1.0, 2.0, 0.0, 0.5])
+    let (grid, room) = (Grid.Every { dt, count }, 1e-12f64)
+    for wait in [0.0f64, 0.375, 1.0] {
+        let g = s.clone()
+        // The same delay in three places at once.
+        g.set_input_delay([0.5 * wait])?
+        g.set_output_delay([0.25 * wait])?
+        g.set_path_delay(matrix_of(0.25 * wait))?
+        let (step, impulse, driven) = (g.step(grid)?, g.impulse(grid)?, g.simulate(matrix(count, 1, u), dt, [0.0, 0.0])?)
+        for k in 0..count {
+            let t = k.to_f64() * dt - wait
+            if !close(step.at(k, 0, 0), after_step(s, t), room) || !close(impulse.at(k, 0, 0), after_impulse(s, t), room) { return false }
+            let sum: f64 = 0.0
+            for j in 0..count { sum += (u[j] - if j > 0 { u[j - 1] } else { 0.0 }) * after_step(s, t - j.to_f64() * dt) }
+            if !close(driven.at(k, 0), sum, 4.0 * room) { return false }
+        }
+    }
+    // From a state, input delays do not matter.
+    let g = s.clone()
+    g.set_input_delay([0.7])?
+    g.set_output_delay([0.375])?
+    let (free, at_once) = (g.initial(x0, grid)?, s.initial(x0, grid)?)
+    let start = matrix(2, 1, x0)
+    for k in 0..count {
+        let t = k.to_f64() * dt
+        let late = if t < 0.375 { 0.0 } else { s.c.mul(flow(s.a, t - 0.375).0).mul(start).at(0, 0) }
+        if !close(at_once.at(k, 0, 0), s.c.mul(flow(s.a, t).0).mul(start).at(0, 0), room) || !close(free.at(k, 0, 0), late, room) { return false }
+    }
+    step_times_hold(s, step_of(s, .Until { end: 2.0 })?, 2.0)
+}
+
+priv fn step_of(s: System, grid: Grid) -> TimeResponse fails { Error } { s.step(grid)? }
+
+/// A grid of the model's own choice ends where asked, and its samples are right.
+priv fn step_times_hold(s: System, r: TimeResponse, end: f64) -> bool {
+    let times = r.times()
+    if times[0] != 0.0 || !close(times[times.len() - 1], end, 1e-14) { return false }
+    for k in 0..times.len() { if k % 20 == 0 && !close(r.at(k, 0, 0), after_step(s, times[k]), 1e-11) { return false } }
+    true
+}
+
+test "proof: step, impulse and free responses and held inputs, delayed or not, match e^(A t) for every continuous model with two states" {
+    proving.every_case("flows", Cases { count: 19683, holds: { at => (try flows_hold(at)).unwrap_or(false) }, words: { at => words_of(pair_of(0.0), at) } }).assert_proved()
+}
+
+priv fn sums_hold(at: u64) -> bool fails { Error } {
+    let s = model_of(pair_of(0.5), at)?
+    let (count, u) = (7u64, [1.0f64, -1.0, 2.0, 0.0, 3.0, 0.0, 0.0])
+    let (h, grid) = (terms(s, count), Grid.Every { dt: 0.5, count })
+    let g = late(s, 1, 1, 0)?
+    let ones = Vec.filled(count, 1.0f64)
+    if heard_all(s.step(grid)?) != convolved(h, ones) || heard_all(g.step(grid)?) != convolved(moved(h, 2), ones) { return false }
+    if heard_all(s.impulse(grid)?) != h || s.simulate(matrix(count, 1, u), 0.5, [0.0, 0.0])?.data != convolved(h, u) { return false }
+    let (x, want): (Matrix, Vec<f64>) = (matrix(2, 1, [1.0, -2.0]), [])
+    for _ in 0..count {
+        want.push(s.c.mul(x).at(0, 0))
+        x = s.a.mul(x)
+    }
+    // An answer to an input from a state is the sum of the two alone.
+    let both = s.simulate(matrix(count, 1, u), 0.5, [1.0, -2.0])?.data
+    let forced = convolved(h, u)
+    heard_all(s.initial([1.0, -2.0], grid)?) == want && heard_all(g.initial([1.0, -2.0], grid)?) == moved(want, 1) && both == [forced[k] + want[k] for k in 0..count]
+}
+
+test "proof: step, impulse and free responses and any input, delayed or not, are exact sums for every discrete model with two states" {
+    proving.every_case("sums", Cases { count: 19683, holds: { at => (try sums_hold(at)).unwrap_or(false) }, words: { at => words_of(pair_of(0.5), at) } }).assert_proved()
+}
+
+/// Every record of five samples from -2 to 2, as a step to each of four steady values.
+priv const RECORDS: u64 = 12500
+
+priv fn record_of(at: u64) -> (Vec<f64>, f64, f64) {
+    let d = proving.Digits.of(at)
+    let y = [d.between(-2, 2).to_f64() for _ in 0..5u64]
+    let which = d.next(4)
+    (y, if which == 2 { 1.0 } else { 0.0 }, [2.0f64, -1.0, -1.0, 0.0][which])
+}
+
+priv fn metrics_hold(at: u64) -> bool fails { Error } {
+    let (y, initial, steady) = record_of(at)
+    let limits = StepLimits { low: 0.25, high: 0.75, band: 0.5 }
+    let r = TimeResponse { dt: 0.5, count: 5, outputs: 1, inputs: 1, values: y.clone() }
+    let got = r.step_info(0, 0, initial, steady, limits)?
+    // As fractions of the step, which goes from 0 to 1; a step of no size is measured against 1, upwards.
+    let step = steady - initial
+    let part = [if step == 0.0 { v - initial } else { (v - initial) / step } for v in y]
+    let (most, least) = (part[0], part[0])
+    for v in part {
+        most = std.num.max(most, v)
+        least = std.num.min(least, v)
+    }
+    let first: u64 = 0
+    while part[first] != most { first += 1 }
+    if got.peak != y[first] || got.peak_time != first.to_f64() * 0.5 || got.steady != steady { return false }
+    let over = if step == 0.0 { 0.0 } else { 100.0 * std.num.max(most - 1.0, 0.0) }
+    if !close(got.overshoot, over, 1e-14) || !close(got.undershoot, 100.0 * std.num.max(-least, 0.0), 1e-14) { return false }
+    let quiet = 5u64
+    while quiet > 0 && (part[quiet - 1] - if step == 0.0 { 0.0 } else { 1.0 }).abs() <= 0.5 { quiet -= 1 }
+    let settled = if quiet == 5 { got.settling_time is .None } else { got.settling_time == .Some(quiet.to_f64() * 0.5) }
+    let rise = got.rise_time
+    let both_passed = step != 0.0 && most >= 0.75
+    if !both_passed { return settled && rise is .None }
+    let .Some(time) = rise else { return false }
+    settled && close(time, 0.5 * (passed_at(part, 0.75) - passed_at(part, 0.25)), 1e-14)
+}
+
+/// Where the straight lines between samples first reach `level`.
+priv fn passed_at(y: [f64], level: f64) -> f64 {
+    let k: u64 = 0
+    while y[k] < level { k += 1 }
+    if k == 0 { 0.0 } else { k.to_f64() - (y[k] - level) / (y[k] - y[k - 1]) }
+}
+
+test "proof: step metrics are right for every record of five samples from -2 to 2" {
+    proving.every_case("metrics", Cases { count: RECORDS, holds: { at => (try metrics_hold(at)).unwrap_or(false) }, words: { at => "${record_of(at)}" } }).assert_proved()
+}
+
+priv fn settled_steps_hold(at: u64) -> bool fails { Error } {
+    let s = both_at(at)?
+    let (p, got) = (plane_of(s.a), try s.step_info(.Automatic, StepLimits.usual()))
+    if !is_stable_plane(p, s.dt) { return got is .Err(Error.Unstable) }
+    let (m, end) = (got?[0], ratio_at(biquad(s), if s.dt == 0.0 { real(0.0) } else { real(1.0) }).re)
+    // The automatic grid is long enough to settle, but for a step of no size.
+    close(m.steady, end, 1e-13) && (m.settling_time is .Some(_) || end == 0.0)
+}
+
+test "proof: step metrics are given for exactly the stable models with two states, which settle where the gain at DC says" {
+    proving.every_case("settled", Cases { count: BOTH, holds: { at => (try settled_steps_hold(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
+}
+
+/// Periods of 1 to 12 half samples, at three sample times, each for 40 samples.
+priv fn waves_hold(at: u64) -> bool fails { Error } {
+    let d = proving.Digits.of(at)
+    let (halves, dt, k) = (d.next(12) + 1, [1.0f64, 0.25, 0.1][d.next(3)], d.next(40))
+    let (period, grid) = (0.5 * halves.to_f64() * dt, Grid.Every { dt, count: 40 })
+    // `into / halves` of a period has passed at sample k, after `turns` whole ones.
+    let (into, turns) = ((2 * k) % halves, 2 * k / halves)
+    let square: f64 = if 2 * into >= halves { 1.0 } else { 0.0 }
+    let pulse: f64 = if k > 0 && turns > 2 * (k - 1) / halves { 1.0 } else { 0.0 }
+    let sine = std.f64.sin(2.0 * std.f64.PI * into.to_f64() / halves.to_f64())
+    let (a, b, c) = (Wave.Square.sampled(period, grid)?, Wave.Pulse.sampled(period, grid)?, Wave.Sine.sampled(period, grid)?)
+    if a.0.at(k, 0) != square || b.0.at(k, 0) != pulse || (c.0.at(k, 0) - sine).abs() > 1e-13 || a.1 != dt { return false }
+    test_signal(.Square, period, dt, 40)?[k] == square && test_signal(.Pulse, period, dt, 40)?[k] == pulse && (test_signal(.Sine, period, dt, 40)?[k] - sine).abs() <= 1e-12
+}
+
+test "proof: sampled waves are right for every period up to six samples, whole or not" {
+    proving.every_case("waves", Cases { count: 1440, holds: { at => (try waves_hold(at)).unwrap_or(false) }, words: { at => "case digits ${at % 12 + 1} ${at / 12 % 3} ${at / 36}" } }).assert_proved()
+}

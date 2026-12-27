@@ -1,0 +1,125 @@
+/// Proofs by exhaustion about margins, bandwidth and sensitivity, against the roots of polynomials with whole coefficients.
+namespace controlsys
+
+/// The margins of the loop `r` by rising frequency: where its gain is 1, and where its response is real and negative.
+priv fn margins_by_roots(r: Biquad, dt: f64) -> (Vec<Crossover>, Vec<Crossover>) {
+    let (p, q) = (squared(r.over, dt), squared(r.under, dt))
+    let (gain, phase): (Vec<Crossover>, Vec<Crossover>) = ([], [])
+    let levels = real_roots([p[0] - q[0], p[1] - q[1], p[2] - q[2]])
+    if dt > 0.0 { levels = [levels[levels.len() - 1 - k] for k in 0..levels.len()] }
+    for x in levels {
+        // A zero on a pole is no crossing.
+        if q[0] + x * (q[1] + x * q[2]) == 0.0 { continue }
+        if frequency_of(x, dt) is .Some(w) {
+            let l = ratio_at(r, boundary(w, dt))
+            phase.push(Crossover { margin: std.f64.atan2(-l.im, -l.re) * 180.0 / std.f64.PI, frequency: w })
+        }
+    }
+    // The imaginary part of `over * conj(under)`, but for a factor that is zero only at the ends.
+    let (a, b, c, t, d) = (r.over[0], r.over[1], r.over[2], -r.under[1], r.under[2])
+    let turns: [f64; 3] = if dt == 0.0 { [b * d + c * t, -(b + a * t), 0.0] } else { [b * d - b + (c - a) * t, 2.0 * (a * d - c), 0.0] }
+    for x in real_roots(turns) {
+        if q[0] + x * (q[1] + x * q[2]) == 0.0 { continue }
+        if frequency_of(x, dt) is .Some(w) {
+            let l = ratio_at(r, boundary(w, dt))
+            if l.re < 0.0 && l.abs() > 1e-12 { gain.push(Crossover { margin: -20.0 * std.f64.log10(l.abs()), frequency: w }) }
+        }
+    }
+    if dt > 0.0 && quadratic(r.under, real(-1.0)).re != 0.0 {
+        let l = ratio_at(r, real(-1.0))
+        if l.re < 0.0 { gain.push(Crossover { margin: -20.0 * std.f64.log10(-l.re), frequency: std.f64.PI / dt }) }
+    }
+    (gain, phase)
+}
+
+/// Within what is left of a crossing that only touches, whose place is known to the root of the rounding.
+priv fn same_crossovers(got: [Crossover], want: [Crossover], around: f64) -> bool {
+    if got.len() != want.len() { return false }
+    for i in 0..got.len() {
+        let off = (got[i].margin - want[i].margin).abs()
+        if around > 0.0 { off = std.num.min(off, (off - around).abs()) }
+        if !(off <= 1e-5) || !((got[i].frequency - want[i].frequency).abs() <= 1e-7 * want[i].frequency) { return false }
+    }
+    true
+}
+
+/// The closed loop with negative feedback, by its characteristic polynomial. Nothing if the loop is algebraic.
+priv fn closed_plane(r: Biquad) -> Option<Plane> {
+    let first = r.over[0] + r.under[0]
+    if first == 0.0 { .None } else { .Some(Plane { t: -(r.over[1] + r.under[1]) / first, d: (r.over[2] + r.under[2]) / first }) }
+}
+
+priv fn margins_hold(at: u64) -> bool fails { Error } {
+    let s = both_at(at)?
+    let (r, got) = (biquad(s), try s.all_margins())
+    let .Some(closed_loop) = closed_plane(r) else { return got is .Err(Error.AlgebraicLoop) }
+    // The response at half the sampling frequency is asked for even where a pole is.
+    if s.dt > 0.0 && quadratic(r.under, real(-1.0)).re == 0.0 { return got is .Err(Error.AtPole) }
+    let m = got?
+    let nearest = Margin { gain: least(m.gain), phase: least(m.phase), stable: m.stable }
+    // Rounding turns a response of zero there into a margin of over 300 dB.
+    if s.dt > 0.0 && quadratic(r.over, real(-1.0)).re == 0.0 && !m.gain.is_empty() && m.gain[m.gain.len() - 1].margin > 300.0 { let _ = try m.gain.pop() }
+    let (gain, phase) = margins_by_roots(r, s.dt)
+    m.stable == is_stable_plane(closed_loop, s.dt) && same_crossovers(m.gain, gain, 0.0) && same_crossovers(m.phase, phase, 360.0) && s.margin()? == nearest
+}
+
+test "proof: every margin is found, and no other, for every loop with two states" {
+    proving.every_case("margins", Cases { count: BOTH, holds: { at => (try margins_hold(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
+}
+
+priv fn bandwidth_holds(at: u64) -> bool fails { Error } {
+    let s = both_at(at)?
+    let (r, dt, got) = (biquad(s), s.dt, try s.bandwidth(3.0))
+    let origin = quadratic(r.under, if dt == 0.0 { real(0.0) } else { real(1.0) }).re
+    if origin == 0.0 { return got is .Err(Error.PoleAtDc) }
+    let dc = quadratic(r.over, if dt == 0.0 { real(0.0) } else { real(1.0) }).re / origin
+    let level = dc * dc * std.f64.pow(10.0, -0.3)
+    let (p, q) = (squared(r.over, dt), squared(r.under, dt))
+    let want = std.f64.INFINITY
+    if dc != 0.0 {
+        for x in real_roots([p[0] - level * q[0], p[1] - level * q[1], p[2] - level * q[2]]) {
+            if (q[0] + x * (q[1] + x * q[2])).abs() < 1e-9 { continue }
+            if frequency_of(x, dt) is .Some(w) { want = std.num.min(want, w) }
+        }
+    }
+    let found = got?
+    found == want || (found - want).abs() <= 1e-9 * want
+}
+
+test "proof: the bandwidth is where the gain first falls by 3 dB, for every model with two states" {
+    proving.every_case("bandwidth", Cases { count: BOTH, holds: { at => (try bandwidth_holds(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
+}
+
+/// `S = under / (under + over)`, and `S + (skew - 1) / 2` whose largest gain is one over the size of the disk.
+priv fn disks_hold(at: u64) -> bool fails { Error } {
+    let s = both_at(at)?
+    let (r, dt) = (biquad(s), s.dt)
+    let .Some(closed_loop) = closed_plane(r) else { return (try s.disk_margin(0.0)) is .Err(Error.AlgebraicLoop) }
+    let below: [f64; 3] = [r.over[0] + r.under[0], r.over[1] + r.under[1], r.over[2] + r.under[2]]
+    for skew in [-1.0f64, 0.0, 0.5, 1.0] {
+        let m = s.disk_margin(skew)?
+        if !is_stable_plane(closed_loop, dt) {
+            if m.alpha != 0.0 || m.gain_low != 1.0 || m.gain_high != 1.0 || m.phase != 0.0 || m.sensitivity.gain != std.f64.INFINITY { return false }
+            continue
+        }
+        let half = 0.5 * (skew - 1.0)
+        let above: [f64; 3] = [r.under[0] + half * below[0], r.under[1] + half * below[1], r.under[2] + half * below[2]]
+        let (most, alpha) = (largest_square(squared(r.under, dt), squared(below, dt), dt).sqrt(), 1.0 / largest_square(squared(above, dt), squared(below, dt), dt).sqrt())
+        if !close(m.sensitivity.gain, most, 1e-9) || !close(m.alpha, alpha, 1e-8) { return false }
+        if alpha > 1e6 { continue }
+        // The factor f = (1 + a d) / (1 - b d) is at the edge of the disk where |(f - 1) / (a + b f)| = 1.
+        let (a, b) = (0.5 * alpha * (1.0 - skew), 0.5 * alpha * (1.0 + skew))
+        if m.gain_high.is_finite() && ((m.gain_high - 1.0) / (a + b * m.gain_high) - 1.0).abs() > 1e-7 || !m.gain_high.is_finite() && b < 1.0 - 1e-7 { return false }
+        if m.gain_low > 0.0 && ((1.0 - m.gain_low) / (a + b * m.gain_low) - 1.0).abs() > 1e-7 || m.gain_low == 0.0 && a < 1.0 - 1e-7 && b > -1.0 { return false }
+        let angle = m.phase * std.f64.PI / 180.0
+        if m.phase < 180.0 {
+            let turned = spot(std.f64.cos(angle), std.f64.sin(angle))
+            if (turned.sub(real(1.0)).abs() - turned.scale(b).add(real(a)).abs()).abs() > 1e-7 { return false }
+        } else if (a - b).abs() < 2.0 - 1e-7 { return false }
+    }
+    true
+}
+
+test "proof: disk margins and the largest sensitivity match their closed forms for every loop with two states" {
+    proving.every_case("disks", Cases { count: BOTH, holds: { at => (try disks_hold(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
+}

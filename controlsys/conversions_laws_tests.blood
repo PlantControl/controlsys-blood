@@ -1,0 +1,214 @@
+/// Proofs for polynomials, transfer functions, matrix functions, conversions between continuous and discrete time, and delays.
+namespace controlsys
+
+/// Every pair of polynomials with three coefficients of size up to 2, leading zeros and all.
+priv const PAIRS: u64 = 15625
+priv fn three_at(mut d: proving.Digits) -> [f64; 3] { [d.between(-2, 2).to_f64(), d.between(-2, 2).to_f64(), d.between(-2, 2).to_f64()] }
+priv fn poly_words(at: u64) -> str {
+    let d = proving.Digits.of(at)
+    let (p, q) = (three_at(mut d), three_at(mut d))
+    "${p[0]} ${p[1]} ${p[2]} and ${q[0]} ${q[1]} ${q[2]}"
+}
+
+/// Without leading zeros.
+priv fn without_leading(p: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for v in p { if v != 0.0 || !out.is_empty() { out.push(v) } }
+    out
+}
+
+priv fn polys_hold(at: u64) -> bool fails { Error } {
+    let d = proving.Digits.of(at)
+    let (p, q) = (three_at(mut d), three_at(mut d))
+    let (a, b, x) = (Poly.of(p)?, Poly.of(q)?, spot(0.5, 1.5))
+    let product = times_poly(p, q)
+    if a.mul(b).coefficients() != without_leading(product) || a.add(3.0, b).coefficients() != without_leading([p[k] + 3.0 * q[k] for k in 0u64..3]) || a.scale(-2.0).coefficients() != without_leading([-2.0 * v for v in p]) { return false }
+    if a.derivative().coefficients() != without_leading([2.0 * p[0], p[1]]) || a.is_zero() != without_leading(p).is_empty() || a.degree() != std.num.max(without_leading(p).len(), 1) - 1 || a.at(x) != quadratic(p, x) { return false }
+    // A quartic's roots, multiplied out, give it back; so many as its degree.
+    let whole = a.mul(b)
+    if whole.is_zero() { return true }
+    let roots = whole.roots()?
+    if roots.len() != whole.degree() { return false }
+    let (back, lead) = (Poly.from_roots(roots)?.coefficients(), whole.coefficients())
+    for k in 0..lead.len() { if (back[k] * lead[0] - lead[k]).abs() > 1e-12 * total(matrix(1, lead.len(), lead)) { return false } }
+    true
+}
+
+test "proof: polynomials are added, multiplied and factored right, for every pair up to degree 2 and size 2" {
+    proving.every_case("polys", Cases { count: PAIRS, holds: { at => (try polys_hold(at)).unwrap_or(false) }, words: { at => poly_words(at) } }).assert_proved()
+}
+
+/// The first polynomial over the second, as fractions, as zeros, poles and a gain, and as models, there and back.
+priv fn fractions_hold(at: u64) -> bool fails { Error } {
+    let d = proving.Digits.of(at)
+    let (p, q) = (three_at(mut d), three_at(mut d))
+    let made = try TransferFunction.single(p, q, 0.5)
+    if without_leading(q).is_empty() { return made is .Err(_) }
+    let (f, z) = (made?, spot(0.75, 2.5))
+    let (want, is_proper) = (quadratic(p, z).div(quadratic(q, z)), without_leading(p).len() <= without_leading(q).len())
+    let near = 1e-12 * std.num.max(1.0, want.abs())
+    let zeros = f.zpk()?
+    if f.is_proper() != is_proper || f.response_at(z)?[0].sub(want).abs() > near || zeros.response_at(z)?[0].sub(want).abs() > near || zeros.transfer_function()?.response_at(z)?[0].sub(want).abs() > near { return false }
+    let g = f.descriptor()?
+    if g.response_at(z)?[0].sub(want).abs() > near || g.is_proper()? != is_proper { return false }
+    let (one, other) = (try f.system(), try zeros.system())
+    if !is_proper { return one is .Err(Error.Improper) && other is .Err(Error.Improper) }
+    let (s, t) = (one?, other?)
+    // Two channels of one row with one denominator share their states, as those of one column do.
+    let pair = [Fraction { num: Poly.of(p)?, den: Poly.of(q)? }, Fraction { num: Poly.of([1.0])?, den: Poly.of(q)? }]
+    let (row, column) = (TransferFunction.of(1, 2, pair.to_vec(), 0.5)?.system()?, TransferFunction.of(2, 1, pair.to_vec(), 0.5)?.system()?)
+    let next = real(1.0).div(quadratic(q, z))
+    for r in [row.response_at(z)?, column.response_at(z)?] { if r[0].sub(want).abs() > near || r[1].sub(next).abs() > near { return false } }
+    let size = without_leading(q).len() - 1
+    row.states() == size && column.states() == size && s.states() <= size && s.dt == 0.5 && s.response_at(z)?[0].sub(want).abs() <= near && t.response_at(z)?[0].sub(want).abs() <= near && s.transfer_function()?.response_at(z)?[0].sub(want).abs() <= near
+}
+
+test "proof: transfer functions keep their response in every form, for every pair of polynomials up to degree 2 and size 2" {
+    proving.every_case("fractions", Cases { count: PAIRS, holds: { at => (try fractions_hold(at)).unwrap_or(false) }, words: { at => poly_words(at) } }).assert_proved()
+}
+
+/// Exponentials against the closed form, and logarithms back from them wherever the angle stays within half a turn.
+priv fn exponentials_hold(at: u64) -> bool fails { Error } {
+    let d = proving.Digits.of(at)
+    let a = small(mut d, 2, 2, 4)
+    let (e, want) = (expm(a)?, flow(a, 1.0).0)
+    let near = 1e-13 * std.num.max(1.0, total(want)) * std.num.max(1.0, total(a))
+    if total(e.add(-1.0, want)) > near { return false }
+    let p = plane_of(a)
+    if p.d - 0.25 * p.t * p.t >= 9.8 { return true }
+    let back = logm(want)?
+    // Undoing `e^a` cannot do better than its rounding against its smallest part.
+    let blur = 1e-14 * total(want) * total(want) / std.f64.exp(p.t)
+    if blur > 1e-6 { return true }
+    total(back.add(-1.0, a)) <= 1e-12 * (1.0 + total(a)) + 10.0 * blur
+}
+
+test "proof: matrix exponentials and logarithms match their closed forms, for every 2 x 2 matrix of size up to 4" {
+    proving.every_case("exponentials", Cases { count: 6561, holds: { at => (try exponentials_hold(at)).unwrap_or(false) }, words: { at => "${at}" } }).assert_proved()
+}
+/// `(e^x - 1) / x`.
+priv fn swelling(x: dblas.Complex) -> dblas.Complex {
+    if x.abs() < 1e-5 { x.scale(0.5).add(real(1.0)) } else { spot(std.f64.exp(x.re) * std.f64.cos(x.im) - 1.0, std.f64.exp(x.re) * std.f64.sin(x.im)).div(x) }
+}
+
+/// The conversions that the older proof leaves out, for a sample of 0.5.
+priv fn samples_hold(at: u64) -> bool fails { Error } {
+    let (s, dt, z) = (both_at(at)?, 0.5f64, spot(0.25, 1.5))
+    let (r, one) = (biquad(s), Matrix.identity(2))
+    let (grown, held) = flow(s.a, dt)
+
+    // The impulse response at the samples, times dt.
+    let taps = terms(s.c2d(dt, .Impulse)?, 4)
+    let x = s.b.clone()
+    for k in 0u64..4 {
+        if (taps[k] - dt * s.c.mul(x).at(0, 0)).abs() > 1e-13 * std.num.max(1.0, total(x)) && k > 0 || k == 0 && taps[0] != 0.0 && (taps[0] - dt * s.c.mul(s.b).at(0, 0)).abs() > 1e-13 { return false }
+        x = grown.mul(x)
+    }
+
+    // A ramp that starts now: the next state is what integrating (1 - t / dt) and t / dt times each input gives.
+    let ramp = s.c2d(dt, .FirstOrderHold)?
+    let steps = s.c2d_states(dt, .FirstOrderHold)?
+    let (kept, shift) = (part(steps, 0, 0, 2, 2), part(steps, 0, 2, 2, 1))
+    let (gauss, shares) = ([-0.9061798459386640f64, -0.5384693101056831, 0.0, 0.5384693101056831, 0.9061798459386640], [0.2369268850561891f64, 0.4786286704993665, 0.5688888888888889, 0.4786286704993665, 0.2369268850561891])
+    let late = Matrix.zeros(2, 1)
+    for i in 0u64..4 { for j in 0u64..5 {
+        let t = 0.125 * (i.to_f64() + 0.5 + 0.5 * gauss[j])
+        late = late.add(0.0625 * shares[j] * t / dt, flow(s.a, dt - t).0.mul(s.b))
+    } }
+    let early = held.mul(s.b).add(-1.0, late)
+    // x1 = E x0 + early u0 + late u1, where the model's state is x + shift u.
+    if total(kept.add(-1.0, one)) != 0.0 || total(shift.add(1.0, late)) > 1e-14 || total(ramp.a.add(-1.0, grown)) > 1e-13 { return false }
+    if total(ramp.b.add(-1.0, early).add(-1.0, grown.mul(late))) > 1e-13 || (ramp.d.at(0, 0) - s.d.at(0, 0) - s.c.mul(late).at(0, 0)).abs() > 1e-13 { return false }
+
+    // The bilinear map that is exact at 1.5 rad/s.
+    let beta = 1.5 / std.f64.tan(0.375)
+    let warped = s.c2d(dt, .TustinAt { frequency: 1.5 })?
+    let want = exactly_at(s, z.sub(real(1.0)).div(z.add(real(1.0))).scale(beta))
+    if warped.response_at(z)?[0].sub(want).abs() > 1e-12 * std.num.max(1.0, want.abs()) { return false }
+
+    // Matched: poles and zeros where e^(r dt) takes them, and the gain at DC, or that of the first power there.
+    let (roots, core) = (try s.c2d(dt, .Matched), s.zpk()?.channel(0, 0))
+    let sampled = roots?
+    let extra: u64 = if core.poles.len() >= 2 && core.zeros.len() == 0 { 1 } else { 0 }
+    let (gain, over, under) = (real(core.gain), real(1.0), real(1.0))
+    for p in core.poles {
+        gain = gain.mul(swelling(p.scale(dt)).scale(dt))
+        under = under.mul(z.sub(real(1.0).add(swelling(p.scale(dt)).mul(p.scale(dt)))))
+    }
+    for q in core.zeros {
+        gain = gain.div(swelling(q.scale(dt)).scale(dt))
+        over = over.mul(z.sub(real(1.0).add(swelling(q.scale(dt)).mul(q.scale(dt)))))
+    }
+    if extra == 1 { over = over.mul(z.add(real(1.0)).scale(0.5)) }
+    // Rounding makes a pair of a double pole, whose model is then so badly scaled that `zpk` finds nothing in it.
+    if r.under[1] * r.under[1] != 4.0 * r.under[2] && sampled.zpk()?.channel(0, 0).poles.len() != core.poles.len() { return false }
+    let expect = gain.mul(over).div(under)
+    if sampled.response_at(z)?[0].sub(expect).abs() > 1e-9 * std.num.max(1.0, expect.abs()) { return false }
+
+    // To another sample time and by the same hold: the model that sampling with it at once gives.
+    let (twice, direct) = (s.c2d(dt, .ZeroOrderHold)?.d2d(1.0, .ZeroOrderHold)?, s.c2d(1.0, .ZeroOrderHold)?)
+    twice.dt == 1.0 && total(twice.a.add(-1.0, direct.a)) <= 1e-12 && total(twice.b.add(-1.0, direct.b)) <= 1e-12
+}
+
+test "proof: impulse, ramp, warped and matched samples and changes of sample time are right, for every model with two states" {
+    proving.every_case("samples", Cases { count: 19683, holds: { at => (try samples_hold(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
+}
+
+/// Delays of up to five samples, whole or not, by filters and by states; and a Smith predictor, whose loop is that of the plant without
+/// its delay, but for the delay after it.
+priv fn lags_hold(at: u64) -> bool fails { Error } {
+    let s = both_at(at)?
+    let (z, dt, c) = (spot(0.75, 2.5), s.dt, scalar(0.25, 1.0, 1.0, 0.5, s.dt)?)
+    let g = s.clone()
+    let (tau, whole) = (if dt == 0.0 { 0.25f64 } else { 2.0 }, real(1.0))
+    g.set_input_delay([tau])?
+    g.set_output_delay([2.0 * tau])?
+    let lag = if dt == 0.0 { spot(std.f64.exp(-3.0 * tau * z.re) * std.f64.cos(3.0 * tau * z.im), -std.f64.exp(-3.0 * tau * z.re) * std.f64.sin(3.0 * tau * z.im)) } else {
+        let v = z.mul(z)
+        whole.div(v.mul(v).mul(v))
+    }
+    let (h, k) = (exactly_at(s, z), real(1.0).div(z.sub(real(0.25))).add(real(0.5)))
+    if g.response_at(z)?[0].sub(h.mul(lag)).abs() > 1e-12 * std.num.max(1.0, h.abs()) { return false }
+    let predictor = try smith_predictor(c, g)
+    let l = h.mul(k)
+    // The predictor has a loop of its own around the plant's direct gain.
+    if 1.0 + 0.5 * s.d.at(0, 0) == 0.0 { return predictor is .Err(_) }
+    let q = predictor?.response_at(z)?[0]
+    let closed_loop = q.mul(h).mul(lag).div(whole.add(q.mul(h).mul(lag)))
+    if closed_loop.sub(l.div(whole.add(l)).mul(lag)).abs() > 1e-10 * std.num.max(1.0, closed_loop.abs()) { return false }
+    if dt == 0.0 { return true }
+    let states = g.absorb_delay([.All])?
+    let half = g.absorb_delay([.Input])?
+    states.states() == 8 && !states.has_delay() && half.states() == 4 && half.output_delay() == [4.0] && terms(states, 9) == moved(terms(s, 9), 6)
+}
+
+test "proof: delays, delays as states and Smith predictors have the response they stand for, for every model with two states" {
+    proving.every_case("delays", Cases { count: BOTH, holds: { at => (try lags_hold(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
+}
+
+/// Filters in place of a delay: every order of Pade up to 10 and every Thiran filter for delays of up to 8 samples in steps of a sixteenth.
+/// Both pass all frequencies alike, and match the delay near DC as closely as their order says.
+priv fn filters_hold(at: u64) -> bool fails { Error } {
+    if at < 60 {
+        let (order, tau) = (at % 10 + 1, [0.1f64, 0.5, 1.0, 2.0, 7.0, 100.0][at / 10])
+        let f = pade_delay(tau, order)?
+        for w in [0.0f64, 0.3, 2.0, 11.0] { if (f.response_at(spot(0.0, w / tau))?[0].abs() - 1.0).abs() > 1e-10 { return false } }
+        // The error of e^-x is x^(2 n + 1) (n! / (2 n)!)^2 / (2 n + 1) at first.
+        let share: f64 = 1.0
+        for k in order + 1..2 * order + 1 { share *= k.to_f64() }
+        let off = f.response_at(spot(0.0, 1.0 / tau))?[0].sub(spot(std.f64.cos(1.0), -std.f64.sin(1.0))).abs()
+        return f.states() == order && f.is_stable()? && off <= 1.3 / (share * share * (2 * order + 1).to_f64()) + 1e-12
+    }
+    let late = (at - 59).to_f64() / 16.0
+    let f = thiran_delay(late * 0.5, 0.5)?
+    for w in [0.0f64, 0.4, 1.7, 3.0] { if (f.response_at(boundary(w, 1.0))?[0].abs() - 1.0).abs() > 1e-10 { return false } }
+    if !f.is_stable()? || f.states().to_f64() > late + 1.0 { return false }
+    let slope = 1e-4f64
+    let there = f.response_at(boundary(slope, 1.0))?[0]
+    if (std.f64.atan2(there.im, there.re) + late * slope).abs() > 1e-9 { return false }
+    if late.floor() == late { terms(f, 10) == [if k.to_f64() == late { 1.0 } else { 0.0 } for k in 0u64..10] } else { true }
+}
+
+test "proof: Pade and Thiran filters pass every frequency alike and match the delay near DC, for every order up to 10 and delay up to 8 samples" {
+    proving.every_case("filters", Cases { count: 188, holds: { at => (try filters_hold(at)).unwrap_or(false) }, words: { at => "${at}" } }).assert_proved()
+}

@@ -1,0 +1,152 @@
+/// Proofs by exhaustion about Nyquist counts, root loci, zeros, damping, passivity and sensitivities, for whole coefficients.
+namespace controlsys
+
+priv fn counts_hold(at: u64) -> bool fails { Error } {
+    let s = both_at(at)?
+    let (r, dt, got) = (biquad(s), s.dt, try s.nyquist([0.7]))
+    let .Some(p) = closed_plane(r) else { return got is .Err(Error.AlgebraicLoop) }
+    // Rounding may move a double pole on the boundary to either side.
+    if is_marginal_plane(p, dt) && p.t * p.t == 4.0 * p.d { return true }
+    if is_marginal_plane(p, dt) { return got is .Err(Error.AtPole) }
+    let (n, before, after) = (got?, strays(plane_of(s.a), dt), strays(p, dt))
+    n.open_unstable == before && n.closed_unstable == after && n.encirclements == after.to_i64() - before.to_i64() && n.curve.at(0, 0, 0).sub(ratio_at(r, boundary(0.7, dt))).abs() < 1e-12
+}
+
+test "proof: unstable poles and turns of the Nyquist curve are counted exactly for every loop with two states" {
+    proving.every_case("counts", Cases { count: BOTH, holds: { at => (try counts_hold(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
+}
+
+/// Zeros are the roots of the numerator, those of hidden states included.
+priv fn roots_hold(at: u64) -> bool fails { Error } {
+    let s = both_at(at)?
+    let (r, z) = (biquad(s), s.zeros()?)
+    let over: Vec<f64> = []
+    for v in r.over { if v != 0.0 || !over.is_empty() { over.push(v) } }
+    if over.is_empty() { if z.rank != 0 { return false } } else {
+        let made: Vec<dblas.Complex> = [real(1.0)]
+        for x in z.finite {
+            let next = [real(0.0) for _ in 0..made.len() + 1]
+            for i in 0..made.len() {
+                next[i] = next[i].add(made[i])
+                next[i + 1] = next[i + 1].sub(made[i].mul(x))
+            }
+            made = move next
+        }
+        if z.rank != 1 || made.len() != over.len() { return false }
+        for i in 0..made.len() { if made[i].sub(real(over[i] / over[0])).abs() > 1e-12 { return false } }
+    }
+    let (p, sum, product) = (plane_of(s.a), real(0.0), real(1.0))
+    for v in s.damping()? {
+        sum = sum.add(v.pole)
+        product = product.mul(v.pole)
+        // The pole again from how fast it decays and turns.
+        if v.pole.abs() < 1e-300 {
+            if s.dt == 0.0 && (v.ratio != -1.0 || v.frequency != 0.0) || s.dt > 0.0 && (v.ratio != 1.0 || v.frequency != std.f64.INFINITY) { return false }
+            continue
+        }
+        let rate = -v.ratio * v.frequency
+        let turn = (std.num.max(0.0, 1.0 - v.ratio * v.ratio)).sqrt() * v.frequency
+        let size = if s.dt == 0.0 { v.pole.re } else { std.f64.ln(v.pole.abs()) / s.dt }
+        let angle = if s.dt == 0.0 { v.pole.im.abs() } else { std.f64.atan2(v.pole.im, v.pole.re).abs() / s.dt }
+        if v.frequency > 1e-12 && (!close(rate, size, 1e-12) || (turn - angle).abs() > 1e-7) { return false }
+        if size.abs() > 1e-12 && !close(v.time_constant * size, -1.0, 1e-12) { return false }
+    }
+    sum.sub(real(p.t)).abs() < 1e-13 && product.sub(real(p.d)).abs() < 1e-13
+}
+
+test "proof: zeros, rank and the damping of every pole are right for every model with two states" {
+    proving.every_case("roots", Cases { count: BOTH, holds: { at => (try roots_hold(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
+}
+
+/// Branches carry the closed-loop poles, and part where the gain has no slope along the real axis.
+priv fn loci_hold(at: u64) -> bool fails { Error } {
+    let s = both_at(at)?
+    let (r, gains) = (biquad(s), [0.0f64, 0.3, 2.5])
+    let l = s.root_locus(gains)?
+    for k in 0..3u64 {
+        let (first, x, y) = (1.0 + gains[k] * r.over[0], l.branches[0][k], l.branches[1][k])
+        let (t, d) = (-(r.under[1] + gains[k] * r.over[1]) / first, (r.under[2] + gains[k] * r.over[2]) / first)
+        if x.add(y).sub(real(t)).abs() > 1e-13 * std.num.max(1.0, t.abs()) || x.mul(y).sub(real(d)).abs() > 1e-13 * std.num.max(1.0, d.abs()) { return false }
+    }
+    if true_order(s) < 2 { return true }
+    let degree: u64 = if r.over[0] != 0.0 { 2 } else if r.over[1] != 0.0 { 1 } else { 0 }
+    if l.poles.len() != 2 || l.zeros.len() != degree || l.asymptotes.len() != 2 - degree || l.departures.len() != 2 || l.arrivals.len() != degree { return false }
+    if degree == 1 && !close(l.centroid ?? 1e9, r.over[2] / r.over[1] - r.under[1], 1e-12) || degree == 0 && !close(l.centroid ?? 1e9, -0.5 * r.under[1], 1e-12) || degree == 2 && l.centroid is .Some(_) { return false }
+    // Far away the loop is `-first / s^(2 - degree)`, which is -1 / k there.
+    let first = if degree == 1 { r.over[1] } else { r.over[2] }
+    for angle in l.asymptotes {
+        let turned = (2 - degree).to_f64() * angle
+        if (std.f64.cos(turned) + if first > 0.0 { 1.0 } else { -1.0 }).abs() > 1e-12 { return false }
+    }
+    let (n, m) = (r.over, r.under)
+    let want: Vec<f64> = []
+    // over' under - over under', whose cubic term cancels.
+    for x in real_roots([n[1] * m[2] - n[2] * m[1], 2.0 * (n[0] * m[2] - n[2] * m[0]), n[0] * m[1] - n[1] * m[0]]) {
+        let (above, below) = (quadratic(n, real(x)).re, quadratic(m, real(x)).re)
+        if above * below <= 1e-12 && x != 0.0 { want.push(x) }
+    }
+    // Rounding can hide a double pole or zero at the origin, and add a point as far away as 1e15 where one lies at infinity.
+    let got = [x for x in l.breaks if x.abs() > 1e-6 && x.abs() < 1e12]
+    if got.len() != want.len() { return false }
+    for i in 0..want.len() { if (got[i] - want[i]).abs() > 1e-7 { return false } }
+    true
+}
+
+test "proof: root loci follow the closed-loop poles, with the right breaks and asymptotes, for every loop with two states" {
+    proving.every_case("loci", Cases { count: BOTH, holds: { at => (try loci_hold(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
+}
+
+priv fn there(r: Biquad, w: f64, dt: f64, value: f64) -> bool { close(ratio_at(r, boundary(w, dt)).re, value, 1e-12) }
+
+/// Passivity on a grid is a real part that is nowhere negative there, and sensitivities are `1 / (1 + L)` and `L / (1 + L)`.
+priv fn sides_hold(at: u64) -> bool fails { Error } {
+    let s = both_at(at)?
+    let (r, omega, p) = (biquad(s), [0.0f64, 0.4, 1.0, 2.0], plane_of(s.a))
+    let got = try s.sampled_passivity(omega, 0.0)
+    if !is_stable_plane(p, s.dt) { if !(got is .Err(Error.Unstable)) { return false } } else {
+        let least = std.f64.INFINITY
+        for w in omega { least = std.num.min(least, ratio_at(r, boundary(w, s.dt)).re) }
+        let ok = match got? {
+            .Violated { omega, least: found } => least < 1e-13 && close(found, least, 1e-12) && there(r, omega, s.dt, least),
+            .HeldOnGrid { omega, least: found, points } => least > -1e-13 && close(found, least, 1e-12) && there(r, omega, s.dt, least) && points == 4,
+        }
+        if !ok && least.abs() > 1e-13 { return false }
+    }
+    let c = scalar(0.5, 1.0, 1.0, 2.0, s.dt)?
+    let made = try sensitivities(s, c)
+    // 1 + 2 d is never zero for whole d.
+    let four = made?
+    let z = spot(0.25, 1.5)
+    let l = ratio_at(r, z).mul(real(1.0).div(z.sub(real(0.5))).add(real(2.0)))
+    let (one, rest) = (real(1.0).div(real(1.0).add(l)), l.div(real(1.0).add(l)))
+    for (t, want) in [(four.output.clone(), one), (four.input.clone(), one), (four.output_complement.clone(), rest), (four.input_complement.clone(), rest)] {
+        let found = try t.response_at(z)
+        // A response of 0 has no relative error, and may be refused for that.
+        if want.abs() == 0.0 && found is .Err(.Inaccurate { .. }) { continue }
+        if found?[0].sub(want).abs() > 1e-11 * std.num.max(1.0, want.abs()) { return false }
+    }
+    true
+}
+
+test "proof: passivity on a grid and sensitivities match the response for every model with two states" {
+    proving.every_case("sides", Cases { count: BOTH, holds: { at => (try sides_hold(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
+}
+
+/// Every response of two inputs and outputs whose parts are -1, 0 or 1, at one frequency. The least eigenvalue of its Hermitian part
+/// `[a, h; h^*, b]` is `(a + b) / 2 - sqrt((a - b)^2 / 4 + |h|^2)`.
+priv fn pairs_hold(at: u64) -> bool fails { Error } {
+    let d = proving.Digits.of(at)
+    let v = [spot(d.between(-1, 1).to_f64(), d.between(-1, 1).to_f64()) for _ in 0..4]
+    let r = FrequencyResponse.of([1.5], 2, 2, v, 0.0)?
+    let h = v[1].add(v[2].conj()).scale(0.5)
+    let (a, b) = (v[0].re, v[3].re)
+    let least = 0.5 * (a + b) - std.f64.sqrt(0.25 * (a - b) * (a - b) + h.re * h.re + h.im * h.im)
+    match r.passivity(0.5 + 1e-9)? {
+        .Violated { omega, least: found } => omega == 1.5 && least < -0.5 && (found - least).abs() < 1e-13,
+        .HeldOnGrid { omega, least: found, points } => omega == 1.5 && points == 1 && least >= -0.5 - 1e-8 && (found - least).abs() < 1e-13,
+    }
+}
+
+test "proof: passivity of every measured response of size 2 x 2 with parts of -1, 0 and 1 is decided by its least eigenvalue" {
+    proving.every_case("pairs", Cases { count: 6561, holds: { at => (try pairs_hold(at)).unwrap_or(false) }, words: { at => "${at}" } }).assert_proved()
+}

@@ -1,0 +1,135 @@
+/// Proofs for H2 and H-infinity synthesis and the weights that go with it.
+namespace controlsys
+
+/// The least H2 norm is the least mean cost of LQG, which `regulates` pins, and the norm that is given is worked out from the controller.
+priv fn least_h2_holds(at: u64) -> bool fails { Error } {
+    let (s, r2) = (both_at(at)?, std.f64.sqrt(2.0))
+    if is_negated(s) { return true }
+    // The cost [2 0 0; 0 1 .5; 0 .5 2] and the noise [1 0 .5; 0 2 0; .5 0 1] as squares of these.
+    let (paid, given) = (matrix(3, 3, [r2, 0.0, 0.0, 0.0, 1.0, 0.5, 0.0, 0.0, std.f64.sqrt(1.75)]), matrix(3, 3, [1.0, 0.0, 0.0, 0.0, r2, 0.0, 0.5, 0.0, std.f64.sqrt(0.75)]))
+    let (c1, d12, b1, d21) = (part(paid, 0, 0, 3, 2), part(paid, 0, 2, 3, 1), part(given, 0, 0, 2, 3), part(given, 2, 0, 1, 3))
+    let p = System.of(s.a.clone(), beside(b1, s.b), stacked(c1, s.c), blocks(Matrix.zeros(3, 3), d12, d21, s.d), s.dt)?
+    let got = try h2_synthesis(p, 1, 1)
+    if !can_be_stable(s.a, s.b, s.dt) || !can_be_stable(s.a.transpose(), s.c.transpose(), s.dt) { return got is .Err(_) }
+    let (cost, noise) = (costs(), noises())
+    let k = s.lqr(part(cost, 0, 0, 2, 2), part(cost, 2, 2, 1, 1), .Some(part(cost, 0, 2, 2, 1)))?
+    let f = kalman_gain(s.a, Matrix.identity(2), s.c, Matrix.zeros(1, 2), part(noise, 0, 0, 2, 2), part(noise, 2, 2, 1, 1), .Some(part(noise, 0, 2, 2, 1)), domain(s))?
+    let (now, pay, unknown) = if s.dt == 0.0 { (0.0f64, 2.0f64, k.gain.mul(f.x).mul(k.gain.transpose()).at(0, 0)) } else { at_present(s, k.x, s.b, k.gain, f.x) }
+    let closing = (1.0 - now * s.d.at(0, 0)).abs()
+    if got is .Err(Error.AlgebraicLoop) { return closing < 1e-12 }
+    let least = trace_of(k.x.mul(part(noise, 0, 0, 2, 2))) + pay * unknown
+    let design = got?
+    // The states of the loop are those of the plant and as many again.
+    design.closed_loop.is_stable()? && design.closed_loop.states() == 4 && (design.norm * design.norm / least - 1.0).abs() < 1e-8 * std.num.max(1.0, 1.0 / closing)
+}
+
+test "proof: H2 designs have the least norm there can be, for every continuous model with two states" {
+    proving.every_case("h2", Cases { count: 19683, holds: { at => (try least_h2_holds(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
+}
+
+test "proof: H2 designs have the least norm there can be, for every discrete model with two states" {
+    proving.every_case("h2", Cases { count: 19683, holds: { at => (try least_h2_holds(at + 19683)).unwrap_or(false) }, words: { at => both_words(at + 19683) } }).assert_proved()
+}
+
+/// The solution at least 0 of `2 a x + c^2 - (b^2 - g^2 / bound^2) x^2 = 0` that makes the loop stable, if there is one.
+priv fn game_value(a: f64, b: f64, c: f64, g: f64, bound: f64) -> Option<f64> {
+    let over = b * b - g * g / (bound * bound)
+    let inside = a * a + over * c * c
+    if inside <= 0.0 { return .None }
+    if a < 0.0 { .Some(c * c / (inside.sqrt() - a)) } else if over > 0.0 { .Some((a + inside.sqrt()) / over) } else { .None }
+}
+
+/// `x' = a x + b1 w1 + b2 u`, `z = [c1 x; u]` and `y = c2 x + w2 + d u`, in continuous time or after a bilinear map, which keeps norms.
+priv const GAMES: u64 = 5120
+priv fn game_at(at: u64) -> ([f64; 6], bool) {
+    let d = proving.Digits.of(at)
+    let (a, b1, b2, c1, c2) = (d.between(-2, 2), d.between(-1, 2), d.between(-1, 2), d.between(-1, 2), d.between(-1, 2))
+    ([a.to_f64(), b1.to_f64(), b2.to_f64(), c1.to_f64(), c2.to_f64(), d.next(2).to_f64()], d.next(2) == 1)
+}
+
+priv fn game_words(at: u64) -> str {
+    let (v, sampled) = game_at(at)
+    "a ${v[0]}, b ${v[1]} ${v[2]}, c ${v[3]} ${v[4]}, d ${v[5]}, sampled ${sampled}"
+}
+
+priv fn game_holds(at: u64) -> bool fails { Error } {
+    let (v, sampled) = game_at(at)
+    let (a, b1, b2, c1, c2, d) = (v[0], v[1], v[2], v[3], v[4], v[5])
+    let (b, c, through) = (matrix(1, 3, [b1, 0.0, b2]), matrix(3, 1, [c1, 0.0, c2]), matrix(3, 3, [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, d]))
+    // s = (z - 1) / (z + 1) gives (z - (1 + a) / (1 - a))^-1, which has no place for a pole at 1.
+    if sampled && a == 1.0 { return true }
+    let (root, by) = (std.f64.sqrt(2.0), 1.0 / (1.0 - a))
+    let p = if sampled { System.of(matrix(1, 1, [(1.0 + a) * by]), b.scale(root * by), c.scale(root * by), through.add(by, c.mul(b)), 0.5)? } else { System.of(matrix(1, 1, [a]), b, c, through, 0.0)? }
+    let got = try hinf_synthesis(p, 1, 1)
+    if a > 0.0 && (b2 == 0.0 || c2 == 0.0) || a == 0.0 && (b2 * c2 == 0.0 || b1 * c1 == 0.0) { return got is .Err(_) }
+    let (low, high) = (0.0f64, 1e4f64)
+    for _ in 0..80 {
+        let middle = 0.5 * (low + high)
+        let won = if game_value(a, b2, c1, b1, middle) is .Some(x) && game_value(a, c2, b1, c1, middle) is .Some(y) { x * y < middle * middle } else { false }
+        if won { high = middle } else { low = middle }
+    }
+    let r = got?
+    let room = 1e-7 + 3e-6 * high
+    r.closed_loop.is_stable()? && r.peak.gain <= r.bound && r.peak.gain >= high - room && r.bound <= high + room && (r.closed_loop.hinf_norm()?.gain - r.peak.gain).abs() <= 1e-9 * (1.0 + high)
+}
+
+test "proof: H-infinity designs come within a few millionths of the least norm, for every small plant with one state" {
+    proving.every_case("games", Cases { count: GAMES, holds: { at => (try game_holds(at)).unwrap_or(false) }, words: { at => game_words(at) } }).assert_proved()
+}
+
+/// Every way to leave out some of three weights, each of its own kind, around every model with two states.
+priv fn weighted_holds(at: u64) -> bool fails { Error } {
+    let g = both_at(at)?
+    let (which, z) = (at / 3 % 7 + 1, spot(0.75, 2.5))
+    let (error, control, output) = (scalar(-0.5, 1.0, 2.0, 0.5, g.dt)?, System.gain(matrix(1, 1, [3.0]), g.dt)?, scalar(0.25, 1.0, -1.0, 2.0, g.dt)?)
+    let p = weighted_plant(g, Weights { error: if which % 2 == 1 { .Some(error.clone()) } else { .None }, control: if which / 2 % 2 == 1 { .Some(control) } else { .None }, output: if which >= 4 { .Some(output.clone()) } else { .None } })?
+    let (l, one) = (ratio_at(biquad(g), z), real(1.0))
+    let want: Vec<dblas.Complex> = []
+    if which % 2 == 1 { for v in [one, l.scale(-1.0)] { want.push(v.mul(error.response_at(z)?[0])) } }
+    if which / 2 % 2 == 1 { for v in [0.0f64, 3.0] { want.push(real(v)) } }
+    if which >= 4 { for v in [real(0.0), l] { want.push(v.mul(output.response_at(z)?[0])) } }
+    for v in [one, l.scale(-1.0)] { want.push(v) }
+    let got = p.response_at(z)?
+    if got.len() != want.len() { return false }
+    for i in 0..got.len() { if got[i].sub(want[i]).abs() > 1e-12 * std.num.max(1.0, want[i].abs()) { return false } }
+    true
+}
+
+test "proof: weighted plants have the response of the loop they stand for, for every model with two states" {
+    proving.every_case("weighted", Cases { count: BOTH, holds: { at => (try weighted_holds(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
+}
+
+/// Every pair of ends and gain between them out of eleven sizes and signs, two frequencies, orders up to 5, and both domains.
+priv const WEIGHTS: u64 = 12100
+priv fn weight_at(at: u64) -> (f64, f64, f64, f64, u64, f64) {
+    let (d, ends) = (proving.Digits.of(at), [-100.0f64, -8.0, -2.0, -0.5, -0.01, 0.0, 0.01, 0.5, 2.0, 8.0, 100.0])
+    let (low, high) = (ends[d.next(11)], ends[d.next(11)])
+    let gain = [0.1f64, 1.0, 1.5, 4.0, 50.0][d.next(5)]
+    (low, [0.3f64, 2.0][d.next(2)], gain, high, d.next(5) + 1, if d.next(2) == 0 { 0.0 } else { 0.5 })
+}
+
+priv fn weight_words(at: u64) -> str {
+    let (low, frequency, gain, high, order, dt) = weight_at(at)
+    "from ${low} to ${high}, ${gain} at ${frequency}, order ${order}, dt ${dt}"
+}
+
+priv fn weight_holds(at: u64) -> bool fails { Error } {
+    let (low, frequency, gain, high, order, dt) = weight_at(at)
+    let got = try weighting(low, frequency, gain, high, dt, order)
+    let between = low.abs() < gain && gain < high.abs() || low.abs() > gain && gain > high.abs()
+    if !between || order > 1 && low * high < 0.0 { return got is .Err(Error.InvalidWeight) }
+    let w = got?
+    let (start, end) = (w.response_at(real(if dt == 0.0 { 0.0 } else { 1.0 }))?[0], if dt == 0.0 { real(w.d.at(0, 0)) } else { w.response_at(real(-1.0))?[0] })
+    if start.sub(real(low)).abs() > 1e-11 * std.num.max(1.0, low.abs()) || end.sub(real(high)).abs() > 1e-11 * std.num.max(1.0, high.abs()) { return false }
+    if !close(w.response_at(boundary(frequency, dt))?[0].abs(), gain, 1e-11) || w.states() != order || !w.is_stable()? { return false }
+    // Butterworth poles and zeros: |w|^2 = (low^2 + high^2 v) / (1 + v), with v a power of the frequency's square.
+    let (at_dt, warp) = (1.7 * frequency, if dt == 0.0 { 1.7f64 } else { std.f64.tan(0.85 * frequency * dt) / std.f64.tan(0.5 * frequency * dt) })
+    if at_dt * dt >= 3.0 { return true }
+    let v = (low * low - gain * gain) / (gain * gain - high * high) * std.f64.pow(warp, 2.0 * order.to_f64())
+    let size = std.f64.sqrt((low * low + high * high * v) / (1.0 + v))
+    close(w.response_at(boundary(at_dt, dt))?[0].abs(), size, 1e-10)
+}
+
+test "proof: weights have the gains asked for at both ends and in between, and stay stable, for every pair of ends up to order 5" {
+    proving.every_case("weights", Cases { count: WEIGHTS, holds: { at => (try weight_holds(at)).unwrap_or(false) }, words: { at => weight_words(at) } }).assert_proved()
+}

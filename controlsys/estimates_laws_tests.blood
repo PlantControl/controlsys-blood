@@ -1,0 +1,174 @@
+/// Proofs for estimators, LQG and designs for samples of continuous models, over every model with two states and entries of -1, 0 and 1.
+namespace controlsys
+
+/// `(z - m)^-1 v` for a matrix with two rows, by Cramer's rule.
+priv fn resolved(m: Matrix, z: dblas.Complex, v: Matrix) -> [dblas.Complex; 2] {
+    let p = plane_of(m)
+    let under = z.mul(z).sub(z.scale(p.t)).add(real(p.d))
+    let (mv, far) = (m.mul(v), z.sub(real(p.t)))
+    [far.scale(v.at(0, 0)).add(real(mv.at(0, 0))).div(under), far.scale(v.at(1, 0)).add(real(mv.at(1, 0))).div(under)]
+}
+
+priv fn weighed_by(k: Matrix, x: [dblas.Complex; 2]) -> dblas.Complex { x[0].scale(k.at(0, 0)).add(x[1].scale(k.at(0, 1))) }
+
+/// The estimator and the regulator do what their equations say, for a fixed pair of gains.
+priv fn estimator_holds(at: u64) -> bool fails { Error } {
+    let s = both_at(at)?
+    let (k, l, d) = (matrix(1, 2, [0.5, 2.0]), matrix(2, 1, [1.0, -1.5]), s.d.at(0, 0))
+    let (seen, z) = (s.a.add(-1.0, l.mul(s.c)), spot(0.75, 2.5))
+    let (from_u, from_y) = (resolved(seen, z, s.b.add(-d, l)), resolved(seen, z, l))
+    let e = s.estimator(l, [], [0])?.response_at(z)?
+    let want = [weighed_by(s.c, from_u).add(real(d)), weighed_by(s.c, from_y), from_u[0], from_y[0], from_u[1], from_y[1]]
+    for i in 0..6 { if e[i].sub(want[i]).abs() > 1e-13 { return false } }
+    let blind = s.estimator(l, [0], [])?.response_at(z)?
+    for i in 0..3 { if blind[i].sub(want[2 * i + 1]).abs() > 1e-13 { return false } }
+    let r = s.regulator(k, l)?.response_at(z)?[0]
+    r.add(weighed_by(k, from_y).div(real(1.0).add(weighed_by(k, from_u)))).abs() < 1e-11
+}
+
+test "proof: estimators and regulators have the response their equations say, for every model with two states" {
+    proving.every_case("estimator", Cases { count: BOTH, holds: { at => (try estimator_holds(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
+}
+
+/// Weights and noise that leave no direction free, so that only what can be moved and seen decides whether there is an answer. The input is
+/// weighed together with the second state, and the noise in the output is correlated with that in the first.
+priv fn costs() -> Matrix { matrix(3, 3, [2.0, 0.0, 0.0, 0.0, 1.0, 0.5, 0.0, 0.5, 2.0]) }
+priv fn noises() -> Matrix { matrix(3, 3, [1.0, 0.0, 0.5, 0.0, 2.0, 0.0, 0.5, 0.0, 1.0]) }
+
+/// The gain on what the present measurement adds, and the variance of the best input that is left unknown with it, beyond what the whole state
+/// would tell.
+priv fn at_present(s: System, x: Matrix, b: Matrix, k: Matrix, p: Matrix) -> (f64, f64, f64) {
+    let (noise, pay) = (noises(), 2.0 + b.transpose().mul(x).mul(b).at(0, 0))
+    let on_noise = part(b.transpose().mul(x), 0, 0, 1, 2).scale(1.0 / pay)
+    let (qn, nn, on_states) = (part(noise, 0, 0, 2, 2), part(noise, 0, 2, 2, 1), part(k, 0, 0, 1, 2))
+    let seen = on_states.mul(p).mul(s.c.transpose()).add(1.0, on_noise.mul(nn)).at(0, 0)
+    let gain = seen / (1.0 + s.c.mul(p).mul(s.c.transpose()).at(0, 0))
+    (gain, pay, on_states.mul(p).mul(on_states.transpose()).at(0, 0) - gain * seen)
+}
+
+/// The controller has the response of an estimator and gains that both solve their equations; without a reference its mean cost, from the
+/// covariance of the states of the loop, is the least there can be.
+priv fn regulates_best(at: u64) -> bool fails { Error } {
+    let s = both_at(at)?
+    if is_negated(s) { return true }
+    lqg_made(s, .Regulate, .Before)? && (s.dt == 0.0 || lqg_made(s, .Regulate, .Now)?)
+}
+
+priv fn tracks_well(at: u64, measured: Measured) -> bool fails { Error } {
+    let s = both_at(at)?
+    if is_negated(s) { return true }
+    lqg_made(s, .Track { weight: matrix(1, 1, [1.0]) }, measured)? && lqg_made(s, .TrackError { weight: matrix(1, 1, [1.0]) }, measured)?
+}
+
+priv fn lqg_made(s: System, task: Task, measured: Measured) -> bool fails { Error } {
+    let (cost, noise, dt, d) = (costs(), noises(), s.dt, s.d.at(0, 0))
+    let tracks = !(task is .Regulate)
+    let got = try s.lqg(cost, noise, task, measured)
+    if measured == .Now && dt == 0.0 { return got is .Err(_) }
+    let steers = if tracks { can_be_steady(s) } else { can_be_stable(s.a, s.b, dt) }
+    if !steers || !can_be_stable(s.a.transpose(), s.c.transpose(), dt) { return got is .Err(_) }
+    let (q, r, cross) = (part(cost, 0, 0, 2, 2), matrix(1, 1, [2.0]), part(cost, 0, 2, 2, 1))
+    let (qn, rn, nn) = (part(noise, 0, 0, 2, 2), matrix(1, 1, [1.0]), part(noise, 0, 2, 2, 1))
+    if got is .Err(Error.AlgebraicLoop) {
+        let k = if tracks { s.lqi(diagonal(q, matrix(1, 1, [1.0])), r, .Some(stacked(cross, Matrix.zeros(1, 1))))? } else { s.lqr(q, r, .Some(cross))? }
+        let f = kalman_gain(s.a, Matrix.identity(2), s.c, Matrix.zeros(1, 2), qn, rn, .Some(nn), domain(s))?
+        let (now, _, _) = at_present(s, k.x, if tracks { with_integrator(s).1 } else { s.b.clone() }, k.gain, f.x)
+        return measured == .Now && (1.0 - now * d).abs() < 1e-12
+    }
+    let c = got?
+    let (k, l) = (c.regulator.gain.clone(), c.filter.gain.clone())
+    let (a, b) = if tracks { with_integrator(s) } else { (s.a.clone(), s.b.clone()) }
+    let sound = if tracks { regulates(c.regulator, a, b, diagonal(q, matrix(1, 1, [1.0])), r, stacked(cross, Matrix.zeros(1, 1)), dt) } else { regulates(c.regulator, a, b, q, r, cross, dt) }
+    if !sound || !regulates(of_dual(c.filter), s.a.transpose(), s.c.transpose(), qn, rn, nn, dt) { return false }
+    let (now, pay, unknown) = if measured == .Now { at_present(s, c.regulator.x, b, k, c.filter.x) } else { (0.0f64, 2.0 + (if dt == 0.0 { 0.0 } else { b.transpose().mul(c.regulator.x).mul(b).at(0, 0) }), 0.0f64) }
+    let (z, seen, on_states) = (spot(0.75, 2.5), s.a.add(-1.0, l.mul(s.c)), part(k, 0, 0, 1, 2).add(-now, s.c))
+    let over = real(1.0 - now * d).add(weighed_by(on_states, resolved(seen, z, s.b.add(-d, l))))
+    let of_y = weighed_by(on_states, resolved(seen, z, l)).add(real(now)).div(over).scale(-1.0)
+    let found = c.controller.response_at(z)?
+    let near = 1e-9 * std.num.max(1.0, total(k) * total(l)) * std.num.max(1.0, 1.0 / over.abs())
+    if tracks {
+        let of_error = real(-k.at(0, 2) * if dt == 0.0 { 1.0 } else { dt }).div(z.sub(real(if dt == 0.0 { 0.0 } else { 1.0 }))).div(over)
+        if task is .TrackError { .. } { return found[0].sub(of_error.sub(of_y)).abs() < near }
+        return found[0].sub(of_error).abs() < near && found[1].sub(of_y.sub(of_error)).abs() < near
+    }
+    if found[0].sub(of_y).abs() > near { return false }
+    let spread = if measured == .Now { unknown } else { part(k, 0, 0, 1, 2).mul(c.filter.x).mul(part(k, 0, 0, 1, 2).transpose()).at(0, 0) }
+    let least = trace_of(c.regulator.x.mul(qn)) + pay * spread
+    let mean = mean_cost(s, c.controller)?
+    (mean - least).abs() <= 1e-8 * least * std.num.max(1.0, 1.0 / (1.0 - now * d).abs())
+}
+
+priv fn trace_of(m: Matrix) -> f64 {
+    let sum = 0.0f64
+    for i in 0..m.rows { sum += m.at(i, i) }
+    sum
+}
+
+/// The mean cost of the loop of a plant and a controller with two states each.
+priv fn mean_cost(s: System, k: System) -> f64 fails { Error } {
+    let (d, now) = (s.d.at(0, 0), k.d.at(0, 0))
+    let e = 1.0 / (1.0 - now * d)
+    // The input from the states of both and the noise in the output, and then the output.
+    let u = beside(beside(s.c.scale(e * now), k.c.scale(e)), matrix(1, 1, [e * now]))
+    let y = beside(beside(s.c, Matrix.zeros(1, 2)), matrix(1, 1, [1.0])).add(d, u)
+    let next = stacked(beside(beside(s.a, Matrix.zeros(2, 2)), Matrix.zeros(2, 1)).add(1.0, s.b.mul(u)), beside(beside(Matrix.zeros(2, 2), k.a), Matrix.zeros(2, 1)).add(1.0, k.b.mul(y)))
+    let enter = beside(stacked(Matrix.identity(2), Matrix.zeros(2, 2)), part(next, 0, 4, 4, 1))
+    let (a, driven) = (part(next, 0, 0, 4, 4), enter.mul(noises()).mul(enter.transpose()))
+    let level = driven.add(1.0, driven.transpose()).scale(0.5)
+    let spread = if s.dt == 0.0 { lyap(a, level)? } else { dlyap(a, level)? }
+    let shown = stacked(beside(Matrix.identity(2), Matrix.zeros(2, 3)), u)
+    trace_of(costs().mul(shown).mul(diagonal(spread, matrix(1, 1, [if s.dt == 0.0 { 0.0 } else { 1.0 }]))).mul(shown.transpose()))
+}
+
+test "proof: LQG controllers have the least mean cost there can be, for every continuous model with two states" {
+    proving.every_case("lqg", Cases { count: 19683, holds: { at => (try regulates_best(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
+}
+
+test "proof: LQG controllers have the least mean cost there can be, for every discrete model with two states" {
+    proving.every_case("lqg", Cases { count: 19683, holds: { at => (try regulates_best(at + 19683)).unwrap_or(false) }, words: { at => both_words(at + 19683) } }).assert_proved()
+}
+
+test "proof: LQG controllers that track have the response their equations say, for every continuous model with two states" {
+    proving.every_case("track", Cases { count: 19683, holds: { at => (try tracks_well(at, .Before)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
+}
+
+test "proof: LQG controllers that track from past measurements have the response their equations say, for every discrete model with two states" {
+    proving.every_case("track", Cases { count: 19683, holds: { at => (try tracks_well(at + 19683, .Before)).unwrap_or(false) }, words: { at => both_words(at + 19683) } }).assert_proved()
+}
+
+test "proof: LQG controllers that track from the present measurement have the response their equations say, for every discrete model with two states" {
+    proving.every_case("track now", Cases { count: 19683, holds: { at => (try tracks_well(at + 19683, .Now)).unwrap_or(false) }, words: { at => both_words(at + 19683) } }).assert_proved()
+}
+
+/// `e^(a t)` and `e^(a t)` integrated times `b`, over a sample of 0.5, and the integral of `m^T w m` for `m = [e^(a t), integral; 0, 1]`, by
+/// Gauss's rule in four parts, which is exact but for rounding for matrices this small.
+priv fn over_sample(a: Matrix, b: Matrix, w: Matrix) -> (Matrix, Matrix, Matrix) {
+    let (places, shares) = ([-0.9061798459386640f64, -0.5384693101056831, 0.0, 0.5384693101056831, 0.9061798459386640], [0.2369268850561891f64, 0.4786286704993665, 0.5688888888888889, 0.4786286704993665, 0.2369268850561891])
+    let sum = Matrix.zeros(3, 3)
+    for i in 0..4 { for j in 0..5 {
+        let (grown, held) = flow(a, 0.125 * (i.to_f64() + 0.5 + 0.5 * places[j]))
+        let m = blocks(grown, held.mul(b), Matrix.zeros(1, 2), matrix(1, 1, [1.0]))
+        sum = sum.add(0.0625 * shares[j], m.transpose().mul(w).mul(m))
+    } }
+    let (grown, held) = flow(a, 0.5)
+    (grown, held.mul(b), sum)
+}
+
+/// Between samples 0.5 apart the cost and the noise go on as in the continuous model.
+priv fn sampled_holds(at: u64) -> bool fails { Error } {
+    let (s, dt) = (both_at(at)?, 0.5f64)
+    let g = s.d.at(0, 0)
+    let (q, r, cross) = (s.c.transpose().mul(s.c), matrix(1, 1, [2.0 + g * g]), s.c.transpose().scale(g))
+    let got = try s.lqrd(dt, q, r, .Some(cross.clone()))
+    let (a, b, w) = over_sample(s.a, s.b, blocks(q, cross, cross.transpose(), r))
+    if !can_be_stable(s.a, s.b, 0.0) || hides_swing(s.a, s.c, 0.0) { if !(got is .Err(_)) { return false } } else if !regulates(got?, a, b, part(w, 0, 0, 2, 2), part(w, 2, 2, 1, 1), part(w, 0, 2, 2, 1), dt) { return false }
+    let filter = try s.kalman_sampled(dt, matrix(1, 1, [3.0]), matrix(1, 1, [2.0]))
+    if g != 0.0 { return filter is .Err(Error.NotInvertible) }
+    let (back, _, noise) = over_sample(s.a.transpose(), Matrix.zeros(2, 1), diagonal(s.b.mul(s.b.transpose()).scale(3.0), Matrix.zeros(1, 1)))
+    if !can_be_stable(s.a.transpose(), s.c.transpose(), 0.0) || hides_swing(s.a.transpose(), s.b.transpose(), 0.0) { return filter is .Err(_) }
+    regulates(of_dual(filter?), back, s.c.transpose(), part(noise, 0, 0, 2, 2), matrix(1, 1, [2.0 / dt]), Matrix.zeros(2, 1), dt)
+}
+
+test "proof: regulators and filters for samples of every continuous model with two states are those of its cost and noise between them" {
+    proving.every_case("sampled", Cases { count: 19683, holds: { at => (try sampled_holds(at)).unwrap_or(false) }, words: { at => both_words(at) } }).assert_proved()
+}
