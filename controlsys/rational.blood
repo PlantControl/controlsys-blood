@@ -389,8 +389,10 @@ priv fn link(p: Factor, zeros: Option<Factor>, dt: f64) -> System fails { Error 
             c2 = gap.re
         }
     }
-    let a = if twist == 0.0 { matrix2(p.first.re, 0.0, 1.0, q.re) } else { matrix2(q.re, -twist, twist, q.re) }
-    let shown = if twist == 0.0 { c2 } else { c2 / twist }
+    // Not by the twist, which is next to nothing for a double pole that rounding has split.
+    let by = if twist == 0.0 { 1.0 } else { p.first.abs() }
+    let a = matrix2(p.first.re, -twist / by * twist, by, q.re)
+    let shown = c2 / by
     System.of(a, Matrix { rows: 2, cols: 1, data: [1.0, 0.0] }, Matrix { rows: 1, cols: 2, data: [c1, shown] }, Matrix { rows: 1, cols: 1, data: [d] }, dt)?
 }
 

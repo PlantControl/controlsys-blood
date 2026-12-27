@@ -131,8 +131,8 @@ priv fn settled_steps_hold(at: u64) -> bool fails { Error } {
     let (p, got) = (plane_of(s.a), try s.step_info(.Automatic, StepLimits.usual()))
     if !is_stable_plane(p, s.dt) { return got is .Err(Error.Unstable) }
     let (m, end) = (got?[0], ratio_at(biquad(s), if s.dt == 0.0 { real(0.0) } else { real(1.0) }).re)
-    // The automatic grid is long enough to settle, but for a step of no size, and at times a discrete double pole.
-    close(m.steady, end, 1e-13) && (m.settling_time is .Some(_) || end == 0.0 || s.dt > 0.0 && p.t * p.t == 4.0 * p.d)
+    // The automatic grid is long enough to settle, but for a step of no size.
+    close(m.steady, end, 1e-13) && (m.settling_time is .Some(_) || end == 0.0)
 }
 
 test "proof: step metrics are given for exactly the stable models with two states, which settle where the gain at DC says" {

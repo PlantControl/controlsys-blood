@@ -95,16 +95,7 @@ almost no stable discrete models, and few cases with two inputs. Both were added
 - `dgecon` and `dpocon` estimate the reciprocal condition number as LAPACK does, and may call a matrix better conditioned than it is. For
   `[2 0 2; 0 2 0; 2 0 3]` `dpocon` gives 0.4 where the exact value is 0.08.
 - `minimal_realization` compares responses at sampled frequencies, not at all of them.
-- `all_margins` and `margin` fail with `AtPole` for a discrete loop with a pole at -1, though its margins exist. `pidtune` then says
-  `Unattainable` for such plants, where a controller may exist.
-- `all_margins` may report a gain margin of over 300 dB for a discrete loop, at a frequency where the response is 0.
-- `step_info` with `.Automatic` may stop before a discrete model with a double pole has settled, and then gives no settling time.
-- `pidtune` and `tune_pid` without a crossover fail with `AlgebraicLoop`, `AtPole` or `Inaccurate` for some plants that could be tuned: those with a
-  direct gain of -1, and those with a pole that swings forever where the search looks.
+- `all_margins` leaves out gain margins of over 300 dB, which rounding cannot tell from a response of 0.
 - `pidtune` does not try both signs for a plant with a double zero at DC, and may miss the one that works.
-- `c2d` with `.Matched` and `Zpk.system` make a badly scaled model of a double pole whose copies differ by rounding. Its response is right, but
-  `zpk` and `transfer_function` then give 0 for it.
-- `split`, `system`, `poles` and `transfer_function` may refuse a descriptor model with algebraic equations and a pole at 0 as `Inaccurate`. This happens
-  to 2840 of the 5448 such models in the proof.
 - A response that is 0 but for rounding may be refused as `Inaccurate`, and `hankel_singular_values` fails with `NotMinimal` for a model whose
   response is constant.

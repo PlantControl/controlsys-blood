@@ -252,8 +252,14 @@ priv fn Descriptor.separated(g: Descriptor) -> Split fails { Error } {
 
     let .Some(back) = solve(core, beside(Matrix.identity(rest), b2)) else { fail .Singular }
     let a = part(back, 0, 0, rest, rest)
+    let (least, grown) = (100.0 * n.to_f64() * EPS, norm1(a))
     for i in 0..rest { a.data[i * (rest + 1)] += from }
-    let model = computed(move a, part(back, 0, rest, rest, m), k2.scale(-1.0), move direct, given.dt)?
+    // What rounding leaves of a 0 would pass for a slow pole, or for a state that has an effect.
+    a = cleared(a, least * grown)
+    let (into, shown) = (part(back, 0, rest, rest, m), k2.scale(-1.0))
+    for j in 0..m { put(mut into, 0, j, cleared(part(into, 0, j, rest, 1), least * grown * norm1(part(b, 0, j, n, 1)))) }
+    for i in 0..k.rows { put(mut shown, i, 0, cleared(part(shown, i, 0, 1, rest), least * total(part(k, i, 0, 1, n)))) }
+    let model = computed(move a, move into, move shown, move direct, given.dt)?
     model.names.input = given.names.input.clone()
     model.names.output = given.names.output.clone()
     Split { proper: model, rest: [powers[i].clone() for i in 1..powers.len()] }

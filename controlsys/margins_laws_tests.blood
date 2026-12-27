@@ -53,12 +53,8 @@ priv fn margins_hold(at: u64) -> bool fails { Error } {
     let s = both_at(at)?
     let (r, got) = (biquad(s), try s.all_margins())
     let .Some(closed_loop) = closed_plane(r) else { return got is .Err(Error.AlgebraicLoop) }
-    // The response at half the sampling frequency is asked for even where a pole is.
-    if s.dt > 0.0 && quadratic(r.under, real(-1.0)).re == 0.0 { return got is .Err(Error.AtPole) }
     let m = got?
     let nearest = Margin { gain: least(m.gain), phase: least(m.phase), stable: m.stable }
-    // Rounding turns a response of zero on the unit circle into a margin of over 300 dB.
-    if s.dt > 0.0 { m.gain = [g for g in m.gain if !(g.margin > 300.0 && ratio_at(r, boundary(g.frequency, s.dt)).abs() < 1e-14)] }
     let (gain, phase) = margins_by_roots(r, s.dt)
     m.stable == is_stable_plane(closed_loop, s.dt) && same_crossovers(m.gain, gain, 0.0) && same_crossovers(m.phase, phase, 360.0) && s.margin()? == nearest
 }

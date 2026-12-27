@@ -145,8 +145,7 @@ priv fn samples_hold(at: u64) -> bool fails { Error } {
         over = over.mul(z.sub(real(1.0).add(swelling(q.scale(dt)).mul(q.scale(dt)))))
     }
     if extra == 1 { over = over.mul(z.add(real(1.0)).scale(0.5)) }
-    // Rounding makes a pair of a double pole, whose model is then so badly scaled that `zpk` finds nothing in it.
-    if r.under[1] * r.under[1] != 4.0 * r.under[2] && sampled.zpk()?.channel(0, 0).poles.len() != core.poles.len() { return false }
+    if sampled.zpk()?.channel(0, 0).poles.len() != core.poles.len() { return false }
     let expect = gain.mul(over).div(under)
     if sampled.response_at(z)?[0].sub(expect).abs() > 1e-9 * std.num.max(1.0, expect.abs()) { return false }
 

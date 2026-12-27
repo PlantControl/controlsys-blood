@@ -3,6 +3,8 @@ namespace controlsys
 
 /// Time constants an automatic grid covers.
 priv const TIME_CONSTANTS: f64 = 7.0
+/// How near two poles must be, relative to their size, to count as one that rounding has split.
+priv const SAME_POLE: f64 = 1e-6
 /// The longest automatic grid, in time and in samples after the first.
 priv const LONGEST: f64 = 10000.0
 priv const MOST_STEPS: f64 = 100000.0
@@ -148,7 +150,8 @@ priv fn sample_times(s: System, grid: Grid, delay: f64) -> (f64, u64) fails { Er
     let unit = if s.is_continuous() { 1.0f64 } else { s.dt }
     // The horizon of each pole, and the size of the fastest.
     let (settle, grow, fastest) = (0.0f64, std.f64.INFINITY, 0.0f64)
-    for p in s.poles()? {
+    let poles = s.poles()?
+    for p in poles {
         let size = p.abs()
         if !s.is_continuous() && size == 0.0 { continue }
         let rate = if s.is_continuous() { p.re } else { std.f64.ln(size) / s.dt }
@@ -156,7 +159,9 @@ priv fn sample_times(s: System, grid: Grid, delay: f64) -> (f64, u64) fails { Er
         if speed <= 1e-10 { continue }
         fastest = std.num.max(fastest, speed)
         if rate > 1e-10 * speed { grow = std.num.min(grow, TIME_CONSTANTS / rate) }
-        settle = std.num.max(settle, TIME_CONSTANTS / if rate.abs() > 1e-10 * speed && rate < 0.0 { -rate } else { speed })
+        // Poles in one place decay later, by about as much again for each.
+        let together = [q for q in poles if q.sub(p).abs() <= SAME_POLE * size].len().to_f64()
+        settle = std.num.max(settle, together * TIME_CONSTANTS / if rate.abs() > 1e-10 * speed && rate < 0.0 { -rate } else { speed })
     }
     if fastest == 0.0 { settle = if s.is_continuous() { 1.0f64 } else { 100.0 * s.dt } }
     let end = match grid {

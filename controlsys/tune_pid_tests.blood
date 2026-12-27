@@ -188,3 +188,13 @@ test "a controller with a single gain finds the crossover that gives the margin"
     assert m.stable
     for c in m.phase { assert c.margin.abs() >= 43.5 }
 }
+
+test "a plant whose own loop is algebraic can still be tuned" {
+    let plant = System.of(matrix(2, 2, [0.0, 1.0, 2.0, 2.0]), matrix(2, 1, [0.0, 1.0]), matrix(1, 2, [-3.0, -3.0]), matrix(1, 1, [-1.0]), 0.5)?
+    assert (try { let _ = plant.all_margins()?; false } catch { e => e == Error.AlgebraicLoop })
+    for k in [plant.pidtune(.PDF)?, plant.tune_pid(.PDF)?.controller] {
+        let m = tuned_loop(k, plant)?
+        assert m.stable && !m.phase.is_empty()
+        for c in m.phase { assert c.margin.abs() >= 55.0 }
+    }
+}

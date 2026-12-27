@@ -83,13 +83,23 @@ pub fn System.pidtune(s: System, kind: PidKind, crossover: Option<f64> = .None, 
     if phase_margin is .Some(m) && (kind == PidKind.P || kind == PidKind.I) { places = p.crossovers_with(kind, m, signs, places)? }
     for w in places {
         for sign in signs {
-            let .Some(k) = p.placed(kind, w, margin, sign)? else { continue }
-            if phase_margin is .Some(m) && !((p.margin_at(k, w)? - m).abs() <= 0.5) { continue }
-            if p.judged(k)? is .Some(j) && holds(j, margin - OTHER_SLACK, false, MOST_SENSITIVITY) { return k }
+            let found = try p.sound_at(kind, w, margin, phase_margin, sign)
+            if found is .Err(e) && !is_passing(e) { fail e }
+            if found is .Ok(.Some(k)) { return k }
         }
     }
     fail .Unattainable
 }
+
+/// The design of `pidtune` at `w`, if its loop is as it promises.
+priv fn Subject.sound_at(p: Subject, kind: PidKind, w: f64, margin: f64, phase_margin: Option<f64>, sign: f64) -> Option<Pid> fails { Error } {
+    let .Some(k) = p.placed(kind, w, margin, sign)? else { return .None }
+    if phase_margin is .Some(m) && !((p.margin_at(k, w)? - m).abs() <= 0.5) { return .None }
+    if p.judged(k)? is .Some(j) && holds(j, margin - OTHER_SLACK, false, MOST_SENSITIVITY) { .Some(k) } else { .None }
+}
+
+/// Whether a failure is about one crossover, such as a pole there, and says nothing of the next.
+priv fn is_passing(e: Error) -> bool { e is .AtPole || e is .AlgebraicLoop || e is .Inaccurate { .. } }
 
 /// Searches the controllers whose loop has gain 1 at `crossover` and a phase margin within 3 degrees of `phase_margin`, or
 /// failing that the least margin above, for the one that suits `focus` best. All have gains of one sign, keep the
@@ -226,8 +236,10 @@ priv fn Subject.crossovers_with(p: Subject, kind: PidKind, margin: f64, signs: [
 
 /// By how many degrees the margin of a controller with a single gain is above `margin` at the crossover `w`.
 priv fn Subject.excess(p: Subject, kind: PidKind, w: f64, margin: f64, sign: f64) -> Option<f64> fails { Error } {
-    let .Some(k) = p.placed(kind, w, margin, sign)? else { return .None }
-    .Some(p.margin_at(k, w)? - margin)
+    try {
+        let .Some(k) = p.placed(kind, w, margin, sign)? else { return .None }
+        .Some(p.margin_at(k, w)? - margin)
+    } catch { e => if is_passing(e) { .None } else { fail e } }
 }
 
 priv fn default_crossover(p: Subject, margin: f64) -> f64 fails { Error } {
@@ -238,7 +250,11 @@ priv fn default_crossover(p: Subject, margin: f64) -> f64 fails { Error } {
     }
     let limit = if s.is_continuous() { std.f64.INFINITY } else { std.f64.PI / s.dt }
     let start = integrating_crossover(s)? ?? std.f64.INFINITY
-    if !start.is_finite() { for c in s.all_margins()?.phase { if c.frequency < limit { start = std.num.min(start, c.frequency) } } }
+    if !start.is_finite() {
+        let own = try s.all_margins()
+        if own is .Err(e) && !is_passing(e) { fail e }
+        if own is .Ok(m) { for c in m.phase { if c.frequency < limit { start = std.num.min(start, c.frequency) } } }
+    }
     if !start.is_finite() {
         let settles = try { s.dc_gain()?.at(0, 0) != 0.0 } catch {
             Error.PoleAtDc => false,
@@ -414,7 +430,7 @@ priv fn lead_over(k: Pid, w: f64, phase: f64, time: f64) -> f64 {
     std.f64.atan2(c.im, c.re) - phase
 }
 
-/// None if the loop cannot be closed, or a model shows it to be unstable.
+/// None if the loop cannot be closed, a model shows it to be unstable, or its margins cannot be told.
 priv fn Subject.judged(p: Subject, k: Pid) -> Option<LoopReport> fails { Error } {
     let .Some(s) = p.model else { return p.judged_by_samples(k)? }
     try {
@@ -423,9 +439,7 @@ priv fn Subject.judged(p: Subject, k: Pid) -> Option<LoopReport> fails { Error }
         if !closed.is_stable()? { return .None }
         .Some(LoopReport { margins: open.all_margins()?, sensitivity: closed.peak_gain()? })
     } catch {
-        Error.AlgebraicLoop => .None,
-        Error.AtPole => .None,
-        e => fail e,
+        e => if is_passing(e) { .None } else { fail e },
     }
 }
 
@@ -460,7 +474,9 @@ priv fn Subject.tuned(p: Subject, kind: PidKind, crossover: Option<f64>, phase_m
     let any = phase_margin is .None && (kind == PidKind.P || kind == PidKind.I)
     for w in places {
         for sign in signs {
-            if p.best_at(kind, w, sign, margin, any, MOST_SENSITIVITY, focus, weights)? is .Some(t) { return t.clone() }
+            let found = try p.best_at(kind, w, sign, margin, any, MOST_SENSITIVITY, focus, weights)
+            if found is .Err(e) && (crossover is .Some(_) || !is_passing(e)) { fail e }
+            if found is .Ok(.Some(t)) { return t.clone() }
         }
     }
     if crossover is .Some(w) {

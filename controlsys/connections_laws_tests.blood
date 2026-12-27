@@ -76,9 +76,12 @@ priv fn pencils_hold(at: u64) -> bool fails { Error } {
     if degree_of(under) < 0 { return parts is .Err(_) }
     if is_negated(s) { return true }
     let h = quadratic(over, z).div(quadratic(under, z))
-    // A pole at 0 comes out as one near it, which `split` may then refuse, and so may a response of 0 be.
+    // A response of 0 may be refused as inaccurate.
     let is_nothing = over[0] == 0.0 && over[1] == 0.0 && over[2] == 0.0
-    if is_nothing || under[2] == 0.0 && parts is .Err(Error.Inaccurate { .. }) { return is_nothing || is_near(g.response_at(z)?, [h], 1e-11) }
+    if is_nothing {
+        let own = try g.response_at(z)
+        return own is .Err(Error.Inaccurate { .. }) || is_near(own?, [h], 1e-11)
+    }
     let made = parts?
     let (sum, power) = (made.proper.response_at(z)?[0], z)
     for r in made.rest {

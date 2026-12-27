@@ -5,6 +5,8 @@ namespace controlsys
 priv const SAME_CROSSING: f64 = 1e-7
 /// How near a level the response must come, relative to its size, to touch it without crossing.
 priv const TOUCHING: f64 = 1e-10
+/// A loop gain that only rounding tells from 0, 300 dB down.
+priv const NO_GAIN: f64 = 1e-15
 
 /// A margin, and the frequency at which it is measured.
 @derive(Copy, std.Eq, std.Show)
@@ -31,6 +33,7 @@ priv fn check_loop(s: System) fails { Error } {
 
 /// Finds every crossover, however close together, because they come from the model itself and not from a
 /// grid of frequencies. Frequency 0 is never one, and a gain or phase that stays at its limit has none.
+/// A margin of over 300 dB is left out, as are the margins at a pole.
 /// With delays in continuous time there may be gain margins without end: those are left out from where none can be
 /// nearer zero than the ones given, or where the gain is above 100 dB. Go controlsys `AllMargin`.
 pub fn System.all_margins(s: System) -> Margins fails { Error } {
@@ -50,14 +53,17 @@ pub fn System.all_margins(s: System) -> Margins fails { Error } {
     }
     for w in passes(s, real_points(even, continuous)?, .Phase)? {
         let l = s.frequency_response([w])?.at(0, 0, 0)
-        if l.re < 0.0 { gain.push(Crossover { margin: -20.0 * std.f64.log10(l.abs()), frequency: w }) }
+        if l.re < 0.0 && l.abs() > NO_GAIN { gain.push(Crossover { margin: -20.0 * std.f64.log10(l.abs()), frequency: w }) }
     }
     if !continuous {
         // The response is real at half the sampling frequency, where the frequencies end.
         let end = std.f64.PI / s.dt
         let last = if gain.is_empty() { 0.0 } else { gain[gain.len() - 1].frequency }
-        let l = s.response_at(dblas.Complex { re: -1.0, im: 0.0 })?[0]
-        if l.re < 0.0 && end - last > SAME_CROSSING * end { gain.push(Crossover { margin: -20.0 * std.f64.log10(l.abs()), frequency: end }) }
+        let l = try { s.response_at(dblas.Complex { re: -1.0, im: 0.0 })?[0] } catch {
+            Error.AtPole => return Margins { gain, phase, stable },
+            e => fail e,
+        }
+        if l.re < 0.0 && l.abs() > NO_GAIN && end - last > SAME_CROSSING * end { gain.push(Crossover { margin: -20.0 * std.f64.log10(l.abs()), frequency: end }) }
     }
     Margins { gain, phase, stable }
 }
@@ -115,11 +121,10 @@ priv fn passes(s: System, points: [dblas.Complex], limit: Limit) -> Vec<f64> fai
     if apart.is_empty() { return [] }
 
     let out: Vec<f64> = []
-    let from = 0.5 * apart[0]
-    let before = side(s, limit, from)? ?? 0.0
+    let (from, before) = side_between(s, limit, 0.0, apart[0])?
     for k in 0..apart.len() {
-        let to = if k + 1 < apart.len() { 0.5 * (apart[k] + apart[k + 1]) } else if end.is_finite() { 0.5 * (apart[k] + end) } else { 2.0 * apart[k] }
-        let after = side(s, limit, to)? ?? 0.0
+        let next = if k + 1 < apart.len() { apart[k + 1] } else if end.is_finite() { end } else { 3.0 * apart[k] }
+        let (to, after) = side_between(s, limit, apart[k], next)?
         if before * after < 0.0 {
             if narrowed(s, limit, from, to, before)? is .Some(w) { out.push(w) }
         } else if before != 0.0 && after != 0.0 {
@@ -132,6 +137,17 @@ priv fn passes(s: System, points: [dblas.Complex], limit: Limit) -> Vec<f64> fai
         }
     }
     out
+}
+
+/// A frequency between two, and the side there. The middle may happen to be a pole, so others are tried; the side is zero if
+/// none can be told.
+priv fn side_between(s: System, limit: Limit, low: f64, high: f64) -> (f64, f64) fails { Error } {
+    for share in [0.5f64, 0.4, 0.6] {
+        let w = low + share * (high - low)
+        let v = side(s, limit, w)? ?? 0.0
+        if v != 0.0 { return (w, v) }
+    }
+    (0.5 * (low + high), 0.0)
 }
 
 /// Halves the interval down to the crossing in it, or to nothing if that is a zero or a pole.

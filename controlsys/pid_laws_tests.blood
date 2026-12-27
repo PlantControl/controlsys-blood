@@ -120,12 +120,13 @@ priv fn has_d(k: PidKind) -> bool { !(k == PidKind.P || k == PidKind.I || k == P
 
 priv fn slope_at(c: [f64; 3], x: f64) -> f64 { 2.0 * c[0] * x + c[1] }
 
-/// Whether a kind with one gain, or two and a margin to meet, which leave nothing to choose but a sign, has a controller after all. Three
+/// Whether a kind with one gain, or two and a margin to meet, which leave nothing to choose but a sign, has a controller after all. Two
 /// kinds of loop are refused though they are stable: those that feed slow signals of a stable plant back to themselves, which is meant,
-/// those with a pole at half the sampling frequency, whose margins `all_margins` does not give, and those of a plant with a double zero
+/// and those of a plant with a double zero
 /// at the origin, which rounding splits so that `pidtune` does not see that either sign may do.
 priv fn missed_one(kind: PidKind, r: Biquad, dt: f64, g: dblas.Complex, margin: Option<f64>) -> bool {
-    if g.abs() < 1e-9 || dt > 0.0 && quadratic(r.under, real(-1.0)).re == 0.0 { return false }
+    // A pole that a zero hides at half the sampling frequency swings forever in any loop.
+    if g.abs() < 1e-9 || dt > 0.0 && quadratic(r.under, real(-1.0)).re == 0.0 && quadratic(r.over, real(-1.0)).re == 0.0 { return false }
     let origin = real(if dt == 0.0 { 0.0 } else { 1.0 })
     let (above, below) = (quadratic(r.over, origin).re, quadratic(r.under, origin).re)
     if below != 0.0 && above == 0.0 && r.over[0] != 0.0 && slope_at(r.over, origin.re) == 0.0 { return false }
@@ -204,12 +205,6 @@ priv fn searched_holds(at: u64) -> bool fails { Error } {
             if !is_sound(k, r, s.dt, (margin ?? 60.0) - 1.51) || k.i != 0.0 && !has_i(kind) || k.d != 0.0 && !has_d(kind) { return false }
         } else if got is .Err(Error.Improper) {
             return (kind == PidKind.PD || kind == PidKind.PID) && s.dt == 0.0 && r.over[0] != 0.0
-        } else if got is .Err(Error.AlgebraicLoop) {
-            // The search starts from the margins of the plant alone, which this one has not, though it could be tuned.
-            return r.over[0] == -1.0
-        } else if got is .Err(Error.AtPole) || got is .Err(Error.Inaccurate { .. }) {
-            // A crossover on or next to a pole that swings forever ends the search, though the next one could do.
-            return is_marginal_plane(plane_of(s.a), s.dt)
         } else if !(got is .Err(Error.Unattainable)) { return false }
     }
     true
