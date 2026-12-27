@@ -1,0 +1,232 @@
+/// Proofs by exhaustion that LU and QR by blocks are right. The block size is a parameter, so blocks of one to four columns
+/// take every path of the blocked code on matrices small enough to try them all. The public routines, with their own block
+/// sizes, are then run at every shape around those sizes.
+namespace dlapack
+
+/// What fills the gap at the end of each row, which nothing may touch.
+priv const GAP: f64 = 7.25
+
+/// The matrix with one more element in each row.
+priv fn gapped(m: u64, n: u64, a: [f64]) -> Vec<f64> {
+    let out = Vec.filled(m * (n + 1), GAP)
+    for i in 0..m { for j in 0..n { out[i * (n + 1) + j] = a[i * n + j] } }
+    out
+}
+
+/// The matrix without its gaps, or nothing if one was written to.
+priv fn ungapped(m: u64, n: u64, a: [f64]) -> Option<Vec<f64>> {
+    for i in 0..m { if a[i * (n + 1) + n] != GAP { return .None } }
+    .Some([a[at / n * (n + 1) + at % n] for at in 0..m * n])
+}
+
+/// Every `m x n` matrix of whole numbers from `low` to 1, or only the symmetric ones.
+@derive(Copy)
+priv struct Grid { m: u64, n: u64, low: i64, symmetric: bool }
+
+priv fn Grid.count(g: Grid) -> u64 {
+    let out: u64 = 1
+    for _ in 0..if g.symmetric { g.n * (g.n + 1) / 2 } else { g.m * g.n } { out *= (2 - g.low).to_u64() }
+    out
+}
+
+priv fn Grid.matrix(g: Grid, at: u64) -> Vec<f64> {
+    let (d, a) = (proving.Digits.of(at), Vec.filled(g.m * g.n, 0.0f64))
+    for i in 0..g.m {
+        for j in 0..g.n { a[i * g.n + j] = if g.symmetric && j > i { 0.0 } else { d.between(g.low, 1).to_f64() } }
+    }
+    if g.symmetric { for i in 0..g.n { for j in 0..i { a[j * g.n + i] = a[i * g.n + j] } } }
+    a
+}
+
+/// Every matrix of -1, 0 and 1 up to 3 x 3, large enough to have two blocks.
+priv fn small_grids() -> Vec<Grid> {
+    [Grid { m, n, low: -1, symmetric: false } for (m, n) in [(2u64, 2u64), (2, 3), (3, 2), (3, 3)]]
+}
+
+/// Every matrix of 0 and 1 of two or three rows and four or five columns.
+priv fn wide_grids() -> Vec<Grid> { [Grid { m, n, low: 0, symmetric: false } for (m, n) in [(2u64, 4u64), (2, 5), (3, 4), (3, 5)]] }
+
+/// The same, turned.
+priv fn tall_grids() -> Vec<Grid> { [Grid { m: g.n, n: g.m, low: 0, symmetric: false } for g in wide_grids()] }
+
+/// Every 4 x 4 matrix of 0 and 1, and every symmetric 5 x 5, which is three blocks of two with the last one short.
+priv fn square_grids() -> Vec<Grid> { [Grid { m: 4, n: 4, low: 0, symmetric: false }, Grid { m: 5, n: 5, low: 0, symmetric: true }] }
+
+/// `P * A = L * U`, with no element of `L` above 1, and success reported exactly when no pivot is zero. `nb` of `None` asks the
+/// public routine.
+priv fn lu_holds(m: u64, n: u64, a: [f64], nb: Option<u64>, tolerance: f64) -> bool {
+    let (k, f) = (smaller(m, n), gapped(m, n, a))
+    let pivots = Vec.filled(k, 0u64)
+    let whole = match nb {
+        .Some(size) => factor_lu(m, n, mut f, n + 1, mut pivots, size),
+        .None => dgetrf(m, n, mut f, n + 1, mut pivots),
+    }
+    let .Some(lu) = ungapped(m, n, f) else { return false }
+    let (low, up, moved, regular) = (Vec.filled(m * k, 0.0f64), Vec.filled(k * n, 0.0f64), a.to_vec(), true)
+    for i in 0..m {
+        for j in 0..n { if j >= i { up[i * n + j] = lu[i * n + j] } else if j < k { low[i * k + j] = lu[i * n + j] } }
+        if i < k {
+            low[i * k + i] = 1.0
+            if lu[i * n + i] == 0.0 { regular = false }
+        }
+    }
+    for v in low { if !(v.abs() <= 1.0) { return false } }
+    for i in 0..k {
+        if pivots[i] < i || pivots[i] >= m { return false }
+        if pivots[i] != i { for j in 0..n { swap(mut moved, i * n + j, pivots[i] * n + j) } }
+    }
+    whole == regular && apart(product(m, k, n, low, up), moved) <= tolerance
+}
+
+@derive(Copy)
+priv struct BlockedLu { of: Grid, nb: u64 }
+
+impl proving.Law for BlockedLu {
+    fn cases(l: Self) -> u64 { l.of.count() }
+    fn describe(l: Self, at: u64) -> str { "blocks of ${l.nb}, ${l.of.m}x${l.of.n} ${l.of.matrix(at)}" }
+    fn holds(l: Self, at: u64) -> bool { lu_holds(l.of.m, l.of.n, l.of.matrix(at), .Some(l.nb), SMALL) }
+}
+
+/// The product of the first `count` reflectors under the diagonal of `f`, one after another by definition.
+priv fn reflected(m: u64, n: u64, count: u64, f: [f64], tau: [f64]) -> Vec<f64> {
+    let q = identity(m)
+    for step in 0..count {
+        let r = count - 1 - step
+        let v = [if i < r { 0.0 } else if i == r { 1.0 } else { f[i * n + r] } for i in 0..m]
+        for j in 0..m {
+            let dot: f64 = 0.0
+            for i in r..m { dot += v[i] * q[i * m + j] }
+            for i in r..m { q[i * m + j] -= tau[r] * dot * v[i] }
+        }
+    }
+    q
+}
+
+/// `A = Q * R` with an orthogonal `Q`; and for the first reflectors, in the numbers given by `counts`, the columns of their product
+/// and its action from both sides.
+priv fn qr_by_blocks_holds(m: u64, n: u64, a: [f64], nb: Option<u64>, counts: [u64], tolerance: f64) -> bool {
+    let (k, f) = (smaller(m, n), gapped(m, n, a))
+    let tau = Vec.filled(k, 0.0f64)
+    match nb {
+        .Some(size) => factor_qr(m, n, mut f, n + 1, mut tau, size),
+        .None => dgeqrf(m, n, mut f, n + 1, mut tau),
+    }
+    let .Some(qr) = ungapped(m, n, f) else { return false }
+    let (q, r) = (reflected(m, n, k, qr, tau), Vec.filled(m * n, 0.0f64))
+    for i in 0..m { for j in i..n { r[i * n + j] = qr[i * n + j] } }
+    if apart(product(m, m, m, flipped(m, m, q), q), identity(m)) > tolerance || apart(product(m, m, n, q, r), a) > tolerance { return false }
+    for count in counts { if !reflectors_hold(m, n, count, f, qr, tau[0..count], nb, tolerance) { return false } }
+    true
+}
+
+priv fn reflectors_hold(m: u64, n: u64, count: u64, f: [f64], qr: [f64], tau: [f64], nb: Option<u64>, tolerance: f64) -> bool {
+    let q = reflected(m, n, count, qr, tau)
+    for cols in [count, m] {
+        let thin = Vec.filled(m * (cols + 1), GAP)
+        for i in 0..m { for j in 0..cols { thin[i * (cols + 1) + j] = if j < count { qr[i * n + j] } else { 3.0 } } }
+        match nb {
+            .Some(size) => form_q(m, cols, count, mut thin, cols + 1, tau, size),
+            .None => dorgqr(m, cols, count, mut thin, cols + 1, tau),
+        }
+        let .Some(got) = ungapped(m, cols, thin) else { return false }
+        for i in 0..m { for j in 0..cols { if !((got[i * cols + j] - q[i * m + j]).abs() <= tolerance) { return false } } }
+    }
+    let turned = flipped(m, m, q)
+    for side in [dblas.Side.Left, dblas.Side.Right] {
+        for trans in [blas.Transpose.NoTrans, blas.Transpose.Trans] {
+            let (rows, cols) = if side == .Left { (m, 2u64) } else { (2u64, m) }
+            let c = [((i * 5 + i / 3) % 7).to_f64() - 3.0 for i in 0..rows * cols]
+            let want = match (side, trans is .NoTrans) {
+                (.Left, true) => product(m, m, 2, q, c),
+                (.Left, false) => product(m, m, 2, turned, c),
+                (.Right, true) => product(2, m, m, c, q),
+                (.Right, false) => product(2, m, m, c, turned),
+            }
+            let into = gapped(rows, cols, c)
+            match nb {
+                .Some(size) => apply_q(side, trans, rows, cols, count, f, n + 1, tau, mut into, cols + 1, size),
+                .None => dormqr(side, trans, rows, cols, count, f, n + 1, tau, mut into, cols + 1),
+            }
+            let .Some(got) = ungapped(rows, cols, into) else { return false }
+            if apart(got, want) > tolerance * 10.0 { return false }
+        }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct BlockedQr { of: Grid, nb: u64, every_count: bool }
+
+impl proving.Law for BlockedQr {
+    fn cases(l: Self) -> u64 { l.of.count() }
+    fn describe(l: Self, at: u64) -> str { "blocks of ${l.nb}, ${l.of.m}x${l.of.n} ${l.of.matrix(at)}" }
+    fn holds(l: Self, at: u64) -> bool {
+        let (m, n) = (l.of.m, l.of.n)
+        qr_by_blocks_holds(m, n, l.of.matrix(at), .Some(l.nb), [c for c in (if l.every_count { 0 } else { smaller(m, n) })..=smaller(m, n)], SMALL)
+    }
+}
+
+/// Shapes on both sides of one and two of a routine's own blocks, each with no zero column and with one in turn at the start,
+/// on both sides of the first edge between blocks and at the end.
+@derive(Copy)
+priv struct Shapes { block: u64, lu: bool }
+
+priv fn Shapes.sizes(l: Shapes) -> Vec<u64> { [l.block - 1, l.block, l.block + 1, l.block + 2, 2 * l.block, 2 * l.block + 1] }
+
+priv fn Shapes.case(l: Shapes, at: u64) -> (u64, u64, Option<u64>) {
+    let (d, sizes) = (proving.Digits.of(at), l.sizes())
+    let (m, n) = (sizes[d.next(6)], sizes[d.next(6)])
+    let at_column = d.next(6)
+    let zero: Option<u64> = if at_column == 5 { .None } else { .Some(std.num.min([0u64, l.block - 2, l.block - 1, l.block, n - 1][at_column], n - 1)) }
+    (m, n, zero)
+}
+
+impl proving.Law for Shapes {
+    fn cases(_l: Self) -> u64 { 6 * 6 * 6 }
+    fn describe(l: Self, at: u64) -> str {
+        let (m, n, zero) = l.case(at)
+        "${m}x${n}, zero column ${zero}"
+    }
+    fn holds(l: Self, at: u64) -> bool {
+        let (m, n, zero) = l.case(at)
+        let a = random(m * n, m * 1000 + n)
+        if zero is .Some(j) { for i in 0..m { a[i * n + j] = 0.0 } }
+        let k = smaller(m, n)
+        if l.lu { lu_holds(m, n, a, .None, 1e-12) } else { qr_by_blocks_holds(m, n, a, .None, [k - 1, k], 1e-12) }
+    }
+}
+
+/// The largest block that leaves more than one.
+priv fn widest(g: Grid) -> u64 { smaller(g.m, g.n) - 1 }
+
+priv fn prove_lu(grids: [Grid]) needs { std.test.Asserts } { for g in grids { for nb in 1..=widest(g) { proving.every_case("blocked LU", BlockedLu { of: g, nb }).assert_proved() } } }
+
+priv fn prove_qr(grids: [Grid], every_count: bool) needs { std.test.Asserts } {
+    for g in grids { for nb in 1..=widest(g) { proving.every_case("blocked QR", BlockedQr { of: g, nb, every_count }).assert_proved() } }
+}
+
+test "proof: LU by blocks of 1 and 2 is right for every matrix of -1, 0 and 1 up to 3 x 3 and of 0 and 1 up to 3 x 5 and 5 x 3" {
+    prove_lu(small_grids())
+    prove_lu(wide_grids())
+    prove_lu(tall_grids())
+}
+
+test "proof: LU by blocks of 1 to 4 is right for every 4 x 4 and symmetric 5 x 5 matrix of 0 and 1" { prove_lu(square_grids()) }
+
+test "proof: QR by blocks of 1 and 2 is right for every matrix of -1, 0 and 1 up to 3 x 3, with any number of reflectors" { prove_qr(small_grids(), true) }
+
+test "proof: QR by blocks of 1 and 2 is right for every matrix of 0 and 1 up to 3 x 5, with any number of reflectors" { prove_qr(wide_grids(), true) }
+
+test "proof: QR by blocks of 1 and 2 is right for every matrix of 0 and 1 up to 5 x 3, with any number of reflectors" { prove_qr(tall_grids(), true) }
+
+test "proof: QR by blocks of 1, 2 and 3 is right for every 4 x 4 matrix of 0 and 1" { prove_qr([square_grids()[0]], false) }
+
+test "proof: QR by blocks of 1 to 4 is right for every symmetric 5 x 5 matrix of 0 and 1" { prove_qr([square_grids()[1]], false) }
+
+test "proof: dgetrf is right at every shape around one and two blocks, singular or not" {
+    proving.every_case("LU shapes", Shapes { block: LU_BLOCK, lu: true }).assert_proved()
+}
+
+test "proof: dgeqrf, dorgqr and dormqr are right at every shape around one and two blocks, singular or not" {
+    proving.every_case("QR shapes", Shapes { block: QR_BLOCK, lu: false }).assert_proved()
+}

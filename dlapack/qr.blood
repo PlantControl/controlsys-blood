@@ -24,9 +24,11 @@ pub fn dgeqr2(m: u64, n: u64, mut a: [f64], lda: u64, mut tau: [f64])
 
 /// Blocked `A = Q * R` in place, laid out as by `dgeqr2`.
 pub fn dgeqrf(m: u64, n: u64, mut a: [f64], lda: u64, mut tau: [f64])
-    requires dblas.fits_matrix(m, n, lda, a.len()) && tau.len() == smaller(m, n) {
+    requires dblas.fits_matrix(m, n, lda, a.len()) && tau.len() == smaller(m, n) { factor_qr(m, n, mut a, lda, mut tau, QR_BLOCK) }
+
+/// `dgeqrf` with blocks of `nb` columns.
+priv fn factor_qr(m: u64, n: u64, mut a: [f64], lda: u64, mut tau: [f64], nb: u64) requires nb > 0 {
     let k = tau.len()
-    let nb = QR_BLOCK
     if k <= nb {
         dgeqr2(m, n, mut a, lda, mut tau)
         return

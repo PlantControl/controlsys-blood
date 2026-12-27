@@ -51,15 +51,20 @@ pub fn dgetf2(m: u64, n: u64, mut a: [f64], lda: u64, mut ipiv: [u64]) -> bool
 /// `ipiv[i]`. Returns false if `U` has an exactly zero diagonal element.
 pub fn dgetrf(m: u64, n: u64, mut a: [f64], lda: u64, mut ipiv: [u64]) -> bool
     requires dblas.fits_matrix(m, n, lda, a.len()) && ipiv.len() == smaller(m, n) {
+    factor_lu(m, n, mut a, lda, mut ipiv, LU_BLOCK)
+}
+
+/// `dgetrf` with blocks of `nb` columns.
+priv fn factor_lu(m: u64, n: u64, mut a: [f64], lda: u64, mut ipiv: [u64], nb: u64) -> bool requires nb > 0 {
     let mn = ipiv.len()
-    if mn <= LU_BLOCK { return dgetf2(m, n, mut a, lda, mut ipiv) }
+    if mn <= nb { return dgetf2(m, n, mut a, lda, mut ipiv) }
     let ok: bool = true
     let len = a.len()
-    let left = Vec.filled(m * LU_BLOCK, 0.0f64)
-    let top = Vec.filled(LU_BLOCK * n, 0.0f64)
+    let left = Vec.filled(m * nb, 0.0f64)
+    let top = Vec.filled(nb * n, 0.0f64)
     let j: u64 = 0
     while j < mn {
-        let jb = std.num.min(LU_BLOCK, mn - j)
+        let jb = std.num.min(nb, mn - j)
         let next = j + jb
         if !dgetf2(m - j, jb, mut a[j * lda + j..len], lda, mut ipiv[j..next]) { ok = false }
         for i in j..next { ipiv[i] += j }

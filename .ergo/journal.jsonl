@@ -314,3 +314,13 @@
 {"version":1,"task_id":"6RQR2F","kind":"done","at":"2026-12-26T21:38:29.120273Z","agent":"claude@main","text":"60 faults: 54 caught by proofs, 3 by tests, 3 harmless"}
 {"version":1,"task_id":"GC32E4","kind":"claim","at":"2026-12-26T21:38:29.138313Z","agent":"claude@main"}
 {"version":1,"task_id":"GC32E4","kind":"done","at":"2026-12-26T21:38:29.161184Z","agent":"claude@main","text":"docs/verification.md"}
+{"version":1,"task_id":"F2MKOG","kind":"created","at":"2026-12-27T00:02:17.861473Z"}
+{"version":1,"task_id":"PTBOXQ","kind":"created","at":"2026-12-27T00:02:17.861499Z"}
+{"version":1,"task_id":"V5TVKN","kind":"created","at":"2026-12-27T00:02:17.861501Z"}
+{"version":1,"task_id":"FC5HYZ","kind":"created","at":"2026-12-27T00:02:17.861504Z"}
+{"version":1,"task_id":"PTBOXQ","kind":"claim","at":"2026-12-27T00:03:18.884189Z","agent":"claude@main"}
+{"version":1,"task_id":"V5TVKN","kind":"claim","at":"2026-12-27T00:03:18.903546Z","agent":"claude@main"}
+{"version":1,"task_id":"PTBOXQ","kind":"done","at":"2026-12-27T00:08:32.115566Z","agent":"claude@main","text":"factor_lu, factor_qr take the block size; public routines unchanged"}
+{"version":1,"task_id":"V5TVKN","kind":"done","at":"2026-12-27T00:08:32.153975Z","agent":"claude@main","text":"9 proofs: every block size on small matrices, 36 shapes at the real sizes; no faults found"}
+{"version":1,"task_id":"FC5HYZ","kind":"claim","at":"2026-12-27T00:08:32.180562Z","agent":"claude@main"}
+{"version":1,"task_id":"FC5HYZ","kind":"done","at":"2026-12-27T00:12:52.857298Z","agent":"claude@main","text":"178 faults: 170 caught by new proofs, 2 by older LU proofs, 6 harmless; 436 tests pass"}
