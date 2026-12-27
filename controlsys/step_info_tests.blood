@@ -65,3 +65,27 @@ test "a loop with dead time has the metrics of its exact response" {
     let fast = feedback(scalar(0.0, 1.6, 1.0, 0.0, 0.0)?, back, .Negative)?
     assert (try { let _ = fast.step_info(.Automatic, StepLimits.usual())?; false } catch { e => e == Error.Unstable })
 }
+
+test "an automatic grid is long enough for lags in a row, alike or equal" {
+    for dt in [0.0f64, 0.5] {
+        for spread in [0.0f64, 0.1, 0.3] {
+            for n in 1u64..9 {
+                let roots: Vec<dblas.Complex> = []
+                let gain: f64 = 1.0
+                for k in 0..n {
+                    let rate = 1.0 + spread * k.to_f64()
+                    let root = if dt == 0.0 { -rate } else { std.f64.exp(-rate * dt) }
+                    roots.push(real(root))
+                    gain *= if dt == 0.0 { rate } else { 1.0 - root }
+                }
+                let s = Zpk.of(1, 1, [Roots { zeros: [], poles: move roots, gain }], dt)?.transfer_function()?.system()?
+                let (auto, long) = (s.step_info(.Automatic, StepLimits.usual())?[0], s.step_info(.Until { end: 60.0 }, StepLimits.usual())?[0])
+                let (.Some(a), .Some(b)) = (auto.settling_time, long.settling_time) else { fail Error.Singular }
+                assert (a - b).abs() <= 0.1
+            }
+        }
+    }
+    let three = Zpk.of(1, 1, [Roots { zeros: [], poles: [real(-1.0), real(-1.0), real(-1.0)], gain: 1.0 }], 0.0)?.transfer_function()?.system()?
+    // Where e^-t (1 + t + t^2 / 2) falls to 0.02.
+    assert ((three.step_info(.Automatic, StepLimits.usual())?[0].settling_time ?? 0.0) - 7.5166).abs() <= 0.1
+}
